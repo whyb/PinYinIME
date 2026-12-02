@@ -40,7 +40,8 @@ inline std::vector<std::string> utf8SplitChars(const std::string& s) {
 }
 struct RawEntry { std::string pinyin, word; int32_t freq; };
 using CharPinyinMap = std::unordered_map<std::string, std::vector<std::pair<std::string, int>>>;
-static int g_maxChars = 3;
+static int g_maxChars = 16;
+static int g_phraseMinFreq = 500;
 
 std::string generatePinyin(const std::string& word, const CharPinyinMap& charMap) {
     auto chars = utf8SplitChars(word); if (chars.empty()) return "";
@@ -67,14 +68,16 @@ int loadRimeFile(const std::string& fp, bool addAbbrev, bool buildCharMap,
         if (l == "---") { inData = false; continue; } if (!inData || l[0] == '#') continue;
         size_t t1 = l.find('\t'); if (t1 == std::string::npos) continue;
         std::string w = l.substr(0, t1), r = l.substr(t1 + 1); if (w.empty()) continue;
-        int cc = utf8CharCount(w); if (cc > g_maxChars) continue;
         size_t t2 = r.find('\t'); std::string ps; int fr = 0;
         if (t2 == std::string::npos) {
             bool isF = true; for (char ch : r) if (!std::isdigit((unsigned char)ch)) { isF = false; break; }
             if (isF) { fr = std::stoi(r); ps = ""; } else { ps = r; fr = 0; }
         } else { ps = r.substr(0, t2); try { fr = std::stoi(r.substr(t2+1)); } catch(...) { fr = 0; } }
-        if (ps.empty()) { ps = generatePinyin(w, cm); if (ps.empty()) continue; }
         if (fr <= 0) fr = 1;
+        int cc = utf8CharCount(w);
+        if (cc > g_maxChars) continue;
+        if (cc >= 4 && fr < g_phraseMinFreq) continue;
+        if (ps.empty()) { ps = generatePinyin(w, cm); if (ps.empty()) continue; }
         std::string pc; for (char ch : ps) if (ch != ' ' && ch != '\'') pc += ch;
         if (pc.empty()) continue;
         bool v = true; for (char ch : pc) if (ch < 'a' || ch > 'z') { v = false; break; }
@@ -85,7 +88,7 @@ int loadRimeFile(const std::string& fp, bool addAbbrev, bool buildCharMap,
             for (char ch : ps) { if (ch == ' ') sos = true; else if (sos) { ab += ch; sos = false; } }
             if (!ab.empty() && ab != pc && ab.size() >= 2) {
                 bool av = true; for (char ch : ab) if (ch < 'a' || ch > 'z') { av = false; break; }
-                if (av) { out.push_back({ab, w, fr - 200}); cnt++; }
+                if (av) { out.push_back({ab, w, (fr > 200 ? fr - 200 : 1)}); cnt++; }
             }
         }
         if (buildCharMap && cc == 1) cm[w].push_back({pc, fr});
@@ -95,7 +98,7 @@ int loadRimeFile(const std::string& fp, bool addAbbrev, bool buildCharMap,
 
 int main(int argc, char* argv[]) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: dict_compiler <indir> <out.bin> [--max-chars N] [--hotwords N]\n");
+        fprintf(stderr, "Usage: dict_compiler <indir> <out.bin> [--max-chars N] [--phrase-min-freq N] [--hotwords N]\n");
         return 1;
     }
     std::string id = argv[1], op = argv[2];
@@ -103,12 +106,15 @@ int main(int argc, char* argv[]) {
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--max-chars") == 0 && i + 1 < argc) {
             g_maxChars = atoi(argv[++i]); if (g_maxChars < 1) g_maxChars = 1;
+        } else if (strcmp(argv[i], "--phrase-min-freq") == 0 && i + 1 < argc) {
+            g_phraseMinFreq = atoi(argv[++i]); if (g_phraseMinFreq < 0) g_phraseMinFreq = 0;
         } else if (strcmp(argv[i], "--hotwords") == 0 && i + 1 < argc) {
             hotCount = atoi(argv[++i]); if (hotCount < 100) hotCount = 100;
         }
     }
     if (!id.empty() && id.back() != '\\' && id.back() != '/') id += '\\';
-    printf("Dict Compiler v2 (sorted array, max-chars=%d)\n", g_maxChars);
+    printf("Dict Compiler v3 (sorted array, max-chars=%d, phrase-min-freq=%d)\n",
+           g_maxChars, g_phraseMinFreq);
 
     // Phase 1: Parse
     printf("[Phase1] Parsing...\n");
@@ -176,6 +182,8 @@ int main(int argc, char* argv[]) {
         }
     }
     uint32_t keyCount = (uint32_t)keys.size();
+    uint32_t maxKeyBytes = 0;
+    for (const auto& key : keys) { uint32_t len = (uint32_t)key.size(); if (len > maxKeyBytes) maxKeyBytes = len; }
 
     printf("  Keys: %u  Entries: %zu  Pool: %zu bytes\n", keyCount, entries.size(), strPool.size());
 
@@ -213,7 +221,7 @@ int main(int argc, char* argv[]) {
     h->entry_index_offset = eiOff;       // entry_index
     h->reserved[0] = kpOff;              // key_pool_offset
     h->reserved[1] = kpSize;             // key_pool_size
-    h->reserved[2] = 0;
+    h->reserved[2] = maxKeyBytes;        // maximum key length in bytes
 
     memcpy(buf.data() + kiOff, keyOffsets.data(), kiSize);
     memcpy(buf.data() + ksOff, keyStarts.data(), ksSize);
@@ -226,6 +234,9 @@ int main(int argc, char* argv[]) {
     if (!f) { fprintf(stderr, "ERROR: open\n"); return false; }
     fwrite(buf.data(), 1, total, f); fclose(f);
     printf("  Total: %.2f MB\n", total / (1024.0 * 1024.0));
+    printf("Built: max-chars=%d phrase-min-freq=%d Keys=%u Entries=%zu Total=%u bytes (%.2f MB)\n",
+           g_maxChars, g_phraseMinFreq, keyCount, entries.size(), total,
+           total / (1024.0 * 1024.0));
 
     // Phase 5: Hot words compilation (optional)
     if (hotCount > 0) {

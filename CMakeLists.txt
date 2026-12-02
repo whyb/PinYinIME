@@ -21,6 +21,8 @@ set(SHARED_HEADERS
     shared/pinyin_settings.h
     shared/tsf_guids.h
     shared/utf_utils.h
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
     shared/ime_ipc.h
 )
 
@@ -261,6 +263,102 @@ set_target_properties(test_partial PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
+# Double-pinyin mapping and decoder tests
+add_executable(test_double_pinyin
+    test/test_double_pinyin.cpp
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
+)
+
+target_include_directories(test_double_pinyin PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+set_target_properties(test_double_pinyin PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+# Double-pinyin decoder + dictionary integration test
+add_executable(test_double_pinyin_dict
+    test/test_double_pinyin_dict.cpp
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
+    shared/dict_binary.h
+)
+
+target_include_directories(test_double_pinyin_dict PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_double_pinyin_dict PRIVATE kernel32)
+
+set_target_properties(test_double_pinyin_dict PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_dependencies(test_double_pinyin_dict PinyinIMEDictService)
+add_custom_command(TARGET test_double_pinyin_dict POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE_DIR:PinyinIMEDictService>/dict.bin"
+        "$<TARGET_FILE_DIR:test_double_pinyin_dict>/dict.bin"
+    COMMENT "Copying dict.bin for double-pinyin dictionary test..."
+)
+# Generic dictionary composition test
+add_executable(test_compose
+    test/test_compose.cpp
+    shared/dict_binary.h
+)
+
+target_include_directories(test_compose PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_compose PRIVATE kernel32)
+
+set_target_properties(test_compose PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_dependencies(test_compose PinyinIMEDictService)
+add_custom_command(TARGET test_compose POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE_DIR:PinyinIMEDictService>/dict.bin"
+        "$<TARGET_FILE_DIR:test_compose>/dict.bin"
+    COMMENT "Copying dict.bin for composition test..."
+)
+# Settings compatibility and persistence test
+add_executable(test_pinyin_settings
+    test/test_pinyin_settings.cpp
+    shared/pinyin_settings.h
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
+    shared/utf_utils.h
+)
+
+target_include_directories(test_pinyin_settings PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_pinyin_settings PRIVATE kernel32)
+
+set_target_properties(test_pinyin_settings PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
 # ==================== 安装 ====================
 install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler
     RUNTIME DESTINATION .

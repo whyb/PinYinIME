@@ -349,6 +349,11 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
             *pfEaten = TRUE;
             return S_OK;
         }
+        // 微软/搜狗/紫光双拼: 分号可作为 ing 韵母继续输入
+        if (vk == VK_OEM_1 && shouldHandleDoublePinyinSemicolon()) {
+            *pfEaten = TRUE;
+            return S_OK;
+        }
         // ── 中文标点符号: 吃掉所有标点键 ──
         if (m_settings.chinesePunctuation) {
             // OEM 标点键 (VK_OEM_1~7, COMMA, PERIOD, MINUS, PLUS)
@@ -679,6 +684,31 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         if (*pfEaten) return S_OK;
     }
 
+    // ── 双拼分号韵母: 在标点/候选提交之前优先作为输入 ──
+    if (vk == VK_OEM_1 && shouldHandleDoublePinyinSemicolon()) {
+        m_engine.addChar(';');
+        showCandidateWindow();
+
+        if (pContext) {
+            ITfDocumentMgr* pDocMgr = nullptr;
+            if (SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
+                ITfContext* pCtx = nullptr;
+                if (SUCCEEDED(pDocMgr->GetTop(&pCtx)) && pCtx) {
+                    HRESULT hrSession = S_OK;
+                    m_pendingAction = m_bComposing ? ACT_UPDATE : ACT_START;
+                    pCtx->RequestEditSession(m_clientId,
+                            new CPinyinEditSession(this),
+                            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+                    pCtx->Release();
+                }
+                pDocMgr->Release();
+            }
+        }
+
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
     // ── 中文标点符号: 仅在中文模式下生效 ──
     // m_chineseMode ⊂ chinesePunctuation: 两者同时为 true 才转换全角标点
     // If the candidate window is open, commit the selected candidate first,
@@ -905,7 +935,7 @@ void CPinyinTextService::startComposition(ITfContext* pContext, TfEditCookie ec)
             m_bComposing = true;
 
             // 将拼音缓冲区写入组合范围
-            std::wstring wBuf = utf8ToWide(m_engine.m_buffer);
+            std::wstring wBuf = utf8ToWide(m_engine.displayBuffer());
             tfSel.range->SetText(ec, 0, wBuf.c_str(), (LONG)wBuf.size());
 
             // 移动选区到末尾
@@ -947,7 +977,7 @@ void CPinyinTextService::updateComposition(ITfContext* pContext, TfEditCookie ec
 
     ITfRange* pRange = nullptr;
     if (SUCCEEDED(m_pComposition->GetRange(&pRange)) && pRange) {
-        std::wstring wBuf = utf8ToWide(m_engine.m_buffer);
+        std::wstring wBuf = utf8ToWide(m_engine.displayBuffer());
         pRange->SetText(ec, 0, wBuf.c_str(), (LONG)wBuf.size());
 
         // 移动选区到末尾
@@ -1106,6 +1136,14 @@ void CPinyinTextService::loadSettings() {
     if (!m_settings.loadFromFile(dir + "pinyin_config.ini")) {
         // 首次运行, 使用默认值 (已初始化)
     }
+}
+
+bool CPinyinTextService::shouldHandleDoublePinyinSemicolon() const {
+    if (!m_chineseMode || !m_engine.m_pSettings) return false;
+    if (m_engine.m_pSettings->inputMode != InputMode::DoublePinyin) return false;
+    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) return false;
+    return DoublePinyin::CanContinueWithSemicolon(
+        m_engine.m_buffer, m_engine.m_pSettings->doublePinyinScheme);
 }
 
 void CPinyinTextService::showCandidateWindow() {

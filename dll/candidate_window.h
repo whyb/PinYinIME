@@ -16,6 +16,11 @@
 extern HINSTANCE g_hDllInst;
 extern PinyinEngine* g_pSharedEngine;  // 指向 CPinyinTextService::m_engine
 
+inline UINT candidateSettingsChangedMessageId() {
+    static const UINT id = RegisterWindowMessageW(PinyinIME_MSG_SETTINGS_CHANGED);
+    return id;
+}
+
 class CandidateWindow {
 public:
     HWND m_hwnd = nullptr;
@@ -346,6 +351,14 @@ public:
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        const UINT settingsChangedMsg = candidateSettingsChangedMessageId();
+        if (settingsChangedMsg != 0 && msg == settingsChangedMsg) {
+            CandidateWindow* self = (CandidateWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if (g_pSharedEngine) g_pSharedEngine->reloadSettings();
+            if (self) self->hide();
+            InvalidateRect(hwnd, nullptr, TRUE);
+            return 0;
+        }
         if (msg == WM_PAINT) {
             CandidateWindow* self = (CandidateWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
             if (self && self->m_visible && g_pSharedEngine) {

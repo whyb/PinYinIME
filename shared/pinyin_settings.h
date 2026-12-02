@@ -8,10 +8,16 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include "double_pinyin.h"
 #include "utf_utils.h"
 
 // ==================== 设置数据结构 ====================
 struct PinyinSettings {
+    // === 输入方式 ===
+    int configVersion = 2;
+    InputMode inputMode = InputMode::FullPinyin;
+    DoublePinyinScheme doublePinyinScheme = DoublePinyinScheme::Natural;
+
     // === 语言 ===
     bool useTraditional = false;
 
@@ -70,6 +76,13 @@ struct PinyinSettings {
     }
 
     bool loadFromFile(const std::string& path) {
+        // New fields must fall back safely when a file, key, or value is
+        // missing. Other existing settings keep their prior in-memory values
+        // when a key is absent.
+        configVersion = 2;
+        inputMode = InputMode::FullPinyin;
+        doublePinyinScheme = DoublePinyinScheme::Natural;
+
         std::ifstream fin(path);
         if (!fin.is_open()) return false;
 
@@ -93,7 +106,10 @@ struct PinyinSettings {
             val.erase(0, val.find_first_not_of(" \t"));
             val.erase(val.find_last_not_of(" \t") + 1);
 
-            if (key == "useTraditional") useTraditional = (val == "1");
+            if (key == "configVersion") configVersion = safeStoi(val, 2);
+            else if (key == "inputMode") inputMode = inputModeFromConfig(val);
+            else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
+            else if (key == "useTraditional") useTraditional = (val == "1");
             else if (key == "bgColor") bgColor = (COLORREF)safeStoul(val, RGB(0xF0,0xF5,0xF0));
             else if (key == "borderColor") borderColor = (COLORREF)safeStoul(val, RGB(0x96,0xC6,0x96));
             else if (key == "textColor") textColor = (COLORREF)safeStoul(val, RGB(0x28,0x3D,0x28));
@@ -124,35 +140,56 @@ struct PinyinSettings {
     }
 
     bool saveToFile(const std::string& path) {
-        std::ofstream fout(path);
-        if (!fout.is_open()) return false;
-        fout << "# PinyinIME Settings\n";
-        fout << "useTraditional=" << useTraditional << "\n";
-        fout << "bgColor=" << (unsigned long)bgColor << "\n";
-        fout << "borderColor=" << (unsigned long)borderColor << "\n";
-        fout << "textColor=" << (unsigned long)textColor << "\n";
-        fout << "indexColor=" << (unsigned long)indexColor << "\n";
-        fout << "inputColor=" << (unsigned long)inputColor << "\n";
-        fout << "fontName=" << wideToUtf8(fontName) << "\n";
-        fout << "fontSize=" << fontSize << "\n";
-        fout << "candidateCount=" << candidateCount << "\n";
-        fout << "verticalLayout=" << verticalLayout << "\n";
-        fout << "fuzzyZ_Zh=" << fuzzyZ_Zh << "\n";
-        fout << "fuzzyC_Ch=" << fuzzyC_Ch << "\n";
-        fout << "fuzzyS_Sh=" << fuzzyS_Sh << "\n";
-        fout << "fuzzyN_L=" << fuzzyN_L << "\n";
-        fout << "fuzzyF_H=" << fuzzyF_H << "\n";
-        fout << "fuzzyEn_Eng=" << fuzzyEn_Eng << "\n";
-        fout << "fuzzyIn_Ing=" << fuzzyIn_Ing << "\n";
-        fout << "chinesePunctuation=" << chinesePunctuation << "\n";
-        fout << "enableMinusEqualsPage=" << enableMinusEqualsPage << "\n";
-        fout << "enableCommaPeriodPage=" << enableCommaPeriodPage << "\n";
-        fout << "enableTabPage=" << enableTabPage << "\n";
-        fout << "enableBracketPage=" << enableBracketPage << "\n";
-        fout << "showSettingsGear=" << showSettingsGear << "\n";
-        fout << "roundedCorner=" << roundedCorner << "\n";
-        fout << "toggleHotkey=" << (unsigned long)toggleHotkey << "\n";
-        fout << "toggleModifier=" << (unsigned long)toggleModifier << "\n";
+        const std::string tempPath = path + ".tmp";
+        bool writeOk = false;
+        {
+            std::ofstream fout(tempPath, std::ios::trunc);
+            if (!fout.is_open()) return false;
+            fout << "# PinyinIME Settings\n";
+            fout << "configVersion=" << configVersion << "\n";
+            fout << "inputMode=" << inputModeToConfig(inputMode) << "\n";
+            fout << "doublePinyinScheme=" << doublePinyinSchemeToConfig(doublePinyinScheme) << "\n";
+            fout << "useTraditional=" << useTraditional << "\n";
+            fout << "bgColor=" << (unsigned long)bgColor << "\n";
+            fout << "borderColor=" << (unsigned long)borderColor << "\n";
+            fout << "textColor=" << (unsigned long)textColor << "\n";
+            fout << "indexColor=" << (unsigned long)indexColor << "\n";
+            fout << "inputColor=" << (unsigned long)inputColor << "\n";
+            fout << "fontName=" << wideToUtf8(fontName) << "\n";
+            fout << "fontSize=" << fontSize << "\n";
+            fout << "candidateCount=" << candidateCount << "\n";
+            fout << "verticalLayout=" << verticalLayout << "\n";
+            fout << "fuzzyZ_Zh=" << fuzzyZ_Zh << "\n";
+            fout << "fuzzyC_Ch=" << fuzzyC_Ch << "\n";
+            fout << "fuzzyS_Sh=" << fuzzyS_Sh << "\n";
+            fout << "fuzzyN_L=" << fuzzyN_L << "\n";
+            fout << "fuzzyF_H=" << fuzzyF_H << "\n";
+            fout << "fuzzyEn_Eng=" << fuzzyEn_Eng << "\n";
+            fout << "fuzzyIn_Ing=" << fuzzyIn_Ing << "\n";
+            fout << "chinesePunctuation=" << chinesePunctuation << "\n";
+            fout << "enableMinusEqualsPage=" << enableMinusEqualsPage << "\n";
+            fout << "enableCommaPeriodPage=" << enableCommaPeriodPage << "\n";
+            fout << "enableTabPage=" << enableTabPage << "\n";
+            fout << "enableBracketPage=" << enableBracketPage << "\n";
+            fout << "showSettingsGear=" << showSettingsGear << "\n";
+            fout << "roundedCorner=" << roundedCorner << "\n";
+            fout << "toggleHotkey=" << (unsigned long)toggleHotkey << "\n";
+            fout << "toggleModifier=" << (unsigned long)toggleModifier << "\n";
+            fout.flush();
+            writeOk = fout.good();
+            fout.close();
+            writeOk = writeOk && !fout.fail();
+        }
+
+        if (!writeOk) {
+            DeleteFileA(tempPath.c_str());
+            return false;
+        }
+        if (!MoveFileExA(tempPath.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileA(tempPath.c_str());
+            return false;
+        }
         return true;
     }
 };

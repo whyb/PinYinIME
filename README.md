@@ -10,7 +10,7 @@
 
 于是就有了这个项目——**一个极简的拼音输入法，开源，不需要联网，隐私完全可控**。没有广告，没有后台，没有全家桶，更没有藏在角落里的"推荐安装"。代码干净透明，每一行都看得见。
 
-功能上也没含糊：支持全拼/简拼、模糊音（z/zh、c/ch、s/sh、n/l、f/h、en/eng、in/ing）、繁简体一键切换（2000+ 字符映射 + 词汇级消歧 + 两岸 IT 术语差异）、用户自定义词库、词频自动学习、DP 拼音分割（输入 `haiyoumeiyou` 自动拆成「还有没有」）、多皮肤配色、候选词数量可调……该有的都有。
+功能上也没含糊：支持全拼/双拼/简拼、模糊音（z/zh、c/ch、s/sh、n/l、f/h、en/eng、in/ing）、繁简体一键切换（2000+ 字符映射 + 词汇级消歧 + 两岸 IT 术语差异）、用户自定义词库、词频自动学习、DP 拼音分割（输入 `haiyoumeiyou` 自动拆成「还有没有」）、多皮肤配色、候选词数量可调……该有的都有。
 
 一句话：**我的输入法，我做主。**
 
@@ -27,9 +27,11 @@
 - **代码可审计**: 开源，每个人都能看
 
 ### 🎯 核心输入
-- **全拼 / 简拼**: 支持完整拼音和首字母缩写（`nh` → 你好）
+- **全拼 / 双拼 / 简拼**: 全拼模式支持完整拼音和首字母缩写（`nh` → 你好）；双拼模式支持 7 种双拼键位方案
+- **7 种双拼**: 自然码、小鹤、微软、搜狗、智能 ABC、拼音加加、紫光；全部复用同一份 rime-ice 全拼词库，在查询前转换为全拼
 - **DP 拼音分割**: 输入长串拼音自动拆成词组（`haiyoumeiyou` → 还有没有）
-- **内置词库**: 基于 [rime-ice](https://github.com/iDvel/rime-ice) 词典，49 万拼音 key，123 万词条，含 46,000+ 单字和大量词组
+- **连续词汇组句**: 基于词/短语格做通用 beam 搜索，支持多个词条连续拼接（如 `beijingnihao` → 北京你好、`chuangqianmingyueguangysdss` → 床前明月光疑是地上霜）
+- **内置词库**: 基于 [rime-ice](https://github.com/iDvel/rime-ice) 词典，约 64.8 万拼音 key、142 万词条，含 46,000+ 单字和大量词组
 - **增量查询**: 长词通过引擎自动分割为短音节逐轮查询，无需在词库中存储长词条（`nihao` → 你好 作为一轮，`shijie` → 世界 作为下一轮）
 - **用户词库**: 自学习，自动记录选词频率，越用越顺手
 - **词频动态调整**: 每次选择自动 +1 频率，下次优先显示
@@ -58,7 +60,7 @@
 - **TSF 文本服务框架**: 基于 Windows Text Services Framework (TSF) 实现，告别全局键盘钩子
 - **三层分立架构**: DLL (TSF 注入) + Service (后台词库) + EXE (设置/注册)，职责清晰
 - **IPC 词库服务**: DLL 通过命名共享内存 + 命名事件与后台服务通信，词库系统级只加载一份
-- **排序数组词库**: dict.bin 采用排序数组 + 二分查找（O(log n)），编译秒级完成，文件仅 25MB
+- **排序数组词库**: dict.bin 采用排序数组 + 二分查找（O(log n)），编译秒级完成，文件约 31MB
 - **内存映射加载**: dict.bin 通过 MapViewOfFile 零解析加载，OS 按需调页，物理内存仅占用访问过的页面
 - **沙盒穿透**: 命名对象使用 WD + AC 双重 DACL，兼容 Chrome/Edge/UWP 等沙盒应用
 - **UIAutomation + TSF GetTextExt 双模光标检测**: 精准定位文本输入光标，候选框绝不挡字
@@ -98,8 +100,8 @@
 │  │  EvtQuery + EvtStop       │  排序数组 + 二分查找              │   │
 │  └───────────────────────────┴──────────────────────────────────┘   │
 │                                                                      │
-│  dict.bin (~25 MB on disk, ~5 MB RSS)                               │
-│  · 494,072 拼音 key          · 1,236,485 词条                       │
+│  dict.bin (~31 MB on disk, ~6 MB RSS)                               │
+│  · 648,277 拼音 key          · 1,424,602 词条                       │
 │  · String Pool (dedup UTF-8) · DictFileEntry[] (word_off, freq)     │
 └──────────────────────────────────────────────────────────────────────┘
                                ▲
@@ -115,16 +117,41 @@
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
+### 双拼方案
+
+设置窗口中的「输入方式」可在全拼和双拼之间切换，双拼支持以下 7 种方案：
+
+| 显示名 | 配置值 |
+|---|---|
+| 自然码双拼 | `double_pinyin` |
+| 小鹤双拼 | `double_pinyin_flypy` |
+| 微软双拼 | `double_pinyin_mspy` |
+| 搜狗双拼 | `double_pinyin_sogou` |
+| 智能 ABC 双拼 | `double_pinyin_abc` |
+| 拼音加加双拼 | `double_pinyin_jiajia` |
+| 紫光双拼 | `double_pinyin_ziguang` |
+
+实现上只维护一份全拼 `dict.bin` 和一份全拼热词缓存。DLL 在查询前把双拼输入转换为规范全拼，因此系统词典、模糊音、DP 分词、用户词典和热词缓存都可在全拼与 7 种双拼之间共享。
+
+双拼映射表由 rime-ice 的 7 个 schema 自动生成：
+
+```cmd
+python tools\gen_double_pinyin_tables.py --rime-ice rime-ice --pinyin-engine dll\pinyin_engine.h --output shared\double_pinyin_tables_generated.h
+```
+
+微软、搜狗、紫光双拼使用分号作为 `ing` 韵母键（例如 `y;` → `ying`）；分号只在双拼组合中且需要第二个韵母键时作为编码输入，否则仍按中文标点处理。
 ### 词库编译
 
 dict.bin 由 `dict_compiler.exe` 离线编译生成：
 
 ```
-dict_compiler.exe cn_dicts dict.bin [--max-chars N] [--hotwords N]
+dict_compiler.exe cn_dicts dict.bin [--max-chars N] [--phrase-min-freq N] [--hotwords N]
 ```
 
 - 解析 rime-ice YAML 词库文件（8105 字表、41448 大字表、base/ext/others/tencent 词组）
-- 按汉字字数过滤（默认最多 3 字），长词由输入法引擎的增量查询自动处理
+- 1～3 字词条全部保留；4～16 字长词默认只保留频率不低于 500 的高频词条，避免词库无限膨胀
+- 长词同时生成首字母缩写键（如 `cqmyg` → 床前明月光），供整词缩写和连续拼接使用
+- 运行期通过词/短语格 beam 搜索组句，未收录或低频长句仍可由短词组合生成
 - 生成排序数组格式的二进制词库（v3 格式），编译秒级完成
 - `--hotwords N`：额外编译一个高频多字词热缓存（`dict_hotwords.bin`），用于加速部分拼音前缀补全
 - 运行时通过 `MapViewOfFile` 零解析加载，二分查找精确匹配（O(log n)），前缀扫描完成联想
@@ -158,6 +185,8 @@ cmake --build build --config Release
 - `build/Release/PinyinIMEDictService.exe` — 后台词库服务
 - `build/Release/PinyinIME.exe` — 设置/注册程序
 - `build/Release/dict_compiler.exe` — 离线词库编译器
+- `build/Release/dict.bin` — 全拼主词库
+- `build/Release/dict_hotwords.bin` — 高频多字词热缓存
 
 所有产物均静态链接 CRT (`/MT`)，无需安装任何运行时。
 
@@ -184,6 +213,16 @@ build\Release\test\Release\test_partial.exe xianz
   Prefix: 294 results: 现在(503182) 限制(500607) 现状(500251) 闲置(89840)...
 ```
 
+双拼映射、配置兼容和端到端词库查询测试：
+
+```cmd
+cmake --build build --config Release --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_compose
+build\Release\test\Release\test_double_pinyin.exe
+build\Release\test\Release\test_double_pinyin_dict.exe
+build\Release\test\Release\test_pinyin_settings.exe
+```
+
+`test_double_pinyin` 验证 7 套映射和全部有效音节；`test_double_pinyin_dict` 验证双拼输入经转换后能命中真实 `dict.bin`；`test_pinyin_settings` 验证旧配置兼容、输入模式/方案持久化和原子保存；`test_compose` 验证长词缩写、整句命中和多词条连续拼接。
 还有完整的 IPC 集成测试（需要两个终端）：
 
 ```cmd
@@ -254,6 +293,9 @@ cmake --build build --config Release --target test_service --target test_client
 | `shared/ipc_protocol.h` | IPC 协议：共享内存布局、事件名、沙盒安全描述符、命名空间回退策略 |
 | `shared/ime_ipc.h` | 跨进程内核对象名：单实例互斥体、服务互斥体、窗口消息 |
 | `shared/pinyin_settings.h` | DLL/EXE 共享设置结构：序列化/反序列化、9 款预设皮肤 |
+| `shared/double_pinyin.h` | 7 种双拼方案元数据、双拼解码器和配置值转换 |
+| `shared/double_pinyin_tables_generated.h` | 由 rime-ice schema 自动生成的双拼码→全拼音节静态表 |
+| `tools/gen_double_pinyin_tables.py` | 从 7 份 rime-ice schema 生成静态映射表的开发工具 |
 | `shared/tsf_guids.h` | TSF GUID 定义：CLSID、Profile GUID |
 | `shared/unique_handle.h` | RAII Windows HANDLE 封装 |
 | `shared/utf_utils.h` | UTF-8 / UTF-16 / Wide 转换工具 |

@@ -686,9 +686,12 @@ struct RegisterWindow {
             }
         }
 
-        // 3c. 编译 dict.bin (如不存在)
+        // 3c. 编译 dict.bin / dict_hotwords.bin (如缺失)
         std::wstring dictBinPath = exeDir + L"dict.bin";
-        if (GetFileAttributesW(dictBinPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::wstring hotwordsBinPath = exeDir + L"dict_hotwords.bin";
+        const bool dictMissing = GetFileAttributesW(dictBinPath.c_str()) == INVALID_FILE_ATTRIBUTES;
+        const bool hotwordsMissing = GetFileAttributesW(hotwordsBinPath.c_str()) == INVALID_FILE_ATTRIBUTES;
+        if (dictMissing || hotwordsMissing) {
             std::wstring compilerPath = exeDir + L"dict_compiler.exe";
             std::wstring cnDictsPath  = exeDir + L"cn_dicts";
 
@@ -699,7 +702,7 @@ struct RegisterWindow {
 
                 std::wstring cmdLine = L"\"" + compilerPath + L"\" \""
                                      + cnDictsPath + L"\" \""
-                                     + dictBinPath + L"\"";
+                                     + dictBinPath + L"\" --max-chars 16 --phrase-min-freq 500 --hotwords 150000";
 
                 STARTUPINFOW si = {};
                 si.cb = sizeof(si);
@@ -719,10 +722,11 @@ struct RegisterWindow {
                     CloseHandle(pi.hProcess);
 
                     if (waitResult == WAIT_OBJECT_0) {
-                        if (GetFileAttributesW(dictBinPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                            detail += L"编译完成; ";
+                        if (GetFileAttributesW(dictBinPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
+                            GetFileAttributesW(hotwordsBinPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                            detail += L"编译完成 (含热词缓存); ";
                         } else {
-                            detail += L"编译失败 (dict.bin 未生成); ";
+                            detail += L"编译失败 (dict.bin 或 dict_hotwords.bin 未生成); ";
                             r.detail = detail;
                             r.success = false;
                             return r;

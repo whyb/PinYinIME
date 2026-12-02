@@ -17,6 +17,7 @@
 // Both DLL and EXE call RegisterWindowMessageW with this string to get a
 // consistent message ID across process boundaries.
 #define PinyinIME_MSG_OPEN_SETTINGS      L"PinyinIME_OpenSettings"
+#define PinyinIME_MSG_SETTINGS_CHANGED   L"PinyinIME_SettingsChanged"
 
 // ── Shared dictionary file mapping ─────────────────────────────────────
 // Session-local file mapping containing the serialized FlatTrie dictionary.

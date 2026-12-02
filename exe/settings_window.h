@@ -14,6 +14,7 @@
 #include <algorithm>
 #include "../shared/pinyin_settings.h"
 #include "../shared/utf_utils.h"
+#include "../shared/ime_ipc.h"
 #include "registration.h"
 #include "uninstall_window.h"
 #include "register_window.h"
@@ -280,6 +281,24 @@ struct SettingsWindow {
         int gy=S(36);
         // ━━ 基本设置 ━━
         addLabel(L"━━ 基本设置 ━━",S(15),gy,S(200),S(18));gy+=S(22);
+        addLabel(L"输入方式:",S(20),gy,S(80),S(20));
+        HWND hInputMode=addCombo(409,S(100),gy-S(2),S(90),S(160));
+        SendMessageW(hInputMode,CB_ADDSTRING,0,(LPARAM)L"全拼");
+        SendMessageW(hInputMode,CB_ADDSTRING,0,(LPARAM)L"双拼");
+        SendMessageW(hInputMode,CB_SETCURSEL,m_temp.inputMode==InputMode::DoublePinyin?1:0,0);
+        addLabel(L"双拼方案:",S(205),gy,S(80),S(20));
+        HWND hDoublePinyin=addCombo(410,S(290),gy-S(2),S(220),S(240));
+        for(int i=0;i<kDoublePinyinSchemeCount;i++)
+            SendMessageW(hDoublePinyin,CB_ADDSTRING,0,(LPARAM)kDoublePinyinSchemes[i].displayName);
+        int schemeIdx=0;
+        for(int i=0;i<kDoublePinyinSchemeCount;i++){
+            if(std::string(kDoublePinyinSchemes[i].id)==doublePinyinSchemeToConfig(m_temp.doublePinyinScheme)){
+                schemeIdx=i;break;
+            }
+        }
+        SendMessageW(hDoublePinyin,CB_SETCURSEL,schemeIdx,0);
+        EnableWindow(hDoublePinyin,m_temp.inputMode==InputMode::DoublePinyin);
+        gy+=S(28);
         addCheck(L"繁体中文模式",401,S(20),gy,S(140),S(20),m_temp.useTraditional);
         addCheck(L"竖排候选框",404,S(170),gy,S(120),S(20),m_temp.verticalLayout);
         addCheck(L"中文标点符号（，。）",405,S(300),gy,S(180),S(20),m_temp.chinesePunctuation);gy+=S(24);
@@ -510,6 +529,20 @@ struct SettingsWindow {
         case WM_COMMAND:{
             int id=LOWORD(wp),code=HIWORD(wp);
             if(!self)break;
+            if((id==409||id==410)&&code==CBN_SELCHANGE){
+                if(id==409){
+                    int sel=(int)SendMessageW(GetDlgItem(hwnd,409),CB_GETCURSEL,0,0);
+                    self->m_temp.inputMode=(sel==1)?InputMode::DoublePinyin:InputMode::FullPinyin;
+                    EnableWindow(GetDlgItem(hwnd,410),self->m_temp.inputMode==InputMode::DoublePinyin);
+                }else{
+                    int sel=(int)SendMessageW(GetDlgItem(hwnd,410),CB_GETCURSEL,0,0);
+                    if(sel>=0&&sel<kDoublePinyinSchemeCount)
+                        self->m_temp.doublePinyinScheme=doublePinyinSchemeFromConfig(kDoublePinyinSchemes[sel].id);
+                    else
+                        self->m_temp.doublePinyinScheme=DoublePinyinScheme::Natural;
+                }
+                return 0;
+            }
             if(id==701&&code==CBN_SELCHANGE){
                 int sel=(int)SendMessageW(GetDlgItem(hwnd,701),CB_GETCURSEL,0,0);
                 if(sel>=0&&sel<PinyinSettings::SKIN_COUNT){self->m_selectedSkin=sel;self->m_temp.applySkin(sel);
@@ -560,6 +593,12 @@ struct SettingsWindow {
                 self->m_temp.useTraditional=(IsDlgButtonChecked(hwnd,401)==BST_CHECKED);
                 self->m_temp.verticalLayout=(IsDlgButtonChecked(hwnd,404)==BST_CHECKED);
                 self->m_temp.chinesePunctuation=(IsDlgButtonChecked(hwnd,405)==BST_CHECKED);
+                {int im=(int)SendMessageW(GetDlgItem(hwnd,409),CB_GETCURSEL,0,0);
+                 self->m_temp.inputMode=(im==1)?InputMode::DoublePinyin:InputMode::FullPinyin;}
+                {int sp=(int)SendMessageW(GetDlgItem(hwnd,410),CB_GETCURSEL,0,0);
+                 self->m_temp.doublePinyinScheme=(sp>=0&&sp<kDoublePinyinSchemeCount)
+                    ?doublePinyinSchemeFromConfig(kDoublePinyinSchemes[sp].id)
+                    :DoublePinyinScheme::Natural;}
                 {int cs=(int)SendMessageW(GetDlgItem(hwnd,402),CB_GETCURSEL,0,0);
                  if(cs>=0&&cs<=6)self->m_temp.candidateCount=cs+3;}
                 {int fs=(int)SendMessageW(GetDlgItem(hwnd,403),CB_GETCURSEL,0,0);
@@ -580,8 +619,17 @@ struct SettingsWindow {
                 self->m_temp.enableBracketPage=(IsDlgButtonChecked(hwnd,923)==BST_CHECKED);
                 self->m_temp.showSettingsGear=(IsDlgButtonChecked(hwnd,924)==BST_CHECKED);
                 self->m_temp.roundedCorner=(IsDlgButtonChecked(hwnd,926)==BST_CHECKED);
-                g_settings=self->m_temp;
-                g_settings.saveToFile(getModuleDirectory(nullptr)+"pinyin_config.ini");
+                {
+                    std::string configPath=getModuleDirectory(nullptr)+"pinyin_config.ini";
+                    if(!self->m_temp.saveToFile(configPath)){
+                        MessageBoxW(hwnd,L"保存设置失败。请确认程序目录可写后重试。",L"PinyinIME",
+                            MB_OK|MB_ICONERROR);
+                        return 0;
+                    }
+                    g_settings=self->m_temp;
+                    UINT settingsChanged=RegisterWindowMessageW(PinyinIME_MSG_SETTINGS_CHANGED);
+                    if(settingsChanged)PostMessageW(HWND_BROADCAST,settingsChanged,0,0);
+                }
                 DestroyWindow(hwnd);return 0;}
             if(id==902){DestroyWindow(hwnd);return 0;}
             break;}

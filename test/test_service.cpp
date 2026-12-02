@@ -118,14 +118,14 @@ public:
         LOG("[TestService] Creating IPC objects... (DACL: %s)\n",
             sd.hasDacl() ? "OK" : "NULL");
 
-        // Create events (manual-reset to prevent signal loss)
+        // Query/stop use manual-reset; reply matches production auto-reset semantics.
         m_hEvtQuery.reset(CreateEventW(&sd, TRUE, FALSE, TEST_IPC_EVT_QUERY));
         if (!m_hEvtQuery.valid()) {
             LOG("[TestService] FAIL: EvtQuery (err=%lu)\n", GetLastError());
             return false;
         }
 
-        m_hEvtReply.reset(CreateEventW(&sd, TRUE, FALSE, TEST_IPC_EVT_REPLY));
+        m_hEvtReply.reset(CreateEventW(&sd, FALSE, FALSE, TEST_IPC_EVT_REPLY));
         if (!m_hEvtReply.valid()) {
             LOG("[TestService] FAIL: EvtReply (err=%lu)\n", GetLastError());
             return false;
@@ -242,17 +242,25 @@ private:
         input[IPC_MAX_INPUT_LEN - 1] = '\0';
         std::string query(input, strnlen(input, inputLen));
 
-        LOG("  [%llu] Query: \"%s\"", queryId, query.c_str());
+        const IpcQueryMode queryMode =
+            static_cast<IpcQueryMode>(hdr->reserved[0]);
+        LOG("  [%llu] Query (mode=%u): \"%s\"", queryId,
+            static_cast<uint32_t>(queryMode), query.c_str());
 
-        auto results = m_dictReader.query(query, IPC_MAX_CANDIDATES);
+        std::vector<std::pair<std::string, int>> results;
+        if (queryMode == IPC_QUERY_MODE_COMPOSE) {
+            results = m_dictReader.compose(query, IPC_MAX_CANDIDATES);
+        } else {
+            results = m_dictReader.query(query, IPC_MAX_CANDIDATES);
 
-        // Augment with hot cache
-        if (m_hotCache.isLoaded()) {
-            auto hotResults = m_hotCache.query(query, 32);
-            std::unordered_set<std::string> seen;
-            for (auto& r : results) seen.insert(r.first);
-            for (auto& h : hotResults) {
-                if (seen.insert(h.first).second) results.push_back(h);
+            // Augment with hot cache
+            if (m_hotCache.isLoaded()) {
+                auto hotResults = m_hotCache.query(query, 32);
+                std::unordered_set<std::string> seen;
+                for (auto& r : results) seen.insert(r.first);
+                for (auto& h : hotResults) {
+                    if (seen.insert(h.first).second) results.push_back(h);
+                }
             }
         }
 

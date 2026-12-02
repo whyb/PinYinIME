@@ -5,6 +5,15 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// windows.h may already have been included by the translation unit before
+// NOMINMAX was defined.  Remove its function-like macros before including
+// shared headers that use std::min/std::max.
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 #include <windows.h>
 #include <msctf.h>
 #include <gdiplus.h>
@@ -246,6 +255,7 @@ public:
     void showCandidateWindow();
     void hideCandidateWindow();
     void handleKeyCommit(int candidateIndex);
+    bool shouldHandleDoublePinyinSemicolon() const;
 
     // Check if a key event matches the configured toggle hotkey
     bool isToggleHotkey(DWORD vk, bool ctrl, bool alt, bool win) const {

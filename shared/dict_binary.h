@@ -6,7 +6,11 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
 
 constexpr uint32_t DICT_BIN_MAGIC       = 0x32424450;
 constexpr uint32_t DICT_BIN_VERSION     = 2;
@@ -41,6 +45,7 @@ public:
     BinaryDictReader() = default;
 
     bool attach(void* mappingBase) {
+        m_maxKeyLength = 0;
         m_base = static_cast<char*>(mappingBase);
         m_header = static_cast<DictFileHeader*>(mappingBase);
         if (!m_header || m_header->magic != DICT_BIN_MAGIC) { m_base = nullptr; m_header = nullptr; return false; }
@@ -96,6 +101,20 @@ public:
             if (!inBounds(kpOff, kpSize)) { m_base = nullptr; m_header = nullptr; return false; }
             m_keyPool = m_base + kpOff;
             m_keyPoolSize = kpSize;
+
+            // New compilers can persist the maximum key length in reserved[2].
+            // For older dictionaries, scan the key pool once during attach.
+            m_maxKeyLength = m_header->reserved[2];
+            if (m_maxKeyLength == 0) {
+                size_t maxLen = 0;
+                for (uint32_t i = 0; i < m_keyCount; ++i) {
+                    uint32_t off = m_keyOffsets[i];
+                    if (off >= m_keyPoolSize) continue;
+                    size_t len = strnlen(m_keyPool + off, m_keyPoolSize - off);
+                    if (len > maxLen) maxLen = len;
+                }
+                m_maxKeyLength = static_cast<uint32_t>(maxLen);
+            }
         } else {
             // v2: DAT format — validate arrays
             uint32_t sc = m_header->state_count;
@@ -293,10 +312,179 @@ public:
         return out;
     }
 
+    size_t maxKeyLength() const { return m_maxKeyLength; }
+
+    // ── Generic sentence composition ───────────────────────────────────
+    //
+    // Treat the input as a lattice: at each position, every exact dictionary
+    // key starting there is a token edge. A bounded beam keeps multiple
+    // segmentation paths and prefers diverse last-token lengths so long
+    // phrases are not discarded merely because single characters are more
+    // frequent. This is dictionary-driven and contains no sentence-specific
+    // rules.
+    std::vector<std::pair<std::string, int>> compose(const std::string& input,
+                                                      size_t maxResults = 0) const {
+        constexpr size_t kMaxPathsPerPosition = 48;
+        constexpr size_t kMaxWordsPerKey = 8;
+        constexpr size_t kMaxComposeInput = 256;
+
+        std::vector<std::pair<std::string, int>> out;
+        if (!isReady() || input.empty() || maxKeyLength() == 0) return out;
+
+        std::string key;
+        key.reserve(input.size());
+        for (unsigned char ch : input) {
+            if (ch >= 'A' && ch <= 'Z') {
+                key.push_back(static_cast<char>(ch - 'A' + 'a'));
+            } else if (ch >= 'a' && ch <= 'z') {
+                key.push_back(static_cast<char>(ch));
+            } else if (ch == '\'' || ch == ' ') {
+                // Explicit syllable separators do not affect the canonical
+                // concatenated lookup key.
+                continue;
+            } else {
+                return out;
+            }
+        }
+        if (key.empty() || key.size() > kMaxComposeInput) return out;
+
+        struct Path {
+            std::string text;
+            double score = 0.0;
+            uint32_t tokenCount = 0;
+            size_t lastKeyLength = 0;
+        };
+
+        std::vector<std::vector<Path>> states(key.size() + 1);
+        states[0].push_back(Path{});
+        const size_t longestKey = (std::min)(key.size(), maxKeyLength());
+
+        auto pruneBeam = [&](std::vector<Path>& paths) {
+            if (paths.empty()) return;
+            std::sort(paths.begin(), paths.end(), [](const Path& a, const Path& b) {
+                return a.score > b.score;
+            });
+
+            // Keep the best path for every distinct final-token length first
+            // (up to the beam limit), then fill the remaining capacity by score.
+            std::vector<Path> beam;
+            beam.reserve(kMaxPathsPerPosition);
+            std::unordered_set<std::string> beamTexts;
+            std::unordered_set<size_t> lastLengths;
+
+            for (const Path& path : paths) {
+                if (beam.size() >= kMaxPathsPerPosition) break;
+                if (beamTexts.count(path.text)) continue;
+                if (!lastLengths.insert(path.lastKeyLength).second) continue;
+                beamTexts.insert(path.text);
+                beam.push_back(path);
+            }
+            for (const Path& path : paths) {
+                if (beam.size() >= kMaxPathsPerPosition) break;
+                if (!beamTexts.insert(path.text).second) continue;
+                beam.push_back(path);
+            }
+            paths = std::move(beam);
+        };
+
+        auto appendPath = [&](std::vector<Path>& bucket, Path&& candidate) {
+            bucket.push_back(std::move(candidate));
+            // Bound memory even before this position becomes the current pos.
+            if (bucket.size() > kMaxPathsPerPosition * 4) {
+                pruneBeam(bucket);
+            }
+        };
+
+        for (size_t pos = 0; pos < key.size(); ++pos) {
+            pruneBeam(states[pos]);
+            if (states[pos].empty()) continue;
+
+            const size_t maxLen = (std::min)(longestKey, key.size() - pos);
+            for (const Path& path : states[pos]) {
+                for (size_t len = 1; len <= maxLen; ++len) {
+                    const size_t nextPos = pos + len;
+                    std::string tokenKey = key.substr(pos, len);
+
+                    uint32_t entryCount = 0;
+                    const DictFileEntry* entries = find(tokenKey, entryCount);
+                    if (!entries || entryCount == 0) continue;
+
+                    uint32_t take = (std::min)(entryCount, static_cast<uint32_t>(kMaxWordsPerKey));
+                    for (uint32_t i = 0; i < take; ++i) {
+                        const char* rawWord = getWord(entries[i].word_offset);
+                        if (!rawWord || rawWord[0] == '\0') continue;
+
+                        std::string word(rawWord);
+                        if (word.empty()) continue;
+
+                        const size_t chars = utf8CharLength(word);
+                        const int freq = (std::max)(entries[i].frequency, 1);
+
+                        // Normalized log probability plus a length reward and
+                        // an explicit per-token insertion cost. Without the
+                        // insertion cost, summing many high-frequency single
+                        // characters would outrank a correct multi-character
+                        // phrase key.
+                        constexpr double kFrequencyDenominator = 1.0e7;
+                        constexpr double kTokenPenalty = 8.0;
+                        constexpr double kCharReward = 1.0;
+                        const double tokenScore =
+                            std::log((static_cast<double>(freq) + 1.0) /
+                                     kFrequencyDenominator) -
+                            kTokenPenalty +
+                            kCharReward * static_cast<double>(chars);
+
+                        Path candidate = path;
+                        candidate.text += word;
+                        candidate.score += tokenScore;
+                        candidate.tokenCount++;
+                        candidate.lastKeyLength = len;
+
+                        // An exact whole-input phrase is a strong signal, but
+                        // composition still remains available for other splits.
+                        if (nextPos == key.size() && candidate.tokenCount == 1) {
+                            candidate.score += 2.0;
+                        }
+                        appendPath(states[nextPos], std::move(candidate));
+                    }
+                }
+            }
+        }
+
+        pruneBeam(states[key.size()]);
+        std::vector<Path> completed = std::move(states[key.size()]);
+        if (completed.empty()) return out;
+        std::sort(completed.begin(), completed.end(), [](const Path& a, const Path& b) {
+            return a.score > b.score;
+        });
+
+        const size_t limit = maxResults == 0 ? 32 : maxResults;
+        std::unordered_set<std::string> emitted;
+        for (const Path& path : completed) {
+            if (out.size() >= limit) break;
+            if (path.text.empty() || !emitted.insert(path.text).second) continue;
+
+            const double scaled = std::llround(path.score * 100.0);
+            const long long lo = (std::numeric_limits<int>::min)();
+            const long long hi = (std::numeric_limits<int>::max)();
+            const long long clamped = (std::max)(lo, (std::min)(hi, static_cast<long long>(scaled)));
+            out.emplace_back(path.text, static_cast<int>(clamped));
+        }
+        return out;
+    }
+
     size_t stateCount() const { return m_version >= 3 ? m_keyCount : (m_header ? m_header->state_count : 0); }
     size_t entryCount() const { return m_header ? m_header->entry_count : 0; }
 
 private:
+    static size_t utf8CharLength(const std::string& text) {
+        size_t count = 0;
+        for (unsigned char ch : text) {
+            if ((ch & 0xC0) != 0x80) ++count;
+        }
+        return count;
+    }
+
     char*            m_base = nullptr;
     DictFileHeader*  m_header = nullptr;
     uint32_t         m_version = 0;
@@ -308,6 +496,7 @@ private:
 
     // v3 sorted array
     uint32_t         m_keyCount = 0;
+    uint32_t         m_maxKeyLength = 0;
     uint32_t*        m_keyOffsets = nullptr;
     uint32_t*        m_keyStarts = nullptr;
     uint32_t*        m_keyCounts = nullptr;

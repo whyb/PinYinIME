@@ -1,6 +1,15 @@
 // dll/pinyin_engine.h — PinyinEngine (从 main.cpp 提取, 适配 DLL)
 // 核心拼音搜索引擎: 字典查询 + DP分词 + 自学习
 #pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -9,6 +18,7 @@
 #include <algorithm>
 #include "dict_client.h"
 #include "../shared/pinyin_settings.h"
+#include "../shared/double_pinyin.h"
 #include "../shared/utf_utils.h"
 
 extern HINSTANCE g_hDllInst;
@@ -17,7 +27,10 @@ class PinyinEngine {
 public:
     DictClient m_dict;
     std::unordered_map<std::string, std::vector<std::pair<std::string,int>>> m_userDict;
+    // Raw user keystrokes. In double-pinyin mode this remains the scheme code.
     std::string m_buffer;
+    // Canonical full-pinyin key used for dictionary lookup and learning.
+    std::string m_lookupKey;
     std::vector<std::pair<std::string,int>> m_candidates;
     int m_pageIndex = 0;
     bool m_userDictDirty = false;
@@ -40,6 +53,16 @@ public:
     void init() {
         m_dict.init();
         loadUserDict();
+    }
+
+    bool reloadSettings() {
+        if (!m_pSettings) return false;
+        PinyinSettings loaded;
+        const std::string path = getModuleDirectory(g_hDllInst) + "pinyin_config.ini";
+        if (!loaded.loadFromFile(path)) return false;
+        *m_pSettings = loaded;
+        clear();
+        return true;
     }
 
     void shutdown() {
@@ -113,8 +136,13 @@ public:
 
     void clear() {
         m_buffer.clear();
+        m_lookupKey.clear();
         m_candidates.clear();
         m_pageIndex = 0;
+    }
+
+    std::string displayBuffer() const {
+        return !m_lookupKey.empty() ? m_lookupKey : m_buffer;
     }
 
     void addChar(char c) {
@@ -125,7 +153,11 @@ public:
     void backspace() {
         if (m_buffer.empty()) return;
         m_buffer.pop_back();
-        if (m_buffer.empty()) { m_candidates.clear(); m_pageIndex = 0; }
+        if (m_buffer.empty()) {
+            m_lookupKey.clear();
+            m_candidates.clear();
+            m_pageIndex = 0;
+        }
         else updateCandidates();
     }
 
@@ -358,9 +390,24 @@ public:
         m_candidates.clear();
         m_sylCache.clear();  // Reset per-keystroke syllable cache
         m_pageIndex = 0;
-        if (m_buffer.empty()) return;
-        std::string lookup = m_buffer;
-        for (char& ch : lookup) if (ch >= 'A' && ch <= 'Z') ch += 32;
+        if (m_buffer.empty()) {
+            m_lookupKey.clear();
+            return;
+        }
+
+        m_lookupKey.clear();
+        if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
+            // Double-pinyin mode is strict: never fall back to treating the
+            // raw scheme code as full pinyin.
+            if (!DoublePinyin::TryDecodeBest(
+                    m_buffer, m_pSettings->doublePinyinScheme, m_lookupKey)) {
+                return;
+            }
+        } else {
+            m_lookupKey = DoublePinyin::NormalizeFullPinyin(m_buffer);
+        }
+        if (m_lookupKey.empty()) return;
+        const std::string& lookup = m_lookupKey;
 
         // The IPC service returns results in exact-first-then-prefix order
         // (BinaryDictReader::query). We preserve that order — don't re-sort
@@ -401,7 +448,20 @@ public:
             }
         }
 
-        // 4. DP segmentation combinations (appended after all dict results)
+        // 4. Sentence composition for long or otherwise unproductive queries.
+        // Compose scores are internal ordering hints, not real dictionary
+        // frequencies, so they must not replace normal candidate frequencies.
+        if (lookup.size() >= 8 || dictVec.empty()) {
+            auto composed = m_dict.compose(lookup);
+            std::stable_sort(composed.begin(), composed.end(),
+                [](const auto& a, const auto& b) { return a.freq > b.freq; });
+            for (auto& p : composed) {
+                if (seen.insert(p.word).second)
+                    dictVec.push_back({p.word, 1});
+            }
+        }
+
+        // 5. DP segmentation combinations (appended after all dict results)
         std::vector<std::pair<std::string,int>> dpVec;
         if (lookup.size() >= 3) {
             auto segs = segmentPinyin(lookup);
@@ -438,8 +498,8 @@ public:
         int globalIdx = m_pageIndex * getPageSize() + index;
         if (globalIdx < 0 || globalIdx >= (int)m_candidates.size()) return "";
         auto& selected = m_candidates[globalIdx];
-        std::string lowerKey = m_buffer;
-        for (char& ch : lowerKey) if (ch >= 'A' && ch <= 'Z') ch += 32;
+        std::string lowerKey = m_lookupKey;
+        if (lowerKey.empty()) lowerKey = DoublePinyin::NormalizeFullPinyin(m_buffer);
         m_userDict[lowerKey].push_back({selected.first, selected.second + 1});
         auto& vec = m_userDict[lowerKey];
         std::unordered_map<std::string, int> dedup;

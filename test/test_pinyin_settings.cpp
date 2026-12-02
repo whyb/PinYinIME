@@ -1,0 +1,99 @@
+// Settings persistence compatibility test for full/double-pinyin modes.
+#include <windows.h>
+
+#include <cstdio>
+#include <fstream>
+#include <string>
+
+#include "../shared/pinyin_settings.h"
+
+namespace {
+
+bool WriteFile(const std::string& path, const char* text) {
+    std::ofstream out(path, std::ios::trunc);
+    if (!out.is_open()) return false;
+    out << text;
+    out.flush();
+    return out.good();
+}
+
+}  // namespace
+
+int main() {
+    char tempDir[MAX_PATH] = {};
+    if (GetTempPathA(MAX_PATH, tempDir) == 0) {
+        std::fprintf(stderr, "FAIL: GetTempPathA\n");
+        return 1;
+    }
+
+    const std::string oldPath = std::string(tempDir) + "pinyinime_settings_old.ini";
+    const std::string newPath = std::string(tempDir) + "pinyinime_settings_new.ini";
+
+    int failures = 0;
+    if (!WriteFile(oldPath,
+                   "# old config without new keys\n"
+                   "useTraditional=1\n"
+                   "candidateCount=7\n"
+                   "fuzzyZ_Zh=1\n"
+                   "enableBracketPage=0\n")) {
+        std::fprintf(stderr, "FAIL: write old config\n");
+        return 1;
+    }
+
+    PinyinSettings oldSettings;
+    if (!oldSettings.loadFromFile(oldPath)) {
+        std::fprintf(stderr, "FAIL: load old config\n");
+        ++failures;
+    } else {
+        if (oldSettings.inputMode != InputMode::FullPinyin) {
+            std::fprintf(stderr, "FAIL: old config must default to full pinyin\n");
+            ++failures;
+        }
+        if (oldSettings.doublePinyinScheme != DoublePinyinScheme::Natural) {
+            std::fprintf(stderr, "FAIL: old config must default to natural scheme\n");
+            ++failures;
+        }
+        if (!oldSettings.useTraditional || oldSettings.candidateCount != 7 ||
+            !oldSettings.fuzzyZ_Zh || oldSettings.enableBracketPage) {
+            std::fprintf(stderr, "FAIL: old settings were not preserved\n");
+            ++failures;
+        }
+    }
+
+    PinyinSettings saved;
+    saved.inputMode = InputMode::DoublePinyin;
+    saved.doublePinyinScheme = DoublePinyinScheme::Flypy;
+    saved.useTraditional = true;
+    saved.candidateCount = 9;
+    saved.fuzzyIn_Ing = true;
+    if (!saved.saveToFile(newPath)) {
+        std::fprintf(stderr, "FAIL: save new config\n");
+        ++failures;
+    } else {
+        PinyinSettings loaded;
+        if (!loaded.loadFromFile(newPath)) {
+            std::fprintf(stderr, "FAIL: reload new config\n");
+            ++failures;
+        } else if (loaded.inputMode != InputMode::DoublePinyin ||
+                   loaded.doublePinyinScheme != DoublePinyinScheme::Flypy ||
+                   !loaded.useTraditional || loaded.candidateCount != 9 ||
+                   !loaded.fuzzyIn_Ing) {
+            std::fprintf(stderr, "FAIL: new settings round-trip\n");
+            ++failures;
+        }
+        if (GetFileAttributesA((newPath + ".tmp").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::fprintf(stderr, "FAIL: save left a temporary file\n");
+            ++failures;
+        }
+    }
+
+    DeleteFileA(oldPath.c_str());
+    DeleteFileA(newPath.c_str());
+
+    if (failures != 0) {
+        std::fprintf(stderr, "%d settings test(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("All pinyin settings tests passed\n");
+    return 0;
+}

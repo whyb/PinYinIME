@@ -123,7 +123,9 @@ public:
     //
     // Thread-safety: NOT thread-safe. Call from a single thread.
     //
-    std::vector<std::pair<std::string, int>> query(const std::string& pinyin) {
+    std::vector<std::pair<std::string, int>> query(
+        const std::string& pinyin,
+        IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP) {
         std::vector<std::pair<std::string, int>> results;
 
         if (!m_connected || pinyin.empty()) {
@@ -196,6 +198,7 @@ public:
         hdr->output_count = 0;
         hdr->output_total = 0;
         hdr->error_code = IPC_ERROR_NONE;
+        hdr->reserved[0] = static_cast<uint32_t>(mode);
 
         // Memory barrier: ensure all writes are visible before setting status
         MemoryBarrier();
@@ -257,6 +260,10 @@ public:
                             IPC_STATUS_IDLE);
 
         return results;
+    }
+
+    std::vector<std::pair<std::string, int>> compose(const std::string& pinyin) {
+        return query(pinyin, IPC_QUERY_MODE_COMPOSE);
     }
 
     // ── Convenience: exact lookup (matches old PinyinDict::find) ────────

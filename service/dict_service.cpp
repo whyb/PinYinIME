@@ -372,19 +372,29 @@ private:
             return;
         }
 
-        // Combined exact + prefix lookup (shared logic in BinaryDictReader::query)
-        auto sorted = m_dictReader.query(query, IPC_MAX_CANDIDATES);
+        const IpcQueryMode queryMode =
+            static_cast<IpcQueryMode>(hdr->reserved[0]);
+        std::vector<std::pair<std::string, int>> sorted;
 
-        // Augment with hot cache (fast prefix-matched multi-char words)
-        if (m_hotCache.isLoaded()) {
-            auto hotResults = m_hotCache.query(query, 32);
-            // Merge: add hot words not already in sorted, with frequencies
-            // from the hot cache. Hot cache entries are sorted by freq desc.
-            std::unordered_set<std::string> seen;
-            for (auto& s : sorted) seen.insert(s.first);
-            for (auto& h : hotResults) {
-                if (seen.insert(h.first).second) {
-                    sorted.push_back(h);
+        if (queryMode == IPC_QUERY_MODE_COMPOSE) {
+            // Dictionary-driven sentence composition. Hot-cache entries are
+            // lookup-only and are intentionally not mixed into this path.
+            sorted = m_dictReader.compose(query, IPC_MAX_CANDIDATES);
+        } else {
+            // Combined exact + prefix lookup (shared logic in BinaryDictReader::query)
+            sorted = m_dictReader.query(query, IPC_MAX_CANDIDATES);
+
+            // Augment with hot cache (fast prefix-matched multi-char words)
+            if (m_hotCache.isLoaded()) {
+                auto hotResults = m_hotCache.query(query, 32);
+                // Merge: add hot words not already in sorted, with frequencies
+                // from the hot cache. Hot cache entries are sorted by freq desc.
+                std::unordered_set<std::string> seen;
+                for (auto& s : sorted) seen.insert(s.first);
+                for (auto& h : hotResults) {
+                    if (seen.insert(h.first).second) {
+                        sorted.push_back(h);
+                    }
                 }
             }
         }
@@ -413,8 +423,9 @@ private:
 
         // Log query summary
         if (outCount > 0 || queryId <= 3 || queryId % 100 == 0) {
-            LOG("Q#%llu: '%s' -> total=%u sent=%u/%u",
-                queryId, query.c_str(), totalFound, outCount, totalFound);
+            LOG("Q#%llu: '%s' mode=%u -> total=%u sent=%u/%u",
+                queryId, query.c_str(), static_cast<uint32_t>(queryMode),
+                totalFound, outCount, totalFound);
             if (outCount > 0) {
                 LOG("  top: '%s' (freq=%d)", sorted[0].first.c_str(), sorted[0].second);
             }
@@ -493,15 +504,29 @@ int wmain(int argc, wchar_t* argv[])
         }
     }
 
-    // ── Auto-compile dict.bin if missing ─────────────────────────────────
-    if (GetFileAttributesW(dictPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        LOG("dict.bin NOT FOUND, attempting auto-compile...");
+    // ── Auto-compile dict.bin / hotword cache if missing ─────────────────
+    std::wstring hotwordsPath = dictPath;
+    const size_t dictSlash = hotwordsPath.find_last_of(L"\\/");
+    const size_t dictDot = hotwordsPath.rfind(L'.');
+    if (dictDot != std::wstring::npos &&
+        (dictSlash == std::wstring::npos || dictDot > dictSlash)) {
+        hotwordsPath.resize(dictDot);
+    }
+    hotwordsPath += L"_hotwords.bin";
+    const bool dictMissing = GetFileAttributesW(dictPath.c_str()) == INVALID_FILE_ATTRIBUTES;
+    const bool hotwordsMissing = GetFileAttributesW(hotwordsPath.c_str()) == INVALID_FILE_ATTRIBUTES;
+    if (dictMissing || hotwordsMissing) {
+        if (dictMissing) {
+            LOG("dict.bin NOT FOUND, attempting auto-compile...");
+        } else {
+            LOG("dict_hotwords.bin NOT FOUND, rebuilding dictionary and hotword cache...");
+        }
         std::wstring compilerPath = dir + L"dict_compiler.exe";
         std::wstring cnDictsPath  = dir + L"cn_dicts";
 
         if (GetFileAttributesW(compilerPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
             GetFileAttributesW(cnDictsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            std::wstring cmdLine = L"\"" + compilerPath + L"\" \"" + cnDictsPath + L"\" \"" + dictPath + L"\"";
+            std::wstring cmdLine = L"\"" + compilerPath + L"\" \"" + cnDictsPath + L"\" \"" + dictPath + L"\" --max-chars 16 --phrase-min-freq 500 --hotwords 150000";
             LOG("Running: %ls", cmdLine.c_str());
 
             STARTUPINFOW si = {}; si.cb = sizeof(si);
@@ -518,6 +543,11 @@ int wmain(int argc, wchar_t* argv[])
                 CloseHandle(pi.hProcess);
                 if (GetFileAttributesW(dictPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
                     LOG("dict.bin compiled successfully");
+                    if (GetFileAttributesW(hotwordsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        LOG("dict_hotwords.bin compiled successfully");
+                    } else {
+                        LOG("WARNING: dict_hotwords.bin was not generated");
+                    }
                 } else {
                     LOG("dict.bin compilation FAILED");
                 }

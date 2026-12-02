@@ -102,6 +102,23 @@ public:
         return result;
     }
 
+    // ── Generic sentence composition ────────────────────────────────────
+    //
+    // Sends the complete canonical pinyin string to the service, which
+    // performs dictionary-driven lattice/beam composition. The returned
+    // text may span multiple dictionary tokens.
+    std::vector<Entry> compose(const std::string& key) {
+        std::vector<Entry> result;
+        if (key.empty() || !m_ipc.isConnected()) return result;
+
+        auto candidates = m_ipc.compose(key);
+        result.reserve(candidates.size());
+        for (auto& c : candidates) {
+            result.emplace_back(std::move(c.first), c.second);
+        }
+        return result;
+    }
+
     // ── Prefix search ───────────────────────────────────────────────────
     //
     // Sends the prefix to the service. The service does both exact lookup

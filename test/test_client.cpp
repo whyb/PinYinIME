@@ -80,7 +80,7 @@ public:
         m_hEvtReply.reset();
     }
 
-    std::vector<std::pair<std::string, int>> query(const std::string& pinyin) {
+    std::vector<std::pair<std::string, int>> query(const std::string& pinyin, IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP) {
         std::vector<std::pair<std::string, int>> results;
         if (pinyin.empty()) return results;
 
@@ -115,6 +115,7 @@ public:
         hdr->output_count = 0;
         hdr->output_total = 0;
         hdr->error_code = IPC_ERROR_NONE;
+        hdr->reserved[0] = static_cast<uint32_t>(mode);
 
         MemoryBarrier();
 
@@ -237,10 +238,10 @@ static TestCase g_tests[] = {
 // event races between rapid successive calls. Retry up to 3 times with
 // increasing delay when empty results are returned in < 1ms (indicates a
 // spurious wakeup rather than a genuine empty result from the dict).
-std::vector<std::pair<std::string, int>> robustQuery(TestIpcClient& client, const std::string& key) {
+std::vector<std::pair<std::string, int>> robustQuery(TestIpcClient& client, const std::string& key, IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP) {
     for (int retry = 0; retry < 3; retry++) {
         DWORD t0 = GetTickCount();
-        auto result = client.query(key);
+        auto result = client.query(key, mode);
         DWORD elapsed = GetTickCount() - t0;
         if (!result.empty() || elapsed > 5) {
             // Either got results, or genuinely timed out (50ms+)
@@ -332,6 +333,16 @@ int main(int argc, char* argv[]) {
     if (validateQuery("nihao")) passed++; else failed++;
     if (validateQuery("zhongguo")) passed++; else failed++;
     if (validateQuery("shijie")) passed++; else failed++;
+
+    const auto composed = robustQuery(client,
+        "chuangqianmingyueguangysdss", IPC_QUERY_MODE_COMPOSE);
+    if (!composed.empty() && composed.front().first == "床前明月光疑是地上霜") {
+        LOG("  compose sentence → '%s'  ✅ PASS\n", composed.front().first.c_str());
+        passed++;
+    } else {
+        LOG("  compose sentence → wrong/empty result  ❌ FAIL\n");
+        failed++;
+    }
 
     // Summary
     LOG("\n");

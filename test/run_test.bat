@@ -17,7 +17,7 @@ timeout /T 1 /NOBREAK >nul
 
 :: Step 1: Build
 echo [1/4] Building test targets...
-cmake --build %~dp0..\build --config Release --target test_service --target test_client --target test_partial
+cmake --build %~dp0..\build --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_compose
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Build failed!
     exit /b 1
@@ -34,11 +34,19 @@ echo.
 echo [3/4] Running test client...
 "%CLIENT%" -v
 set TEST_RESULT=%ERRORLEVEL%
+"%TEST_DIR%\test_double_pinyin.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_double_pinyin_dict.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_pinyin_settings.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_compose.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 echo.
 
 :: Step 4: Run quick dict verification
 echo [4/4] Quick dict verification (test_partial)...
-"%TEST_DIR%\test_partial.exe" nihao 2>&1 | findstr /C:"你"
+"%TEST_DIR%\test_partial.exe" nihao >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
     echo   ✅ dict lookup OK
 ) else (

@@ -1,0 +1,247 @@
+#include "../shared/double_pinyin.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <iostream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void Expect(bool condition, const std::string& message) {
+    if (!condition) {
+        std::cerr << "FAIL: " << message << '\n';
+        ++g_failures;
+    }
+}
+
+void ExpectEqual(const std::string& actual, const std::string& expected, const std::string& message) {
+    if (actual != expected) {
+        std::cerr << "FAIL: " << message << " (expected '" << expected
+                  << "', got '" << actual << "')\n";
+        ++g_failures;
+    }
+}
+
+void ExpectScheme(
+    DoublePinyinScheme scheme,
+    const std::string& raw,
+    const std::string& expected,
+    const std::string& message) {
+    ExpectEqual(DoublePinyin::DecodeBest(raw, scheme), expected, message);
+}
+
+void ExpectStrictScheme(
+    DoublePinyinScheme scheme,
+    const std::string& raw,
+    const std::string& expected,
+    const std::string& message) {
+    std::string decoded;
+    Expect(DoublePinyin::TryDecodeBest(raw, scheme, decoded), message + " succeeds");
+    ExpectEqual(decoded, expected, message);
+}
+
+void ExpectStrictRejected(
+    DoublePinyinScheme scheme,
+    const std::string& raw,
+    const std::string& message) {
+    std::string decoded = "not-cleared";
+    Expect(!DoublePinyin::TryDecodeBest(raw, scheme, decoded), message + " is rejected");
+    Expect(decoded.empty(), message + " clears output");
+}
+
+void TestSchemeMetadata() {
+    const char* expectedIds[] = {
+        "double_pinyin",
+        "double_pinyin_flypy",
+        "double_pinyin_mspy",
+        "double_pinyin_sogou",
+        "double_pinyin_abc",
+        "double_pinyin_jiajia",
+        "double_pinyin_ziguang",
+    };
+    const bool expectedSemicolon[] = {false, false, true, true, false, false, true};
+
+    Expect(kDoublePinyinSchemeCount == 7, "scheme count must be 7");
+    Expect(static_cast<size_t>(DoublePinyinScheme::Count) == 7, "scheme enum Count must be 7");
+    for (size_t i = 0; i < kDoublePinyinSchemeCount; ++i) {
+        const auto scheme = static_cast<DoublePinyinScheme>(i);
+        ExpectEqual(kDoublePinyinSchemes[i].id, expectedIds[i], "scheme id order");
+        ExpectEqual(
+            doublePinyinSchemeToConfig(scheme),
+            expectedIds[i],
+            "scheme config round-trip");
+        Expect(
+            doublePinyinSchemeFromConfig(expectedIds[i]) == scheme,
+            "scheme config parser order");
+        Expect(
+            doublePinyinSchemeDisplayName(scheme) != nullptr &&
+                doublePinyinSchemeDisplayName(scheme)[0] != L'\0',
+            "scheme display name must not be empty");
+        Expect(
+            DoublePinyin::UsesSemicolon(scheme) == expectedSemicolon[i],
+            "scheme semicolon flag");
+    }
+
+    Expect(inputModeFromConfig("full_pinyin") == InputMode::FullPinyin, "full input mode parse");
+    Expect(inputModeFromConfig("double_pinyin") == InputMode::DoublePinyin, "double input mode parse");
+    ExpectEqual(inputModeToConfig(InputMode::FullPinyin), "full_pinyin", "full input mode config");
+    ExpectEqual(inputModeToConfig(InputMode::DoublePinyin), "double_pinyin", "double input mode config");
+    Expect(
+        doublePinyinSchemeFromConfig("not-a-scheme") == DoublePinyinScheme::Natural,
+        "invalid scheme falls back to natural");
+}
+
+void TestMappingCounts() {
+    const size_t expectedCounts[] = {417, 417, 429, 423, 407, 423, 411};
+    for (size_t i = 0; i < kDoublePinyinSchemeCount; ++i) {
+        const auto& table = double_pinyin_generated::kSchemeTables[i];
+        Expect(table.count == expectedCounts[i], "generated mapping count");
+        for (size_t j = 1; j < table.count; ++j) {
+            Expect(
+                std::string(table.entries[j - 1].code) <= std::string(table.entries[j].code),
+                "generated entries must be sorted by code");
+        }
+    }
+}
+
+void TestAllSyllableRoundTrips() {
+    std::unordered_set<std::string> syllables;
+    for (size_t i = 0; i < kDoublePinyinSchemeCount; ++i) {
+        const auto scheme = static_cast<DoublePinyinScheme>(i);
+        const auto& table = double_pinyin_generated::kSchemeTables[i];
+        for (size_t j = 0; j < table.count; ++j) {
+            const std::string code = table.entries[j].code;
+            const std::string syllable = table.entries[j].syllable;
+            syllables.insert(syllable);
+            ExpectEqual(
+                DoublePinyin::DecodeBest(code, scheme),
+                syllable,
+                std::string(kDoublePinyinSchemes[i].id) + " mapping " + code + " -> " + syllable);
+            std::string strictDecoded;
+            Expect(
+                DoublePinyin::TryDecodeBest(code, scheme, strictDecoded),
+                std::string(kDoublePinyinSchemes[i].id) + " strict mapping " + code + " succeeds");
+            ExpectEqual(
+                strictDecoded,
+                syllable,
+                std::string(kDoublePinyinSchemes[i].id) + " strict mapping " + code + " -> " + syllable);
+        }
+    }
+    Expect(syllables.size() == 407, "all generated tables must cover 407 distinct syllables");
+}
+
+void TestSampleDecoding() {
+    ExpectScheme(DoublePinyinScheme::Natural, "nihk", "nihao", "natural nihk");
+    ExpectScheme(DoublePinyinScheme::Flypy, "nihc", "nihao", "flypy nihc");
+    ExpectScheme(DoublePinyinScheme::Mspy, "nihk", "nihao", "mspy nihk");
+    ExpectScheme(DoublePinyinScheme::Sogou, "nihk", "nihao", "sogou nihk");
+    ExpectScheme(DoublePinyinScheme::Abc, "nihk", "nihao", "abc nihk");
+    ExpectScheme(DoublePinyinScheme::Jiajia, "nihd", "nihao", "jiajia nihd");
+    ExpectScheme(DoublePinyinScheme::Ziguang, "nihq", "nihao", "ziguang nihq");
+}
+
+void TestSemicolon() {
+    ExpectScheme(DoublePinyinScheme::Mspy, "y;", "ying", "mspy y;");
+    ExpectScheme(DoublePinyinScheme::Sogou, "y;", "ying", "sogou y;");
+    ExpectScheme(DoublePinyinScheme::Ziguang, "y;", "ying", "ziguang y;");
+    ExpectScheme(DoublePinyinScheme::Mspy, "b;", "bing", "mspy b;");
+
+    Expect(DoublePinyin::CanContinueWithSemicolon("b", DoublePinyinScheme::Mspy), "mspy b can continue");
+    Expect(DoublePinyin::CanContinueWithSemicolon("ni'b", DoublePinyinScheme::Mspy), "mspy ni'b can continue");
+    Expect(DoublePinyin::CanContinueWithSemicolon("n", DoublePinyinScheme::Sogou), "sogou n can continue");
+    Expect(DoublePinyin::CanContinueWithSemicolon("y", DoublePinyinScheme::Ziguang), "ziguang y can continue");
+    Expect(!DoublePinyin::CanContinueWithSemicolon("h", DoublePinyinScheme::Mspy), "invalid h; continuation");
+    Expect(!DoublePinyin::CanContinueWithSemicolon("b;", DoublePinyinScheme::Mspy), "completed b;");
+    Expect(!DoublePinyin::CanContinueWithSemicolon("ni", DoublePinyinScheme::Mspy), "complete ni");
+    Expect(!DoublePinyin::CanContinueWithSemicolon("b", DoublePinyinScheme::Natural), "natural has no semicolon code");
+}
+
+void TestZeroInitialAndAliases() {
+    ExpectScheme(DoublePinyinScheme::Natural, "aa", "a", "natural zero initial a");
+    ExpectScheme(DoublePinyinScheme::Flypy, "aa", "a", "flypy zero initial a");
+    ExpectScheme(DoublePinyinScheme::Mspy, "oa", "a", "mspy zero initial a");
+    ExpectScheme(DoublePinyinScheme::Sogou, "oa", "a", "sogou zero initial a");
+    ExpectScheme(DoublePinyinScheme::Abc, "oa", "a", "abc zero initial a");
+    ExpectScheme(DoublePinyinScheme::Jiajia, "oa", "a", "jiajia zero initial a");
+    ExpectScheme(DoublePinyinScheme::Ziguang, "oa", "a", "ziguang zero initial a");
+    ExpectScheme(DoublePinyinScheme::Mspy, "o", "o", "mspy one-key o");
+
+    ExpectScheme(DoublePinyinScheme::Mspy, "jt", "jue", "mspy jue alias jt");
+    ExpectScheme(DoublePinyinScheme::Mspy, "jv", "jue", "mspy jue alias jv");
+    const auto variants = DoublePinyin::DecodeVariants("jv", DoublePinyinScheme::Mspy, 4);
+    Expect(
+        std::find(variants.begin(), variants.end(), "jue") != variants.end(),
+        "DecodeVariants includes jue alias");
+    const auto limited = DoublePinyin::DecodeVariants("jv", DoublePinyinScheme::Mspy, 1);
+    Expect(limited.size() <= 1, "DecodeVariants respects maxResults");
+}
+
+void TestApostropheAndIncompleteInput() {
+    ExpectEqual(DoublePinyin::NormalizeFullPinyin("Ni'HK"), "nihk", "normalize full pinyin");
+    ExpectScheme(DoublePinyinScheme::Natural, "ni'hk", "nihao", "natural apostrophe boundary");
+    ExpectScheme(DoublePinyinScheme::Flypy, "NI'HC", "nihao", "flypy uppercase apostrophe boundary");
+
+    ExpectScheme(DoublePinyinScheme::Natural, "n", "n", "single initial remains a prefix");
+    ExpectScheme(DoublePinyinScheme::Natural, "nih", "nih", "incomplete tail remains a prefix");
+    ExpectScheme(DoublePinyinScheme::Natural, "v", "zh", "incomplete zh initial expands to full prefix");
+
+    const auto variants = DoublePinyin::DecodeVariants("nihk", DoublePinyinScheme::Natural, 2);
+    Expect(!variants.empty(), "DecodeVariants returns a result");
+    ExpectEqual(variants.front(), "nihao", "DecodeVariants best result first");
+    Expect(
+        std::unordered_set<std::string>(variants.begin(), variants.end()).size() == variants.size(),
+        "DecodeVariants deduplicates results");
+}
+
+void TestStrictDecoding() {
+    ExpectStrictScheme(DoublePinyinScheme::Natural, "nihk", "nihao", "strict natural nihk");
+    ExpectStrictScheme(DoublePinyinScheme::Flypy, "nihc", "nihao", "strict flypy nihc");
+    ExpectStrictScheme(DoublePinyinScheme::Mspy, "jv", "jue", "strict mspy alias jv");
+    ExpectStrictScheme(DoublePinyinScheme::Mspy, "y;", "ying", "strict mspy y;");
+    ExpectStrictScheme(DoublePinyinScheme::Natural, "n", "n", "strict incomplete initial");
+    ExpectStrictScheme(DoublePinyinScheme::Natural, "nih", "nih", "strict incomplete tail");
+    ExpectStrictScheme(
+        DoublePinyinScheme::Natural,
+        "ni'hk",
+        "nihao",
+        "strict apostrophe boundary");
+
+    // DecodeBest historically falls back to the raw spelling for this
+    // invalid Natural code. The strict entry point must reject it instead.
+    ExpectEqual(
+        DoublePinyin::DecodeBest("ax", DoublePinyinScheme::Natural),
+        "ax",
+        "legacy decoder still demonstrates raw fallback");
+    ExpectStrictRejected(
+        DoublePinyinScheme::Natural,
+        "ax",
+        "strict natural invalid code sequence");
+    ExpectStrictRejected(
+        DoublePinyinScheme::Natural,
+        std::string(),
+        "strict empty input");
+}
+
+}  // namespace
+
+int main() {
+    TestSchemeMetadata();
+    TestMappingCounts();
+    TestAllSyllableRoundTrips();
+    TestSampleDecoding();
+    TestSemicolon();
+    TestZeroInitialAndAliases();
+    TestApostropheAndIncompleteInput();
+    TestStrictDecoding();
+
+    if (g_failures != 0) {
+        std::cerr << g_failures << " test(s) failed\n";
+        return 1;
+    }
+    std::cout << "All double-pinyin tests passed\n";
+    return 0;
+}

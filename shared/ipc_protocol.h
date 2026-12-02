@@ -114,6 +114,13 @@ enum IpcStatus : uint32_t {
     IPC_STATUS_ERROR         = 3,  // Service encountered an error
 };
 
+// Query mode is carried in IpcHeader::reserved[0]. The field was previously
+// always zero, so old clients continue to request a normal lookup query.
+enum IpcQueryMode : uint32_t {
+    IPC_QUERY_MODE_LOOKUP  = 0,
+    IPC_QUERY_MODE_COMPOSE = 1,
+};
+
 // ── Error codes (written to IpcHeader::error_code when status==ERROR) ───
 
 enum IpcError : uint32_t {
@@ -134,7 +141,7 @@ struct IpcHeader {
     uint32_t output_total;       // Total matches (may exceed output_count)
     volatile uint32_t status;    // IpcStatus — atomic read/write across processes
     uint32_t error_code;         // IpcError — valid when status==IPC_STATUS_ERROR
-    uint32_t reserved[10];       // Pad to 64 bytes
+    uint32_t reserved[10];       // reserved[0] = IpcQueryMode; pad to 64 bytes
 };
 static_assert(sizeof(IpcHeader) == 64, "IpcHeader must be 64 bytes");
 

@@ -27,6 +27,9 @@ jobs:
         run: |
           @"
           # PinyinIME Settings
+          configVersion=2
+          inputMode=full_pinyin
+          doublePinyinScheme=double_pinyin
           useTraditional=0
           bgColor=15724527
           borderColor=11842740
@@ -54,11 +57,32 @@ jobs:
       - name: Configure CMake
         run: cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release
 
-      # ── 4. Build ─────────────────────────────────────────────
-      - name: Build
-        run: cmake --build build --config Release
+      # ── 4. Build production targets ──────────────────────────
+      - name: Build production targets
+        run: |
+          cmake --build build --config Release --target PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler
 
-      # ── 5. Stage and package ─────────────────────────────────
+      # ── 5. Build test dictionary and run core tests ──────────
+      - name: Build test dictionary
+        run: |
+          & build\Release\dict_compiler.exe build\Release\cn_dicts build\Release\dict.bin --max-chars 16 --phrase-min-freq 500 --hotwords 150000
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and run core tests
+        run: |
+          cmake --build build --config Release --target test_double_pinyin test_double_pinyin_dict test_pinyin_settings test_compose test_partial
+          & build\Release\test\Release\test_double_pinyin.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & build\Release\test\Release\test_double_pinyin_dict.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & build\Release\test\Release\test_pinyin_settings.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & build\Release\test\Release\test_compose.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & build\Release\test\Release\test_partial.exe xianz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # ── 6. Stage and package ─────────────────────────────────
       - name: Create ZIP package
         run: |
           $staging = "staging\PinyinIME"
@@ -72,9 +96,9 @@ jobs:
           Copy-Item pinyin_config.ini -Destination $staging\
           Copy-Item user.dict -Destination $staging\
 
-          # dict.bin is NOT pre-built. It gets compiled at install time by
-          # the registration wizard (dict_compiler.exe cn_dicts dict.bin).
-          # We ship the source YAML files + the compiler, not the binary.
+          # dict.bin / dict_hotwords.bin are NOT pre-built. They get compiled at
+          # install time by the registration wizard. We ship the source YAML
+          # files + the compiler, not the large generated dictionary binaries.
 
           Write-Host "=== Staged files ==="
           Get-ChildItem $staging -Recurse | ForEach-Object {
@@ -87,7 +111,7 @@ jobs:
           $zipSize = [math]::Round((Get-Item PinyinIME-windows-x64.zip).Length / 1MB, 1)
           Write-Host "ZIP created: PinyinIME-windows-x64.zip ($zipSize MB)"
 
-      # ── 6a. Upload artifact (all pushes) ─────────────────────
+      # ── 7a. Upload artifact (all pushes) ─────────────────────
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -95,7 +119,7 @@ jobs:
           path: PinyinIME-windows-x64.zip
           retention-days: 30
 
-      # ── 6b. Create draft release (tags only) ─────────────────
+      # ── 7b. Create draft release (tags only) ─────────────────
       - name: Create draft release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -105,13 +129,15 @@ jobs:
           body: |
             ## 📦 PinyinIME ${{ github.ref_name }}
 
-            极简拼音输入法 — 基于 [rime-ice](https://github.com/iDvel/rime-ice) 词库。
+            极简拼音输入法 — 基于 [rime-ice](https://github.com/iDvel/rime-ice) 词库，支持全拼和 7 种双拼方案。
 
             ### 使用方法
             1. 解压 `PinyinIME-windows-x64.zip`
-            2. 以**管理员身份**运行 `PinyinIME.exe`（全局键盘钩子需要）
+            2. 以**管理员身份**运行 `PinyinIME.exe`（TSF 注册需要管理员权限）
             3. 按 **Ctrl+Shift**（默认）切换中英文模式
-            4. 中文模式下输入拼音：**空格**确认，**数字 1-9** 选词
+            4. 在设置中选择全拼或双拼方案（自然码/小鹤/微软/搜狗/智能 ABC/拼音加加/紫光）
+            5. 支持长词、整词缩写和连续词条组句，例如 `cqmyg`、`chuangqianmingyueguangysdss`
+            6. 中文模式下输入拼音：**空格**确认，**数字 1-9** 选词
 
             ### 包含文件
             | 文件 | 说明 |
@@ -133,7 +159,7 @@ jobs:
 
             ### 架构
             三层分立: DLL (TSF 注入) + Service (后台查词, mmap 零膨胀加载) + EXE (配置管理)。
-            dict.bin 不在压缩包中 — 由注册向导在安装时自动编译生成。
+            dict.bin 和 dict_hotwords.bin 不在压缩包中 — 由注册向导在安装时以“高频长词 + 热词缓存”参数自动编译生成。
 
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
