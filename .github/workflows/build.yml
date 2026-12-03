@@ -83,10 +83,15 @@ jobs:
           cmake --build build --config Release --target package_installer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          $installer = "build\Release\installer.exe"
           $setup = "build\package\PinyinIME-Setup-$version.exe"
+          if (!(Test-Path $installer)) { throw "missing $installer" }
           if (!(Test-Path $setup)) { throw "missing $setup" }
+          & $installer --verify-payload
+          if ($LASTEXITCODE -ne 0) { throw "installer.exe payload verification failed" }
           & $setup --verify-payload
-          if ($LASTEXITCODE -ne 0) { throw "installer payload verification failed" }
+          if ($LASTEXITCODE -ne 0) { throw "setup payload verification failed" }
+          Copy-Item $installer "installer.exe"
           Copy-Item $setup "PinyinIME-Setup-$version.exe"
 
       - name: Create portable ZIP
@@ -120,6 +125,7 @@ jobs:
         with:
           name: PinyinIME-${{ steps.version.outputs.value }}-windows-x64
           path: |
+            installer.exe
             PinyinIME-Setup-${{ steps.version.outputs.value }}.exe
             PinyinIME-${{ steps.version.outputs.value }}-portable.zip
           retention-days: 30

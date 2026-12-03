@@ -218,7 +218,9 @@ target_link_libraries(PinyinIMEInstaller PRIVATE
     user32 gdi32 kernel32 comctl32 shell32 comdlg32 ole32 advapi32 rstrtmgr
 )
 set_target_properties(PinyinIMEInstaller PROPERTIES
-    OUTPUT_NAME "installer"
+    OUTPUT_NAME "installer_base"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/installer_base"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/installer_base"
     WIN32_EXECUTABLE TRUE
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
@@ -249,6 +251,7 @@ set_target_properties(PinyinIMEUninstaller PROPERTIES
 # Local convenience target: stage the exact machine-wide payload, then append it
 # to the installer executable. CI invokes the same script with the tag version.
 set(PINYINIME_LOCAL_STAGE "${CMAKE_BINARY_DIR}/package/PinyinIME")
+set(PINYINIME_LOCAL_INSTALLER "${CMAKE_BINARY_DIR}/Release/installer.exe")
 set(PINYINIME_LOCAL_SETUP "${CMAKE_BINARY_DIR}/package/PinyinIME-Setup-${PINYINIME_DISPLAY_VERSION}.exe")
 add_custom_target(installer_payload
     COMMAND ${CMAKE_COMMAND} -E rm -rf "${CMAKE_BINARY_DIR}/package"
@@ -264,12 +267,14 @@ add_custom_target(installer_payload
     COMMENT "Staging PinyinIME installer payload..."
     VERBATIM
 )
-add_custom_target(package_installer
+add_custom_target(package_installer ALL
     COMMAND python "${CMAKE_SOURCE_DIR}/tools/package_installer.py"
         --base "$<TARGET_FILE:PinyinIMEInstaller>"
         --stage "${PINYINIME_LOCAL_STAGE}"
-        --output "${PINYINIME_LOCAL_SETUP}"
+        --output "${PINYINIME_LOCAL_INSTALLER}"
         --version "${PINYINIME_DISPLAY_VERSION}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/package"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PINYINIME_LOCAL_INSTALLER}" "${PINYINIME_LOCAL_SETUP}"
     DEPENDS PinyinIMEInstaller installer_payload
     COMMENT "Appending payload to PinyinIME installer..."
     VERBATIM
@@ -487,7 +492,7 @@ set_target_properties(test_pinyin_settings PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 # ==================== 安装 ====================
-install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler PinyinIMEInstaller PinyinIMEUninstaller
+install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler PinyinIMEUninstaller
     RUNTIME DESTINATION .
     LIBRARY DESTINATION .
 )

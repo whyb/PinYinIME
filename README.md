@@ -89,7 +89,7 @@ cmake --build build --config Release
 - `build/Release/PinyinIME.exe` — 设置/维护程序
 - `build/Release/dict_compiler.exe` — 离线词库编译器
 - `build/Release/uninstaller.exe` — 正式卸载程序
-- `build/Release/installer.exe` — 安装器基程序（CI 会在其后附加 payload）
+- `build/Release/installer.exe` — 单文件安装器（内部已附加 DLL/EXE/cn_dicts/卸载器等全部 payload）
 
 `dict.bin` / `dict_hotwords.bin` 不再由普通构建生成，而是由安装器在首次安装或升级时编译到运行时数据目录。
 
@@ -99,7 +99,7 @@ cmake --build build --config Release
 cmake --build build --config Release --target package_installer
 ```
 
-输出：`build/package/PinyinIME-Setup-2.0.0.exe`。该 EXE 自包含程序文件、`dict_compiler.exe`、`cn_dicts` 和 `uninstaller.exe`，不依赖 Inno/NSIS/Electron/Qt 运行时。
+输出：`build/Release/installer.exe`，并同步复制为 `build/package/PinyinIME-Setup-2.0.0.exe`。两者是同一个自包含单文件安装器，内部包含程序文件、`dict_compiler.exe`、`cn_dicts/`、`uninstaller.exe` 等全部 payload，不依赖相邻文件或 Inno/NSIS/Electron/Qt 运行时。
 
 技术选型：安装器采用自研原生 Win32 bootstrapper，而不是 Inno Setup、WiX 或 NSIS。原因是项目需要精确产出 `installer.exe` / `uninstaller.exe`、复用现有 C++ 注册代码、保持单 EXE 自包含、自定义现代页面，并直接控制 Restart Manager 与 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`；同时该方案只依赖 Windows SDK/CMake，天然适合 GitHub Actions。
 
