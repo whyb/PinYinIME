@@ -27,9 +27,9 @@ struct Palette {
 };
 inline Palette& Colors() { static Palette p; return p; }
 inline int Dpi(HWND hwnd) { HDC dc=GetDC(hwnd); int d=dc?GetDeviceCaps(dc,LOGPIXELSY):96; if(dc)ReleaseDC(hwnd,dc); return d?d:96; }
-inline int Scale(HWND hwnd,int v){return MulDiv(v,Dpi(hwnd),96);} 
+inline int Scale(HWND hwnd,int v){return MulDiv(v,Dpi(hwnd),96);}
 inline RECT DluRect(HWND hwnd,int l,int t,int r,int b){RECT x{l,t,r,b};MapDialogRect(hwnd,&x);return x;}
-inline void FillRectColor(HDC dc,const RECT& r,COLORREF c){HBRUSH b=CreateSolidBrush(c);FillRect(dc,&r,b);DeleteObject(b);} 
+inline void FillRectColor(HDC dc,const RECT& r,COLORREF c){HBRUSH b=CreateSolidBrush(c);FillRect(dc,&r,b);DeleteObject(b);}
 inline void FillRoundRect(HDC dc,const RECT& r,int radius,COLORREF fill,COLORREF border=CLR_INVALID){
  HBRUSH b=CreateSolidBrush(fill);HPEN p=CreatePen(PS_SOLID,1,border==CLR_INVALID?fill:border);
  HGDIOBJ ob=SelectObject(dc,b);HGDIOBJ op=SelectObject(dc,p);RoundRect(dc,r.left,r.top,r.right,r.bottom,radius,radius);
@@ -91,10 +91,3 @@ inline bool IsCaptionPoint(HWND hwnd,LPARAM lp){ POINT pt{GET_X_LPARAM(lp),GET_Y
 inline void Paint(HWND hwnd,bool compact){ PAINTSTRUCT ps{}; HDC dc=BeginPaint(hwnd,&ps); PaintShell(hwnd,dc,compact); EndPaint(hwnd,&ps); }
 
 } // namespace installer_theme
-
-
-
-
-
-
-
