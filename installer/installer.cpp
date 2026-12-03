@@ -230,6 +230,8 @@ struct UiState {
     bool success = false;
     bool rebootRequired = false;
     bool registrationWarning = false;
+    bool createStartMenu = true;
+    bool createDesktop = true;
 };
 
 using ProgressSink = std::function<void(int, const std::wstring&, const std::wstring&)>;
@@ -313,6 +315,7 @@ bool CopyStagingTree(const std::wstring& sourceRoot, const std::wstring& targetR
 }
 
 bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
+                    bool createStartMenu, bool createDesktop,
                     const ProgressSink& sink, std::wstring& error,
                     bool& rebootRequired, bool& registrationWarning) {
     const std::wstring installDir = NormalizeDir(requestedDirectory);
@@ -442,7 +445,8 @@ void ShowControl(HWND dialog, int id, bool visible) {
 
 void ShowWelcome(HWND dialog, bool visible) {
     const int ids[] = { IDC_WELCOME_TITLE, IDC_PATH_LABEL, IDC_INSTALL_PATH,
-                        IDC_BROWSE, IDC_MODE_HINT };
+                        IDC_BROWSE, IDC_MODE_HINT, IDC_CREATE_START_MENU,
+                        IDC_CREATE_DESKTOP };
     for (int id : ids) ShowControl(dialog, id, visible);
 }
 
@@ -483,6 +487,7 @@ DWORD WINAPI InstallThread(LPVOID parameter) {
     bool registrationWarning = false;
     std::wstring error;
     bool success = PerformInstall(state->installDir, state->hwnd,
+        state->createStartMenu, state->createDesktop,
         [state](int percent, const std::wstring& status, const std::wstring& logLine) {
             SetUiProgress(state, percent, status, logLine);
         }, error, reboot, registrationWarning);
@@ -532,6 +537,18 @@ void CenterDialog(HWND dialog) {
     SetWindowPos(dialog, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
 }
 
+void RequestCancel(HWND dialog, UiState* state) {
+    if (state->running) {
+        MessageBoxW(dialog, L"安装正在进行，请等待当前步骤完成。",
+                    L"PinyinIME 安装程序", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (MessageBoxW(dialog, L"确定要退出 PinyinIME 安装程序吗？",
+            L"退出安装", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+        EndDialog(dialog, 0);
+    }
+}
+
 void UpdateProgressControls(UiState* state) {
     std::wstring status, log;
     int percent = 0;
@@ -562,6 +579,8 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
         ShowProgress(dialog, false);
         ShowFinish(dialog, false);
         ShowWelcome(dialog, true);
+        CheckDlgButton(dialog, IDC_CREATE_START_MENU, BST_CHECKED);
+        CheckDlgButton(dialog, IDC_CREATE_DESKTOP, BST_CHECKED);
 
         const std::wstring installed = InstalledLocation();
         SetDlgItemTextW(dialog, IDC_INSTALL_PATH, installed.c_str());
@@ -601,6 +620,10 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
                     return TRUE;
                 }
                 state->installDir = path;
+                state->createStartMenu =
+                    IsDlgButtonChecked(dialog, IDC_CREATE_START_MENU) == BST_CHECKED;
+                state->createDesktop =
+                    IsDlgButtonChecked(dialog, IDC_CREATE_DESKTOP) == BST_CHECKED;
                 g_page = Page::Progress;
                 ShowWelcome(dialog, false);
                 ShowProgress(dialog, true);
@@ -627,8 +650,9 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
                 EndDialog(dialog, 0);
             }
             return TRUE;
+        case IDC_CANCEL_BUTTON:
         case IDCANCEL:
-            if (!state->running) EndDialog(dialog, 0);
+            RequestCancel(dialog, state);
             return TRUE;
         }
         break;
@@ -674,7 +698,7 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
     }
 
     case WM_CLOSE:
-        if (!state->running) EndDialog(dialog, 0);
+        RequestCancel(dialog, state);
         return TRUE;
     }
     return FALSE;

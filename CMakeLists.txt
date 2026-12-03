@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 # Single source of truth for every build: repository-root VERSION.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/VERSION")
 file(READ "${CMAKE_SOURCE_DIR}/VERSION" PINYINIME_VERSION_FILE)
 string(STRIP "${PINYINIME_VERSION_FILE}" PINYINIME_VERSION_TAG)
 if(NOT PINYINIME_VERSION_TAG MATCHES "^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
@@ -118,9 +119,7 @@ set(EXE_HEADERS
     assets/PinyinIME.png
     assets/PinyinIME.ico
     exe/PinyinIME.manifest
-    exe/registration.h
-    exe/uninstall_window.h
-    exe/register_window.h
+    exe/maintenance.h
 )
 
 add_executable(PinyinIME WIN32 ${EXE_SOURCES} ${EXE_HEADERS})

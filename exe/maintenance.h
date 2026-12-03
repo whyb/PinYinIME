@@ -305,7 +305,7 @@ inline bool UnregisterInstallation(const std::wstring& installDirectory, std::ws
     if (FAILED(UnregisterTSFProfile())) ok = false;
 
     const std::wstring dll = pinyin_paths::JoinPath(
-        NormalizeDirectory(pinyin_paths::ModuleDirectoryW()), L"PinyinIMETSF.dll");
+        NormalizeDirectory(installDirectory), L"PinyinIMETSF.dll");
     if (FileExists(dll)) {
         HRESULT hr = UnregisterComServer(dll.c_str());
         if (FAILED(hr)) {

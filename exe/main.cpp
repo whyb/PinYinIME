@@ -18,9 +18,6 @@
 #include "../shared/runtime_paths.h"
 #include "settings_window.h"
 #include "resource.h"
-#include "register_window.h"
-#include "uninstall_window.h"
-#include "registration.h"
 #include "maintenance.h"
 
 // ==================== 全局变量 ====================
@@ -98,7 +95,7 @@ static LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 // ==================== WinMain ====================
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
-    // ── 命令行: --register-system / --unregister-system / --force-kill ──
+    // ── 安装器/卸载器使用的隐藏维护命令；不进入设置/托盘流程 ──
     // 这些是管理命令, 不进入正常的设置/托盘流程
     {
         int argc = 0;
@@ -109,56 +106,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                 LocalFree(argv);
                 return maintenanceExit;
             }
-            for (int i = 0; i < argc; i++) {
-                if (wcscmp(argv[i], L"--register-system") == 0 ||
-                    wcscmp(argv[i], L"--register-with-ui") == 0) {
-                    // 注册进度窗口 (--register-system 和 --register-with-ui 都使用)
-                    LocalFree(argv);
-                    DpiHelper::EnablePerMonitorV2();
-                    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-                    {
-                        Gdiplus::GdiplusStartupInput gdiSI3;
-                        ULONG_PTR gdiToken3;
-                        Gdiplus::GdiplusStartup(&gdiToken3, &gdiSI3, nullptr);
-                        INITCOMMONCONTROLSEX icex3 = { sizeof(icex3), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
-                        InitCommonControlsEx(&icex3);
-                        pinyin_paths::EnsurePinyinDataDirectoriesW();
-                        std::string configPath3 = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
-                        g_settings.loadFromFile(configPath3);
-                        RegisterWindow::show(hInstance, nullptr, g_settings);
-                        Gdiplus::GdiplusShutdown(gdiToken3);
-                    }
-                    CoUninitialize();
-                    return 0;
-                }
-                if (wcscmp(argv[i], L"--unregister-system") == 0 ||
-                    wcscmp(argv[i], L"--uninstall-with-ui") == 0) {
-                    // 卸载进度窗口 (--unregister-system 和 --uninstall-with-ui 都使用)
-                    LocalFree(argv);
-                    DpiHelper::EnablePerMonitorV2();
-                    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-                    {
-                        Gdiplus::GdiplusStartupInput gdiSI2;
-                        ULONG_PTR gdiToken2;
-                        Gdiplus::GdiplusStartup(&gdiToken2, &gdiSI2, nullptr);
-                        INITCOMMONCONTROLSEX icex2 = { sizeof(icex2), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
-                        InitCommonControlsEx(&icex2);
-                        pinyin_paths::EnsurePinyinDataDirectoriesW();
-                        std::string configPath2 = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
-                        g_settings.loadFromFile(configPath2);
-                        UninstallWindow::show(hInstance, nullptr, g_settings);
-                        Gdiplus::GdiplusShutdown(gdiToken2);
-                    }
-                    CoUninitialize();
-                    return 0;
-                }
-                if (wcscmp(argv[i], L"--force-kill") == 0 && i + 1 < argc) {
-                    // UAC 提权后: 强制终止占用 DLL 的进程 (参数为逗号分隔的 PID 列表)
-                    forceKillByPidString(argv[i + 1]);
-                    LocalFree(argv);
-                    return 0;
-                }
-            }
             LocalFree(argv);
         }
     }
@@ -167,9 +114,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     // 双击 EXE 默认行为: 打开设置窗口
     // 如果已有实例在运行, 转发请求到已有实例后退出
     HANDLE hSingleMutex = CreateMutexW(nullptr, FALSE, PinyinIME_SINGLE_INSTANCE_MUTEX);
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    const DWORD mutexError = GetLastError();
+    if (!hSingleMutex) {
+        MessageBoxW(nullptr, L"无法创建 PinyinIME 单实例互斥量。",
+                    L"PinyinIME", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    if (mutexError == ERROR_ALREADY_EXISTS) {
+        if (SettingsWindow::activateExisting()) return 0;
+        HWND hExisting = nullptr;
+        for (int attempt = 0; attempt < 40 && !hExisting; ++attempt) {
+            hExisting = FindWindowW(PinyinIME_MAIN_WINDOW_CLASS, nullptr);
+            if (!hExisting) Sleep(50);
+        }
         UINT msgOS = RegisterWindowMessageW(PinyinIME_MSG_OPEN_SETTINGS);
-        HWND hExisting = FindWindowW(PinyinIME_MAIN_WINDOW_CLASS, L"PinyinIME");
         if (hExisting && msgOS) {
             PostMessageW(hExisting, msgOS, 0, 0);
         }

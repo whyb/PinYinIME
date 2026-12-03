@@ -14,6 +14,8 @@
 #define IDC_INSTALL_PATH             1103
 #define IDC_BROWSE                   1104
 #define IDC_MODE_HINT                1105
+#define IDC_CREATE_START_MENU        1106
+#define IDC_CREATE_DESKTOP           1107
 
 #define IDC_PROGRESS_PANEL           1200
 #define IDC_PROGRESS_TITLE           1201

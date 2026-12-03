@@ -187,13 +187,11 @@ cmake --build build --config Release --target test_service --target test_client
 - 用户可选择重试或忽略
 - 无法立即替换/删除的文件使用 `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)`，重启 Windows 后自动完成
 
-### 从源码手动注册（开发）
-1. 运行 `build\Release\PinyinIME.exe`（需**管理员权限**）
-2. 打开设置 → 点击「📌 注册输入法到系统」
-3. 进入 **Windows 设置 → 时间和语言 → 语言 → 中文 → 键盘 → 添加键盘 → PinyinIME**
-4. 使用 **Win+Space** 切换到 PinyinIME
-
-手动注册同样复用安装器使用的 COM/TSF 与后台服务逻辑，并将词库编译到 `%ProgramData%\PinyinIME`。
+### 注册与卸载入口
+- 系统注册只由正式安装器执行；`PinyinIME.exe` 设置页不再提供 TSF 注册或内部卸载流程。
+- 设置页“教程”可直接打开 `ms-settings:keyboard-advanced`，引导用户切换当前输入法。
+- 设置页底部的“卸载此输入法”会先二次确认，再启动安装目录中的 `uninstaller.exe`。
+- 也可以从 Windows“应用和功能”或开始菜单中的卸载快捷方式运行卸载程序。
 
 ## 简繁转换
 

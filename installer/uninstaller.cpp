@@ -185,6 +185,18 @@ void CenterDialog(HWND dialog) {
 enum class Page { Confirm, Progress, Error, Finish };
 Page g_page = Page::Confirm;
 
+void RequestUninstallCancel(HWND dialog, UiState* state) {
+    if (state->running) {
+        MessageBoxW(dialog, L"卸载正在进行，请等待当前步骤完成。",
+                    L"PinyinIME 卸载程序", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (MessageBoxW(dialog, L"确定要退出 PinyinIME 卸载程序吗？",
+            L"退出卸载", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+        EndDialog(dialog, 0);
+    }
+}
+
 INT_PTR CALLBACK UninstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     UiState* state = (UiState*)GetWindowLongPtrW(dialog, DWLP_USER);
     if (message == WM_INITDIALOG) {
@@ -240,8 +252,9 @@ INT_PTR CALLBACK UninstallerDialogProc(HWND dialog, UINT message, WPARAM wParam,
                 EndDialog(dialog, g_page == Page::Finish ? 1 : 0);
             }
             return TRUE;
+        case IDC_CANCEL_BUTTON:
         case IDCANCEL:
-            if (!state->running) EndDialog(dialog, 0);
+            RequestUninstallCancel(dialog, state);
             return TRUE;
         }
         break;
@@ -286,7 +299,7 @@ INT_PTR CALLBACK UninstallerDialogProc(HWND dialog, UINT message, WPARAM wParam,
     }
 
     case WM_CLOSE:
-        if (!state->running) EndDialog(dialog, 0);
+        RequestUninstallCancel(dialog, state);
         return TRUE;
     }
     return FALSE;

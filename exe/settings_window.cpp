@@ -21,10 +21,9 @@
 #include "../shared/ime_ipc.h"
 #include "../shared/utf_utils.h"
 #include "../shared/runtime_paths.h"
-#include "register_window.h"
+#include "pinyin_version.h"
 #include "resource.h"
 #include "registration.h"
-#include "uninstall_window.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "gdiplus.lib")
@@ -77,8 +76,8 @@ enum UiId : int {
     PageTabControl,
     PageBracketControl,
 
-    RegisterTsfControl = 600,
-    UnregisterTsfControl,
+    OpenKeyboardSettingsControl = 600,
+    UninstallApplicationControl,
 
     AboutAuthorControl = 700,
     AboutProjectControl,
@@ -520,11 +519,9 @@ struct SettingsWindow::Impl {
             AddControl(ToggleHotkeyControl, UiKind::Combo,
                        MakeRect(442, 318, 632, 348, dpi), panel);
             AddControl(TraditionalControl, UiKind::Switch,
-                       MakeRect(224, 358, 370, 390, dpi), panel);
-            AddControl(VerticalLayoutControl, UiKind::Switch,
-                       MakeRect(386, 358, 532, 390, dpi), panel);
+                       MakeRect(224, 358, 390, 390, dpi), panel);
             AddControl(ChinesePunctuationControl, UiKind::Switch,
-                       MakeRect(548, 358, 676, 390, dpi), panel);
+                       MakeRect(430, 358, 600, 390, dpi), panel);
         } else if (panel == AppearancePanel) {
             AddControl(SkinControl, UiKind::Combo,
                        MakeRect(254, 278, 414, 308, dpi), panel);
@@ -534,12 +531,14 @@ struct SettingsWindow::Impl {
                        MakeRect(250, 314, 430, 344, dpi), panel);
             AddControl(FontSizeControl, UiKind::Combo,
                        MakeRect(478, 314, 566, 344, dpi), panel);
-            AddControl(ShowGearControl, UiKind::Switch,
-                       MakeRect(224, 350, 370, 380, dpi), panel);
-            AddControl(RoundedCornerControl, UiKind::Switch,
-                       MakeRect(382, 350, 516, 380, dpi), panel);
             AddControl(ManageDictionaryControl, UiKind::Button,
-                       MakeRect(528, 350, 658, 380, dpi), panel);
+                       MakeRect(578, 278, 668, 308, dpi), panel);
+            AddControl(ShowGearControl, UiKind::Switch,
+                       MakeRect(224, 350, 354, 380, dpi), panel);
+            AddControl(RoundedCornerControl, UiKind::Switch,
+                       MakeRect(366, 350, 496, 380, dpi), panel);
+            AddControl(VerticalLayoutControl, UiKind::Switch,
+                       MakeRect(508, 350, 658, 380, dpi), panel);
         } else if (panel == FuzzyPanel) {
             AddControl(FuzzySelectAllControl, UiKind::Button,
                        MakeRect(510, 120, 574, 148, dpi), panel);
@@ -568,10 +567,10 @@ struct SettingsWindow::Impl {
             AddControl(PageBracketControl, UiKind::Switch,
                        MakeRect(406, 340, 578, 370, dpi), panel);
         } else if (panel == AdvancedPanel) {
-            AddControl(RegisterTsfControl, UiKind::PrimaryButton,
-                       MakeRect(486, 140, 658, 176, dpi), panel);
-            AddControl(UnregisterTsfControl, UiKind::DangerButton,
-                       MakeRect(486, 262, 658, 298, dpi), panel);
+            AddControl(OpenKeyboardSettingsControl, UiKind::PrimaryButton,
+                       MakeRect(486, 212, 658, 248, dpi), panel);
+            AddControl(UninstallApplicationControl, UiKind::DangerButton,
+                       MakeRect(486, 350, 658, 386, dpi), panel);
         } else {
             AddControl(AboutAuthorControl, UiKind::Link,
                        MakeRect(330, 236, 562, 258, dpi), panel);
@@ -611,7 +610,7 @@ struct SettingsWindow::Impl {
     }
 
     void DrawNav(HDC hdc) {
-        const wchar_t* labels[] = {L"常规输入", L"外观与词库", L"模糊音与翻页", L"系统与高级", L"关于"};
+        const wchar_t* labels[] = {L"常规输入", L"外观与词库", L"模糊音与翻页", L"教程", L"关于"};
         const wchar_t* icons[] = {L"1", L"2", L"3", L"4", L"5"};
         const UiId ids[] = {NavGeneral, NavAppearance, NavFuzzy, NavAdvanced, NavAbout};
         for (int i = 0; i < 5; ++i) {
@@ -895,11 +894,16 @@ struct SettingsWindow::Impl {
         const bool pressed = pressedId == control.id;
         const bool primary = control.kind == UiKind::PrimaryButton;
         const bool danger = control.kind == UiKind::DangerButton;
-        COLORREF fill = primary ? theme.accent : danger ? theme.dangerSoft : RGB(255, 255, 255);
-        COLORREF border = primary ? theme.accent : danger ? RGB(226, 178, 178) : theme.borderStrong;
-        COLORREF text = primary ? RGB(255, 255, 255) : danger ? theme.danger : theme.text;
+        const bool solidDanger = control.id == UninstallApplicationControl;
+        COLORREF fill = primary ? theme.accent :
+            solidDanger ? theme.danger : danger ? theme.dangerSoft : RGB(255, 255, 255);
+        COLORREF border = primary ? theme.accent :
+            solidDanger ? theme.danger : danger ? RGB(226, 178, 178) : theme.borderStrong;
+        COLORREF text = primary || solidDanger ? RGB(255, 255, 255) : danger ? theme.danger : theme.text;
         if (hovered) {
-            fill = primary ? theme.accentHover : danger ? RGB(252, 227, 227) : RGB(247, 251, 247);
+            fill = primary ? theme.accentHover :
+                solidDanger ? MixColor(theme.danger, RGB(255, 255, 255), 12) :
+                danger ? RGB(252, 227, 227) : RGB(247, 251, 247);
         }
         if (pressed) {
             fill = MixColor(fill, RGB(0, 0, 0), 10);
@@ -915,8 +919,8 @@ struct SettingsWindow::Impl {
                           control.id == ManageDictionaryControl ? L"用户词典" :
                           control.id == FuzzySelectAllControl ? L"全选" :
                           control.id == FuzzyClearAllControl ? L"清空" :
-                          control.id == RegisterTsfControl ? L"注册到系统" :
-                          control.id == UnregisterTsfControl ? L"卸载输入法" : L"",
+                          control.id == OpenKeyboardSettingsControl ? L"打开键盘设置" :
+                          control.id == UninstallApplicationControl ? L"卸载此输入法" : L"",
                      rect, fontBold, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         if (focusId == control.id) {
             RECT focus = rect;
@@ -1147,26 +1151,28 @@ struct SettingsWindow::Impl {
 
         RECT sloganRect = MakeRect(224, 312, 668, 390, dpi);
         FillRoundRect(graphics, sloganRect, S(8, dpi), theme.accentSoft);
-        DrawTextLine(hdc, L"项目口号", MakeRect(240, 318, 400, 338, dpi),
-                     fontBold, theme.accent, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc,
                      L"一个极简的拼音输入法，开源，不需要联网，隐私完全可控。没有广告，没有后台，没有全家桶，更没有藏在角落里的“推荐安装”。代码干净透明，每一行都看得见。",
-                     MakeRect(240, 338, 650, 382, dpi),
+                     MakeRect(240, 326, 650, 382, dpi),
                      fontSmall, theme.text, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
     void DrawAdvancedPanel(HDC hdc) {
-        DrawSectionHeader(hdc, L"系统与高级", L"管理 TSF 文本服务注册状态；卸载操作需要二次确认");
-        DrawCard(hdc, MakeRect(208, 112, 684, 220, dpi));
-        DrawTextLine(hdc, L"注册输入法到系统 (TSF)", MakeRect(224, 126, 470, 154, dpi),
+        DrawSectionHeader(hdc, L"教程", L"在 Windows 设置中切换输入法；需要时可从这里启动卸载程序");
+        DrawCard(hdc, MakeRect(208, 112, 684, 264, dpi));
+        DrawTextLine(hdc, L"切换到当前输入法", MakeRect(224, 126, 470, 152, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"添加 COM 组件、TSF Profile 与登录服务任务。", MakeRect(224, 154, 470, 198, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_WORDBREAK);
-        DrawCard(hdc, MakeRect(208, 234, 684, 342, dpi));
-        DrawTextLine(hdc, L"从系统卸载此输入法", MakeRect(224, 248, 470, 276, dpi),
+        DrawTextLine(hdc, L"1. 打开“设置 → 时间和语言 → 输入 → 高级键盘设置”。", MakeRect(224, 154, 640, 178, dpi),
+                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextLine(hdc, L"2. 在“替代默认输入法”中选择“极简拼音输入法”。", MakeRect(224, 178, 640, 202, dpi),
+                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextLine(hdc, L"之后可使用 Win+Space 或任务栏输入法菜单切换。", MakeRect(224, 202, 640, 226, dpi),
+                     fontTiny, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawCard(hdc, MakeRect(208, 278, 684, 402, dpi));
+        DrawTextLine(hdc, L"卸载此输入法", MakeRect(224, 294, 470, 320, dpi),
                      fontBold, theme.danger, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"该操作会移除当前用户的注册信息并停止后台服务。", MakeRect(224, 276, 470, 320, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_WORDBREAK);
+        DrawTextLine(hdc, L"将启动独立的卸载程序，后续确认与进度由卸载程序完成。", MakeRect(224, 322, 640, 346, dpi),
+                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     void DrawStatusBar(HDC hdc) {
@@ -1177,10 +1183,10 @@ struct SettingsWindow::Impl {
 
         Graphics graphics(hdc);
         graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-        FillCircle(graphics, MakeRect(18, 451, 26, 459, dpi), statusColor);
+        FillCircle(graphics, MakeRect(18, 455, 26, 463, dpi), statusColor);
         DrawTextLine(hdc, statusText, MakeRect(33, 444, 540, 478, dpi),
                      fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        DrawTextLine(hdc, L"PinyinIME 2.0", MakeRect(502, 444, 570, 478, dpi),
+        DrawTextLine(hdc, std::wstring(L"PinyinIME ") + PINYINIME_VERSION, MakeRect(472, 444, 570, 478, dpi),
                      fontTiny, RGB(144, 157, 145), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -1580,25 +1586,43 @@ struct SettingsWindow::Impl {
         case AboutProjectControl:
             ShellExecuteW(hwnd, L"open", L"https://github.com/whyb/PinYinIME", nullptr, nullptr, SW_SHOWNORMAL);
             return;
-        case RegisterTsfControl:
-            PersistNow();
-            statusText = L"已打开系统注册流程";
+        case OpenKeyboardSettingsControl:
+            ShellExecuteW(hwnd, L"open", L"ms-settings:keyboard-advanced",
+                          nullptr, nullptr, SW_SHOWNORMAL);
+            statusText = L"已打开高级键盘设置";
             statusColor = theme.accent;
             InvalidateRect(hwnd, nullptr, FALSE);
-            if (callbacks.registerTsf) callbacks.registerTsf(hwnd);
             return;
-        case UnregisterTsfControl:
-            if (MessageBoxW(hwnd,
-                    L"确认从系统卸载 PinyinIME？\n\n这会移除 TSF 注册并停止后台词典服务。",
+        case UninstallApplicationControl: {
+            if (MessageBoxW(hwnd, L"确认要卸载极简拼音输入法吗？\n\n将启动独立卸载程序继续操作。",
                     L"确认卸载", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
                 return;
             }
+            const std::wstring installDir = pinyin_paths::ModuleDirectoryW();
+            const std::wstring uninstaller = pinyin_paths::JoinPath(installDir, L"uninstaller.exe");
+            if (GetFileAttributesW(uninstaller.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                MessageBoxW(hwnd, L"找不到 uninstaller.exe，请重新安装后再卸载。",
+                            L"无法卸载", MB_OK | MB_ICONERROR);
+                return;
+            }
             PersistNow();
-            statusText = L"已打开卸载流程";
-            statusColor = theme.danger;
-            InvalidateRect(hwnd, nullptr, FALSE);
-            if (callbacks.unregisterTsf) callbacks.unregisterTsf(hwnd);
+            SHELLEXECUTEINFOW execute = { sizeof(execute) };
+            execute.fMask = SEE_MASK_NOCLOSEPROCESS;
+            execute.lpVerb = L"open";
+            execute.lpFile = uninstaller.c_str();
+            execute.lpDirectory = installDir.c_str();
+            execute.nShow = SW_SHOWNORMAL;
+            if (!ShellExecuteExW(&execute)) {
+                MessageBoxW(hwnd, L"无法启动卸载程序。", L"卸载失败", MB_OK | MB_ICONERROR);
+                return;
+            }
+            if (execute.hProcess) CloseHandle(execute.hProcess);
+            HWND owner = parent;
+            DestroyWindow(hwnd);
+            if (owner) PostMessageW(owner, WM_CLOSE, 0, 0);
+            else PostQuitMessage(0);
             return;
+        }
         case RestoreDefaultsControl:
             if (MessageBoxW(hwnd, L"将所有设置恢复为默认值？", L"恢复默认",
                             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
@@ -1966,20 +1990,21 @@ struct SettingsWindow::Impl {
     }
 };
 
+bool SettingsWindow::activateExisting() {
+    HWND existing = FindWindowW(kSettingsClass, kSettingsTitle);
+    if (!existing) return false;
+    if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+    else ShowWindow(existing, SW_SHOW);
+    BringWindowToTop(existing);
+    SetForegroundWindow(existing);
+    return true;
+}
+
 void SettingsWindow::show(HINSTANCE instance, HWND parent, SettingsWindowCallbacks callbacks) {
+    if (activateExisting()) return;
     if (!callbacks.persistSettings) callbacks.persistSettings = DefaultPersistSettings;
     if (!callbacks.settingsChanged) callbacks.settingsChanged = DefaultNotifySettingsChanged;
     if (!callbacks.openUserDictionary) callbacks.openUserDictionary = DefaultOpenUserDictionary;
-    if (!callbacks.registerTsf) {
-        callbacks.registerTsf = [](HWND owner) {
-            RegisterWindow::show(GetModuleHandleW(nullptr), owner, g_settings);
-        };
-    }
-    if (!callbacks.unregisterTsf) {
-        callbacks.unregisterTsf = [](HWND owner) {
-            UninstallWindow::show(GetModuleHandleW(nullptr), owner, g_settings);
-        };
-    }
 
     auto* self = new Impl(instance, parent, std::move(callbacks));
     WNDCLASSEXW windowClass{};

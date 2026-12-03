@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <restartmanager.h>
 #include <sddl.h>
 #include <tlhelp32.h>
@@ -135,6 +136,106 @@ inline bool PrepareProgramData(std::wstring* detail = nullptr) {
         return false;
     }
     return true;
+}
+
+inline std::wstring CommonProgramsDirectory() {
+    wchar_t path[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_PROGRAMS | CSIDL_FLAG_CREATE,
+            nullptr, SHGFP_TYPE_CURRENT, path))) {
+        return path;
+    }
+    return {};
+}
+
+inline std::wstring PublicDesktopDirectory() {
+    wchar_t path[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_DESKTOPDIRECTORY | CSIDL_FLAG_CREATE,
+            nullptr, SHGFP_TYPE_CURRENT, path))) {
+        return path;
+    }
+    return {};
+}
+
+inline bool CreateShellShortcut(const std::wstring& linkPath,
+                                const std::wstring& targetPath,
+                                const std::wstring& workingDirectory,
+                                const std::wstring& description,
+                                std::wstring* detail = nullptr) {
+    IShellLinkW* shellLink = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+        IID_IShellLinkW, reinterpret_cast<void**>(&shellLink));
+    if (FAILED(hr) || !shellLink) {
+        if (detail) *detail = L"无法创建 Shell Link COM 对象";
+        return false;
+    }
+
+    shellLink->SetPath(targetPath.c_str());
+    shellLink->SetWorkingDirectory(workingDirectory.c_str());
+    shellLink->SetDescription(description.c_str());
+    shellLink->SetIconLocation(targetPath.c_str(), 0);
+
+    IPersistFile* persistFile = nullptr;
+    hr = shellLink->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&persistFile));
+    if (SUCCEEDED(hr) && persistFile) {
+        DeleteFileW(linkPath.c_str());
+        hr = persistFile->Save(linkPath.c_str(), TRUE);
+        persistFile->Release();
+    }
+    shellLink->Release();
+
+    if (FAILED(hr) || !FileExists(linkPath)) {
+        if (detail) *detail = L"无法创建快捷方式: " + linkPath;
+        return false;
+    }
+    return true;
+}
+
+inline bool CreateApplicationShortcuts(const std::wstring& installDirectory,
+                                       bool createStartMenu,
+                                       bool createDesktop,
+                                       std::wstring* detail = nullptr) {
+    if (!createStartMenu && !createDesktop) return true;
+
+    HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool comInitialized = SUCCEEDED(comResult);
+    const std::wstring installDir = NormalizeDir(installDirectory);
+    const std::wstring appPath = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
+    const std::wstring uninstallerPath = pinyin_paths::JoinPath(installDir, L"uninstaller.exe");
+    bool ok = true;
+
+    if (createStartMenu) {
+        const std::wstring programs = CommonProgramsDirectory();
+        if (programs.empty() ||
+            !CreateShellShortcut(pinyin_paths::JoinPath(programs, L"极简拼音输入法.lnk"),
+                appPath, installDir, L"极简拼音输入法", detail) ||
+            !CreateShellShortcut(pinyin_paths::JoinPath(programs, L"卸载极简拼音输入法.lnk"),
+                uninstallerPath, installDir, L"卸载极简拼音输入法", detail)) {
+            ok = false;
+        }
+    }
+    if (ok && createDesktop) {
+        const std::wstring desktop = PublicDesktopDirectory();
+        if (desktop.empty() ||
+            !CreateShellShortcut(pinyin_paths::JoinPath(desktop, L"极简拼音输入法.lnk"),
+                appPath, installDir, L"极简拼音输入法", detail)) {
+            ok = false;
+        }
+    }
+
+    if (comInitialized) CoUninitialize();
+    return ok;
+}
+
+inline void RemoveApplicationShortcuts() {
+    const std::wstring programs = CommonProgramsDirectory();
+    const std::wstring desktop = PublicDesktopDirectory();
+    if (!programs.empty()) {
+        DeleteFileW(pinyin_paths::JoinPath(programs, L"极简拼音输入法.lnk").c_str());
+        DeleteFileW(pinyin_paths::JoinPath(programs, L"卸载极简拼音输入法.lnk").c_str());
+    }
+    if (!desktop.empty()) {
+        DeleteFileW(pinyin_paths::JoinPath(desktop, L"极简拼音输入法.lnk").c_str());
+    }
 }
 
 inline bool CopyFileIfMissing(const std::wstring& source, const std::wstring& target) {

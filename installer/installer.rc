@@ -49,6 +49,8 @@ BEGIN
     EDITTEXT        IDC_INSTALL_PATH, 22, 118, 315, 15, ES_AUTOHSCROLL
     PUSHBUTTON      "浏览...", IDC_BROWSE, 345, 118, 58, 15
     LTEXT           "将为这台计算机上的所有用户安装，并注册到 Windows TSF 输入法框架。", IDC_MODE_HINT, 22, 149, 380, 24
+    AUTOCHECKBOX    "创建开始菜单快捷方式", IDC_CREATE_START_MENU, 22, 178, 190, 14
+    AUTOCHECKBOX    "创建桌面快捷方式", IDC_CREATE_DESKTOP, 22, 198, 190, 14
 
     LTEXT           "正在安装...", IDC_PROGRESS_TITLE, 22, 72, 300, 16
     LTEXT           "准备安装", IDC_PROGRESS_STATUS, 22, 96, 380, 14
