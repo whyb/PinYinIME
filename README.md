@@ -16,7 +16,7 @@
 
 ## 使用实录
 
-![gif](https://raw.githubusercontent.com/whyb/PinYinIME/main/imgs/video.gif)
+![webp](https://raw.githubusercontent.com/whyb/PinYinIME/main/imgs/video.webp)
 
 ## 特性
 

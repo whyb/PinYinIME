@@ -142,6 +142,12 @@ public:
     }
 
     std::string displayBuffer() const {
+        if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
+            // Double-pinyin composition shows the raw scheme code the user typed.
+            // m_lookupKey remains the canonical full-pinyin key for dictionary
+            // lookup and learning.
+            return m_buffer;
+        }
         return !m_lookupKey.empty() ? m_lookupKey : m_buffer;
     }
 

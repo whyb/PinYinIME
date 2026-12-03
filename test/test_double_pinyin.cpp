@@ -1,4 +1,5 @@
 #include "../shared/double_pinyin.h"
+#include "../dll/pinyin_engine.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -226,6 +227,55 @@ void TestStrictDecoding() {
         "strict empty input");
 }
 
+void TestDisplayBufferMatchesInputMode() {
+    PinyinSettings settings;
+    settings.inputMode = InputMode::DoublePinyin;
+    settings.doublePinyinScheme = DoublePinyinScheme::Natural;
+
+    PinyinEngine engine;
+    engine.setSettings(&settings);
+    engine.m_userDict["nihao"] = {{"FULL_KEY", 100}};
+    engine.m_userDict["nihk"] = {{"RAW_KEY", 100}};
+
+    for (char c : std::string("nihk")) {
+        engine.addChar(c);
+    }
+
+    ExpectEqual(
+        engine.displayBuffer(),
+        "nihk",
+        "double-pinyin composition displays raw scheme input");
+    ExpectEqual(
+        engine.m_lookupKey,
+        "nihao",
+        "double-pinyin composition decodes to canonical full pinyin");
+
+    const auto page = engine.getPageCandidates();
+    const bool hasFullKeyCandidate = std::any_of(
+        page.begin(), page.end(),
+        [](const auto& candidate) { return candidate.first == "FULL_KEY"; });
+    const bool hasRawKeyCandidate = std::any_of(
+        page.begin(), page.end(),
+        [](const auto& candidate) { return candidate.first == "RAW_KEY"; });
+    Expect(hasFullKeyCandidate, "double-pinyin lookup uses canonical full-pinyin key");
+    Expect(!hasRawKeyCandidate, "double-pinyin lookup does not use raw scheme key");
+
+    settings.inputMode = InputMode::FullPinyin;
+    engine.m_buffer = "Nih'ao";
+    engine.m_lookupKey = "nihao";
+    ExpectEqual(
+        engine.displayBuffer(),
+        "nihao",
+        "full-pinyin composition displays canonical lookup text");
+
+    engine.clear();
+    engine.m_buffer = "nihc";
+    ExpectEqual(
+        engine.displayBuffer(),
+        "nihc",
+        "incomplete composition falls back to raw buffer");
+}
+
 }  // namespace
 
 int main() {
@@ -237,6 +287,7 @@ int main() {
     TestZeroInitialAndAliases();
     TestApostropheAndIncompleteInput();
     TestStrictDecoding();
+    TestDisplayBufferMatchesInputMode();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test(s) failed\n";
