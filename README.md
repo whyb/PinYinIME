@@ -33,8 +33,8 @@
 - **连续词汇组句**: 基于词/短语格做通用 beam 搜索，支持多个词条连续拼接（如 `beijingnihao` → 北京你好、`chuangqianmingyueguangysdss` → 床前明月光疑是地上霜）
 - **内置词库**: 基于 [rime-ice](https://github.com/iDvel/rime-ice) 词典，约 64.8 万拼音 key、142 万词条，含 46,000+ 单字和大量词组
 - **增量查询**: 长词通过引擎自动分割为短音节逐轮查询，无需在词库中存储长词条（`nihao` → 你好 作为一轮，`shijie` → 世界 作为下一轮）
-- **用户词库**: 自学习，自动记录选词频率，越用越顺手
-- **词频动态调整**: 每次选择自动 +1 频率，下次优先显示
+- **用户词库**: 按拼音与词语去重学习，近期选择会提高排序权重
+- **延迟保存**: 输入过程中只更新内存，退出或切换输入法时再合并保存
 - **Shift 切换中英文**: 中文输入过程中按 Shift 直接切换纯英文模式（当前拼音以英文字母形式上屏），再按 Shift 切回中文
 
 ### 🎨 外观
@@ -52,14 +52,13 @@
   - 一简对多繁智能消歧（如「发」→「發/髮」、「后」→「後/后」）
   - 最长词匹配优先策略
 - **中文标点**: 自动转换 `，。！？——「」`（可在设置中开关）
-- **设置窗口**: 纯 Win32 手写 UI，无资源文件依赖，圆角窗口 + 自绘标题栏
+- **设置窗口**: 纯 Win32 自绘 UI，四分类设置 + 关于页，圆角窗口 + 自绘标题栏
 - **用户词典管理**: 可视化增删改查
 - **系统注册**: 可注册为 Windows 系统输入法，集成到语言栏，支持开机自启
+- **统一应用图标**: 同一套多尺寸 ICO 用于 EXE、设置窗口和系统托盘
 
 ### 🖥️ 技术亮点
 - **TSF 文本服务框架**: 基于 Windows Text Services Framework (TSF) 实现，告别全局键盘钩子
-- **三层分立架构**: DLL (TSF 注入) + Service (后台词库) + EXE (设置/注册)，职责清晰
-- **IPC 词库服务**: DLL 通过命名共享内存 + 命名事件与后台服务通信，词库系统级只加载一份
 - **排序数组词库**: dict.bin 采用排序数组 + 二分查找（O(log n)），编译秒级完成，文件约 31MB
 - **内存映射加载**: dict.bin 通过 MapViewOfFile 零解析加载，OS 按需调页，物理内存仅占用访问过的页面
 - **沙盒穿透**: 命名对象使用 WD + AC 双重 DACL，兼容 Chrome/Edge/UWP 等沙盒应用
@@ -67,102 +66,6 @@
 - **自绘候选窗口**: GDI+ 纯手工绘制，圆角 + 渐变边框 + 选中反色，无 Qt/Electron 依赖
 - **DisplayAttributeProvider**: TSF 标准组合文本下划线样式，内联拼音显示带虚线标识
 - **CompartmentEventSink**: 监听系统 IME 开关状态，系统关闭输入法时自动提交残留文本
-
----
-
-## 架构
-
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│                    用户应用程序进程 (Chrome/Edge/Notepad...)           │
-│                                                                      │
-│  ┌──────────────────────────────────────────────────────────────┐   │
-│  │  PinyinIMETSF.dll (TSF COM 文本服务, 注入到每个进程)          │   │
-│  │                                                              │   │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────────┐   │   │
-│  │  │ TextService  │  │ PinyinEngine │  │ CandidateWindow  │   │   │
-│  │  │ (TSF COM)    │  │ (DictClient) │  │ (GDI+ 自绘)      │   │   │
-│  │  └──────────────┘  └──────┬───────┘  └──────────────────┘   │   │
-│  │                           │ IPC Client                       │   │
-│  └───────────────────────────┼──────────────────────────────────┘   │
-│                              │                                      │
-└──────────────────────────────┼──────────────────────────────────────┘
-                               │
-          Named Shared Memory (64KB) + Named Events
-          Local\ 命名空间 (优先), Global\ 回退 (沙盒兼容)
-                               │
-┌──────────────────────────────┼──────────────────────────────────────┐
-│  PinyinIMEDictService.exe (后台词库服务, 单实例, 常驻)              │
-│                              │                                      │
-│  ┌───────────────────────────┼──────────────────────────────────┐   │
-│  │  IPC Server Loop          │  BinaryDictReader                │   │
-│  │  WaitForMultipleObjects   │  dict.bin (MapViewOfFile)        │   │
-│  │  EvtQuery + EvtStop       │  排序数组 + 二分查找              │   │
-│  └───────────────────────────┴──────────────────────────────────┘   │
-│                                                                      │
-│  dict.bin (~31 MB on disk, ~6 MB RSS)                               │
-│  · 648,277 拼音 key          · 1,424,602 词条                       │
-│  · String Pool (dedup UTF-8) · DictFileEntry[] (word_off, freq)     │
-└──────────────────────────────────────────────────────────────────────┘
-                               ▲
-              Windows Task Scheduler (ONLOGON 触发器)
-              ServiceManager (启动/停止/开机自启)
-                               │
-┌──────────────────────────────┴──────────────────────────────────────┐
-│  PinyinIME.exe (配置工具)                                           │
-│  ┌──────────────┐  ┌────────────────┐  ┌──────────────────────┐    │
-│  │ Settings UI  │  │ TSF Register   │  │ ServiceManager       │    │
-│  │ (皮肤/字体)  │  │ (系统注册/注销) │  │ (服务管理/开机自启)  │    │
-│  └──────────────┘  └────────────────┘  └──────────────────────┘    │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-### 双拼方案
-
-设置窗口中的「输入方式」可在全拼和双拼之间切换，双拼支持以下 7 种方案：
-
-| 显示名 | 配置值 |
-|---|---|
-| 自然码双拼 | `double_pinyin` |
-| 小鹤双拼 | `double_pinyin_flypy` |
-| 微软双拼 | `double_pinyin_mspy` |
-| 搜狗双拼 | `double_pinyin_sogou` |
-| 智能 ABC 双拼 | `double_pinyin_abc` |
-| 拼音加加双拼 | `double_pinyin_jiajia` |
-| 紫光双拼 | `double_pinyin_ziguang` |
-
-实现上只维护一份全拼 `dict.bin` 和一份全拼热词缓存。DLL 在查询前把双拼输入转换为规范全拼，因此系统词典、模糊音、DP 分词、用户词典和热词缓存都可在全拼与 7 种双拼之间共享。
-
-双拼映射表由 rime-ice 的 7 个 schema 自动生成：
-
-```cmd
-python tools\gen_double_pinyin_tables.py --rime-ice rime-ice --pinyin-engine dll\pinyin_engine.h --output shared\double_pinyin_tables_generated.h
-```
-
-微软、搜狗、紫光双拼使用分号作为 `ing` 韵母键（例如 `y;` → `ying`）；分号只在双拼组合中且需要第二个韵母键时作为编码输入，否则仍按中文标点处理。
-### 词库编译
-
-dict.bin 由 `dict_compiler.exe` 离线编译生成：
-
-```
-dict_compiler.exe cn_dicts dict.bin [--max-chars N] [--phrase-min-freq N] [--hotwords N]
-```
-
-- 解析 rime-ice YAML 词库文件（8105 字表、41448 大字表、base/ext/others/tencent 词组）
-- 1～3 字词条全部保留；4～16 字长词默认只保留频率不低于 500 的高频词条，避免词库无限膨胀
-- 长词同时生成首字母缩写键（如 `cqmyg` → 床前明月光），供整词缩写和连续拼接使用
-- 运行期通过词/短语格 beam 搜索组句，未收录或低频长句仍可由短词组合生成
-- 生成排序数组格式的二进制词库（v3 格式），编译秒级完成
-- `--hotwords N`：额外编译一个高频多字词热缓存（`dict_hotwords.bin`），用于加速部分拼音前缀补全
-- 运行时通过 `MapViewOfFile` 零解析加载，二分查找精确匹配（O(log n)），前缀扫描完成联想
-
-### IPC 协议
-
-- **通道**: 64KB 命名共享内存 (page-file-backed) + 2 个命名 Auto-Reset 事件
-- **协议**: DLL 写入拼音 → 设置状态 → 触发 EvtQuery → 等待 EvtReply（50ms 超时）
-- **安全**: WD (Everyone) + AC (AppContainer) 双重 DACL，兼容沙盒应用
-- **命名空间**: Local\ 优先（无需特权的常见场景），Global\ 回退（提升的沙盒兼容）
-- **服务生命周期**: Task Scheduler ONLOGON 自启，EXE 可手动启动/停止
 
 ---
 
@@ -249,62 +152,6 @@ cmake --build build --config Release --target test_service --target test_client
 - 创建 Task Scheduler 开机自启任务
 - 启动后台词库服务
 
-### 输入操作
-- **Shift**: 切换中/英文模式
-- **空格**: 确认第一个候选
-- **数字 1-9**: 选择对应候选
-- **Enter**: 将拼音字母直接上屏
-- **- / =**: 上一页 / 下一页
-- **, / .**: 上一页 / 下一页
-- **[ / ]**: 上一页 / 下一页
-- **Tab / Shift+Tab**: 下一页 / 上一页
-- **PageUp / PageDown**: 翻页
-- **← / →**: 候选词选择导航
-- **Backspace**: 删除最后一个字母
-- **Escape**: 清空输入
-- **'**: 分词符（如 `xi'an` → 西安）
-- 点击候选窗上的 **⚙** 图标打开设置
-
----
-
-## 文件说明
-
-| 文件/目录 | 说明 |
-|-----------|------|
-| `exe/main.cpp` | EXE 入口：托盘图标、跨进程消息、单实例管理 |
-| `exe/settings_window.h` | 设置窗口：纯 Win32 自绘 UI、皮肤预览、用户词典对话框 |
-| `exe/registration.h` | TSF 系统注册：COM 注册、TSF Profile 注册、UAC 提权 |
-| `exe/service_manager.h` | 服务管理：启动/停止 PinyinIMEDictService、Task Scheduler 开机自启 |
-| `exe/register_window.h` | 注册进度窗口：逐步展示 COM/TSF/词库编译/服务启动过程 |
-| `dll/dll_main.cpp` | DLL 入口：COM DllMain、DllRegisterServer、DllGetClassObject |
-| `dll/text_service.cpp` | **TSF 核心**：ITfTextInputProcessorEx、ITfKeyEventSink、组合管理、按键处理 |
-| `dll/text_service.h` | TSF 接口声明 + DisplayAttribute + EditSession |
-| `dll/class_factory.h` | COM IClassFactory 实现 |
-| `dll/pinyin_engine.h` | 拼音引擎：缓冲区、候选匹配、DP 分词、自学习、翻页 |
-| `dll/dict_client.h` | **IPC 词库客户端**：通过命名共享内存与 DictService 通信 |
-| `dll/ipc_client.h` | **IPC 协议客户端**：共享内存映射、查询/回复事件、50ms 超时 |
-| `dll/candidate_window.h` | GDI+ 候选窗：自绘渲染、齿轮按钮、光标定位 |
-| `dll/shm_dict.h/cpp` | 共享内存扁平 Trie（遗留，已被 IPC 模式替代） |
-| `dll/trie_dict.h/cpp` | 前缀树内存数据库（遗留） |
-| `dll/s2t_data.h` | 简繁转换数据：2000+ 字符映射 + 词汇消歧 + 两岸 IT 术语 |
-| `service/dict_service.cpp` | **后台词库服务**：dict.bin mmap 加载、IPC 服务循环、单实例保证 |
-| `service/dict_compiler.cpp` | **离线词库编译器**：YAML→dict.bin，排序数组格式 |
-| `shared/dict_binary.h` | 二进制词库格式定义 + BinaryDictReader 查询引擎（v2 DAT / v3 排序数组） |
-| `shared/ipc_protocol.h` | IPC 协议：共享内存布局、事件名、沙盒安全描述符、命名空间回退策略 |
-| `shared/ime_ipc.h` | 跨进程内核对象名：单实例互斥体、服务互斥体、窗口消息 |
-| `shared/pinyin_settings.h` | DLL/EXE 共享设置结构：序列化/反序列化、9 款预设皮肤 |
-| `shared/double_pinyin.h` | 7 种双拼方案元数据、双拼解码器和配置值转换 |
-| `shared/double_pinyin_tables_generated.h` | 由 rime-ice schema 自动生成的双拼码→全拼音节静态表 |
-| `tools/gen_double_pinyin_tables.py` | 从 7 份 rime-ice schema 生成静态映射表的开发工具 |
-| `shared/tsf_guids.h` | TSF GUID 定义：CLSID、Profile GUID |
-| `shared/unique_handle.h` | RAII Windows HANDLE 封装 |
-| `shared/utf_utils.h` | UTF-8 / UTF-16 / Wide 转换工具 |
-| `rime-ice/cn_dicts/` | rime-ice 词库（git submodule） |
-| `pinyin_config.ini` | 用户配置文件（运行时生成） |
-| `user.dict` | 用户自学习词库（运行时生成） |
-
----
-
 ## 简繁转换
 
 基于《简化字总表》三表体系：
@@ -324,13 +171,18 @@ cmake --build build --config Release --target test_service --target test_client
 ## 自学习机制
 
 每次选择候选时：
-1. 该候选在用户词库中频率 +1
-2. 自动保存到 `user.dict` 文件
-3. 下次输入相同拼音时，高频词优先显示
-4. 候选排序 = 系统词库基础频率 + 用户学习频率
+
+1. 按“拼音 + 候选词”去重更新内存中的学习权重，不会重复追加记录
+2. 当前选择的权重提高，同一拼音下的其他候选按比例衰减
+3. 下次输入相同拼音时，学习过的候选优先显示
+4. 输入过程中不写磁盘；关闭或切换输入法时再合并、去重并原子保存到 `user.dict`
+5. 多个应用进程保存时会先合并磁盘上的最新记录，避免互相覆盖
+
 
 ---
 
 ## 许可证
 
-MIT License
+本项目采用 **GNU General Public License v3.0 (GPL-3.0)** 授权，完整条款见 [LICENSE](LICENSE)。
+
+你可以自由使用、研究、修改和再分发本项目。分发修改后的版本时，需要继续以 GPL-3.0 授权，并按许可证要求提供对应的源代码。

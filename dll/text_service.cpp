@@ -587,7 +587,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
                 if (m_candidateWin.m_selectedIndex >= pageCount)
                     m_candidateWin.m_selectedIndex = 0;
             }
-            InvalidateRect(m_candidateWin.m_hwnd, nullptr, TRUE);
+            m_candidateWin.refresh();
         }
         *pfEaten = TRUE;
         return S_OK;

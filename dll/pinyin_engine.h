@@ -20,13 +20,18 @@
 #include "../shared/pinyin_settings.h"
 #include "../shared/double_pinyin.h"
 #include "../shared/utf_utils.h"
+#include "s2t_data.h"
 
 extern HINSTANCE g_hDllInst;
 
 class PinyinEngine {
 public:
+    using UserDict = std::unordered_map<std::string,
+        std::vector<std::pair<std::string, int>>>;
+
     DictClient m_dict;
-    std::unordered_map<std::string, std::vector<std::pair<std::string,int>>> m_userDict;
+    UserDict m_userDict;
+    UserDict m_userDictPersisted;
     // Raw user keystrokes. In double-pinyin mode this remains the scheme code.
     std::string m_buffer;
     // Canonical full-pinyin key used for dictionary lookup and learning.
@@ -34,8 +39,11 @@ public:
     std::vector<std::pair<std::string,int>> m_candidates;
     int m_pageIndex = 0;
     bool m_userDictDirty = false;
-    int m_selectionsSinceSave = 0;   // Auto-save after N selections
-    static constexpr int AUTO_SAVE_INTERVAL = 20;
+    static constexpr int USER_WEIGHT_INITIAL = 1000;
+    static constexpr int USER_WEIGHT_INCREMENT = 1000;
+    static constexpr int USER_WEIGHT_MAX = 100000;
+    static constexpr int USER_WEIGHT_LEGACY_MAX = 4000;
+    static constexpr int USER_WEIGHT_DECAY_DIVISOR = 4;
     PinyinSettings* m_pSettings = nullptr;
     // Per-keystroke cache: avoids redundant IPC queries for same syllable
     std::unordered_map<std::string, std::vector<DictClient::Entry>> m_sylCache;
@@ -69,71 +77,224 @@ public:
         m_dict.shutdown();
     }
 
-    void loadUserDict() {
-        std::string dir = getModuleDirectory(g_hDllInst);
-        std::string mainPath = dir + "user.dict";
-        std::string backupPath = dir + "user.dict.tmp";
+    static bool readUserDictFile(const std::string& path, UserDict& out) {
+        out.clear();
+        std::ifstream fin(path);
+        if (!fin.is_open()) return false;
 
-        // Try main file first, fall back to temp backup
-        auto tryLoad = [this](const std::string& path) -> bool {
-            std::ifstream fin(path);
-            if (!fin.is_open()) return false;
-            std::string line;
-            int loaded = 0;
-            while (std::getline(fin, line)) {
-                if (line.empty() || line[0] == '#') continue;
-                size_t t1 = line.find('\t');
-                size_t t2 = line.find('\t', t1 + 1);
-                if (t1 == std::string::npos || t2 == std::string::npos) continue;
-                std::string py = line.substr(0, t1);
-                std::string txt = line.substr(t1 + 1, t2 - t1 - 1);
-                int freq = 0;
-                try { freq = std::stoi(line.substr(t2 + 1)); } catch (...) { continue; }
-                m_userDict[py].push_back({txt, freq});
-                loaded++;
+        bool v2Format = false;
+        int loaded = 0;
+        std::string line;
+        while (std::getline(fin, line)) {
+            if (line.empty()) continue;
+            if (line[0] == '#') {
+                if (line.find("user dictionary v2") != std::string::npos)
+                    v2Format = true;
+                continue;
             }
-            return loaded > 0;  // Empty file = not valid
-        };
 
-        if (!tryLoad(mainPath)) {
-            // Main file missing/corrupt — try backup
-            tryLoad(backupPath);
+            const size_t t1 = line.find('\t');
+            const size_t t2 = line.find('\t', t1 + 1);
+            if (t1 == std::string::npos || t2 == std::string::npos) continue;
+            const std::string key = line.substr(0, t1);
+            const std::string word = line.substr(t1 + 1, t2 - t1 - 1);
+            int weight = 0;
+            try { weight = std::stoi(line.substr(t2 + 1)); } catch (...) { continue; }
+            if (key.empty() || word.empty() || weight <= 0) continue;
+
+            const int cap = v2Format ? USER_WEIGHT_MAX : USER_WEIGHT_LEGACY_MAX;
+            weight = std::clamp(weight, 1, cap);
+            auto& entries = out[key];
+            auto existing = std::find_if(entries.begin(), entries.end(),
+                [&word](const auto& e) { return e.first == word; });
+            if (existing == entries.end()) entries.push_back({word, weight});
+            else existing->second = (std::max)(existing->second, weight);
+            ++loaded;
         }
-        for (auto& kv : m_userDict) {
-            std::sort(kv.second.begin(), kv.second.end(),
-                [](const auto& a, const auto& b){ return a.second > b.second; });
+        return loaded > 0;
+    }
+
+    void loadUserDict() {
+        // A failed deferred save must not be discarded when TSF reactivates
+        // the same engine instance.
+        if (m_userDictDirty) return;
+
+        const std::string dir = getModuleDirectory(g_hDllInst);
+        UserDict loaded;
+        if (!readUserDictFile(dir + "user.dict", loaded)) {
+            readUserDictFile(dir + "user.dict.tmp", loaded);
         }
+        m_userDict = std::move(loaded);
+        normalizeUserDict();
+        m_userDictPersisted = m_userDict;
+        m_userDictDirty = false;
+    }
+
+    static void addUserWeightDelta(UserDict& dict, const std::string& key,
+                                   const std::string& word, int delta) {
+        if (key.empty() || word.empty() || delta == 0) return;
+        auto& entries = dict[key];
+        auto existing = std::find_if(entries.begin(), entries.end(),
+            [&word](const auto& entry) { return entry.first == word; });
+        const int oldWeight = existing == entries.end() ? 0 : existing->second;
+        const int newWeight = std::clamp(oldWeight + delta, 0, USER_WEIGHT_MAX);
+        if (newWeight <= 0) {
+            if (existing != entries.end()) entries.erase(existing);
+            if (entries.empty()) dict.erase(key);
+            return;
+        }
+        if (existing == entries.end()) entries.push_back({word, newWeight});
+        else existing->second = newWeight;
+    }
+
+    static void normalizeUserEntries(std::vector<std::pair<std::string, int>>& entries) {
+        std::unordered_map<std::string, int> merged;
+        merged.reserve(entries.size());
+        for (const auto& entry : entries) {
+            if (entry.first.empty() || entry.second <= 0) continue;
+            int& weight = merged[entry.first];
+            weight = (std::max)(weight, std::min(entry.second, USER_WEIGHT_MAX));
+        }
+        entries.clear();
+        entries.reserve(merged.size());
+        for (const auto& entry : merged) entries.push_back(entry);
+        std::sort(entries.begin(), entries.end(),
+            [](const auto& a, const auto& b) {
+                if (a.second != b.second) return a.second > b.second;
+                return a.first < b.first;
+            });
+    }
+
+    static void normalizeUserMap(UserDict& dict) {
+        for (auto it = dict.begin(); it != dict.end(); ) {
+            normalizeUserEntries(it->second);
+            if (it->second.empty()) it = dict.erase(it);
+            else ++it;
+        }
+    }
+
+    void normalizeUserDict() {
+        normalizeUserMap(m_userDict);
     }
 
     void saveUserDict() {
         if (!m_userDictDirty) return;
-        std::string dir = getModuleDirectory(g_hDllInst);
-        std::string mainPath = dir + "user.dict";
-        std::string tempPath = dir + "user.dict.tmp";
+        const std::string dir = getModuleDirectory(g_hDllInst);
+        const std::string mainPath = dir + "user.dict";
+        const std::string tempPath = dir + "user.dict." +
+            std::to_string(GetCurrentProcessId()) + "." +
+            std::to_string(GetCurrentThreadId()) + ".tmp";
 
-        // Write to temp file first (atomic on same filesystem)
-        {
-            std::ofstream fout(tempPath, std::ios::trunc);
-            if (!fout.is_open()) return;
-            fout << "# PinyinIME user dictionary - auto-generated\n";
-            for (auto& kv : m_userDict) {
-                for (auto& p : kv.second) {
-                    fout << kv.first << "\t" << p.first << "\t" << p.second << "\n";
-                }
-            }
-            if (!fout.good()) return;  // Write failed (disk full, etc.)
-        }
-
-        // Atomic rename: temp → main
-        if (!MoveFileExA(tempPath.c_str(), mainPath.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            // Rename failed — temp file remains as backup for next load
+        // All injected TSF processes share one user dictionary. Serialize the
+        // read-merge-write transaction and use a per-writer temp filename.
+        HANDLE saveMutex = CreateMutexW(nullptr, FALSE, L"Local\\PinyinIME_UserDictSave");
+        if (!saveMutex) return;
+        const DWORD wait = WaitForSingleObject(saveMutex, 2000);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+            CloseHandle(saveMutex);
             return;
         }
-        m_userDictDirty = false;
-        m_selectionsSinceSave = 0;
+
+        UserDict merged;
+        if (!readUserDictFile(mainPath, merged)) {
+            readUserDictFile(dir + "user.dict.tmp", merged);
+        }
+
+        // Apply this process's net changes to the latest on-disk state. This
+        // preserves learning from other app processes while allowing decays
+        // and repeated selections to remain additive instead of being reset
+        // by a whole-file max() merge.
+        for (const auto& kv : m_userDict) {
+            for (const auto& entry : kv.second) {
+                const auto baseIt = m_userDictPersisted.find(kv.first);
+                int baseWeight = 0;
+                if (baseIt != m_userDictPersisted.end()) {
+                    const auto& baseEntries = baseIt->second;
+                    auto found = std::find_if(baseEntries.begin(), baseEntries.end(),
+                        [&entry](const auto& base) { return base.first == entry.first; });
+                    if (found != baseEntries.end()) baseWeight = found->second;
+                }
+                addUserWeightDelta(merged, kv.first, entry.first,
+                                   entry.second - baseWeight);
+            }
+        }
+        for (const auto& kv : m_userDictPersisted) {
+            const auto currentIt = m_userDict.find(kv.first);
+            for (const auto& base : kv.second) {
+                bool stillPresent = false;
+                if (currentIt != m_userDict.end()) {
+                    stillPresent = std::any_of(currentIt->second.begin(), currentIt->second.end(),
+                        [&base](const auto& current) { return current.first == base.first; });
+                }
+                if (!stillPresent) addUserWeightDelta(merged, kv.first, base.first, -base.second);
+            }
+        }
+
+        normalizeUserMap(merged);
+
+        bool writeOk = false;
+        {
+            std::ofstream fout(tempPath, std::ios::trunc);
+            if (fout.is_open()) {
+                fout << "# PinyinIME user dictionary v2 - pinyin\tword\tweight\n";
+                std::vector<std::string> keys;
+                keys.reserve(merged.size());
+                for (const auto& kv : merged) keys.push_back(kv.first);
+                std::sort(keys.begin(), keys.end());
+                for (const auto& key : keys) {
+                    const auto it = merged.find(key);
+                    if (it == merged.end()) continue;
+                    for (const auto& entry : it->second) {
+                        fout << key << "\t" << entry.first << "\t"
+                             << entry.second << "\n";
+                    }
+                }
+                writeOk = fout.good();
+            }
+        }
+
+        if (writeOk) {
+            writeOk = MoveFileExA(tempPath.c_str(), mainPath.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        }
+        if (!writeOk) {
+            DeleteFileA(tempPath.c_str());
+        } else {
+            m_userDict = merged;
+            m_userDictPersisted = merged;
+            m_userDictDirty = false;
+        }
+
+        ReleaseMutex(saveMutex);
+        CloseHandle(saveMutex);
     }
 
+    void reinforceUserCandidate(const std::string& key, const std::string& word) {
+        if (key.empty() || word.empty()) return;
+        auto& entries = m_userDict[key];
+
+        auto existing = std::find_if(entries.begin(), entries.end(),
+            [&word](const auto& entry) { return entry.first == word; });
+        // Recent alternatives fade, but the selected word itself accumulates
+        // weight across repeated selections.
+        for (auto& entry : entries) {
+            if (existing == entries.end() || entry.first != word)
+                entry.second /= USER_WEIGHT_DECAY_DIVISOR;
+        }
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+            [](const auto& entry) { return entry.second <= 0; }), entries.end());
+
+        existing = std::find_if(entries.begin(), entries.end(),
+            [&word](const auto& entry) { return entry.first == word; });
+        if (existing == entries.end()) {
+            entries.push_back({word, USER_WEIGHT_INITIAL});
+        } else {
+            existing->second = std::min(USER_WEIGHT_MAX,
+                existing->second + USER_WEIGHT_INCREMENT);
+        }
+        normalizeUserEntries(entries);
+        m_userDictDirty = true;
+    }
     void clear() {
         m_buffer.clear();
         m_lookupKey.clear();
@@ -168,31 +329,36 @@ public:
     }
 
     std::vector<std::pair<std::string,int>> getTopCandidates(const std::string& syl, int n) {
-        m_dict.trySwapBackground();  // no-op in IPC mode (service always has full dict)
+        m_dict.trySwapBackground();
         std::vector<std::pair<std::string,int>> result;
+        std::unordered_set<std::string> seen;
 
-        // Per-keystroke cache: avoid redundant IPC queries for same syllable
+        // Learned entries are stored separately from dictionary frequencies and
+        // deliberately lead the list. This makes a recent user choice affect
+        // both segmentation and the final candidate order.
+        auto uit = m_userDict.find(syl);
+        if (uit != m_userDict.end()) {
+            for (const auto& entry : uit->second) {
+                if (seen.insert(entry.first).second) result.push_back(entry);
+            }
+        }
+
         auto cacheIt = m_sylCache.find(syl);
         if (cacheIt != m_sylCache.end()) {
-            for (auto& p : cacheIt->second)
-                result.push_back({p.word, p.freq});
+            for (const auto& entry : cacheIt->second) {
+                if (seen.insert(entry.word).second) result.push_back({entry.word, entry.freq});
+            }
         } else {
             auto entries = m_dict.find(syl);
-            m_sylCache[syl] = entries;  // Cache for reuse within this keystroke
-            for (auto& p : entries) result.push_back({p.word, p.freq});
+            m_sylCache[syl] = entries;
+            for (const auto& entry : entries) {
+                if (seen.insert(entry.word).second) result.push_back({entry.word, entry.freq});
+            }
         }
-        auto uit = m_userDict.find(syl);
-        if (uit != m_userDict.end()) for (auto& p : uit->second) result.push_back(p);
-        std::unordered_map<std::string, int> dedup;
-        for (auto& p : result) dedup[p.first] = (std::max)(dedup[p.first], p.second);
-        result.clear();
-        for (auto& kv : dedup) result.push_back({kv.first, kv.second});
-        std::sort(result.begin(), result.end(),
-            [](const auto& a, const auto& b){ return a.second > b.second; });
-        if ((int)result.size() > n) result.resize(n);
+
+        if (n > 0 && static_cast<int>(result.size()) > n) result.resize(n);
         return result;
     }
-
     static const std::unordered_set<std::string>& validSyllables() {
         static std::unordered_set<std::string> s;
         if (s.empty()) {
@@ -422,26 +588,24 @@ public:
         std::unordered_set<std::string> seen;
         std::vector<std::pair<std::string,int>> dictVec;
 
-        // 1. Exact + prefix lookup (service does both via BinaryDictReader::query)
-        auto entries = m_dict.find(lookup);
-        for (auto& p : entries) {
-            if (seen.insert(p.word).second)
-                dictVec.push_back({p.word, p.freq});
-        }
-
-        // 2. User dictionary (exact matches — insert after dict exact,
-        //    keep in same tier as exact dict results, sorted by user freq)
+        // 1. Learned choices for this exact pinyin key lead the page. Their
+        // weight is independent from dictionary frequency, so it cannot be
+        // drowned out by a large system-dictionary score.
         auto uit = m_userDict.find(lookup);
         if (uit != m_userDict.end()) {
-            // Insert user dict entries after the last exact match from the dict.
-            // We estimate "exact" as entries whose word pinyin exactly matches
-            // (single-character words are almost certainly exact matches).
-            // For simplicity, user entries are appended right after dict results
-            // but before DP-generated combinations.
-            for (auto& p : uit->second) {
-                if (seen.insert(p.first).second)
-                    dictVec.push_back({p.first, p.second});
+            for (const auto& entry : uit->second) {
+                if (seen.insert(entry.first).second)
+                    dictVec.push_back({entry.first, entry.second});
             }
+        }
+
+        // 2. Exact + prefix dictionary lookup. Already-learned words are
+        // skipped here but remain represented by the higher-priority entry
+        // above, so learning an existing dictionary word now actually works.
+        auto entries = m_dict.find(lookup);
+        for (const auto& entry : entries) {
+            if (seen.insert(entry.word).second)
+                dictVec.push_back({entry.word, entry.freq});
         }
 
         // 3. Fuzzy pinyin variants — penalized, appended at end
@@ -506,22 +670,15 @@ public:
         auto& selected = m_candidates[globalIdx];
         std::string lowerKey = m_lookupKey;
         if (lowerKey.empty()) lowerKey = DoublePinyin::NormalizeFullPinyin(m_buffer);
-        m_userDict[lowerKey].push_back({selected.first, selected.second + 1});
-        auto& vec = m_userDict[lowerKey];
-        std::unordered_map<std::string, int> dedup;
-        for (auto& p : vec) dedup[p.first] = (std::max)(dedup[p.first], p.second);
-        vec.clear();
-        for (auto& kv : dedup) vec.push_back({kv.first, kv.second});
-        std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b){ return a.second > b.second; });
-        m_userDictDirty = true;
-        m_selectionsSinceSave++;
 
-        // Auto-save periodically to avoid losing hours of learning on crash
-        if (m_selectionsSinceSave >= AUTO_SAVE_INTERVAL) {
-            saveUserDict();
-        }
+        // Learning is memory-only here. Persistence is deferred to TSF
+        // Deactivate, so candidate commits never perform disk I/O.
+        reinforceUserCandidate(lowerKey, selected.first);
 
         std::string result = selected.first;
+        if (m_pSettings && m_pSettings->useTraditional) {
+            result = wideToUtf8(toTraditional(utf8ToWide(result)));
+        }
         clear();
         return result;
     }

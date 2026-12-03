@@ -14,7 +14,11 @@
 #include "../shared/pinyin_settings.h"
 #include "../shared/utf_utils.h"
 #include "../shared/ime_ipc.h"
+#include "../shared/dpi_helper.h"
 #include "settings_window.h"
+#include "resource.h"
+#include "register_window.h"
+#include "uninstall_window.h"
 #include "registration.h"
 
 // ==================== 全局变量 ====================
@@ -103,7 +107,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                     wcscmp(argv[i], L"--register-with-ui") == 0) {
                     // 注册进度窗口 (--register-system 和 --register-with-ui 都使用)
                     LocalFree(argv);
-                    SetProcessDPIAware();
+                    DpiHelper::EnablePerMonitorV2();
                     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
                     {
                         Gdiplus::GdiplusStartupInput gdiSI3;
@@ -123,7 +127,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                     wcscmp(argv[i], L"--uninstall-with-ui") == 0) {
                     // 卸载进度窗口 (--unregister-system 和 --uninstall-with-ui 都使用)
                     LocalFree(argv);
-                    SetProcessDPIAware();
+                    DpiHelper::EnablePerMonitorV2();
                     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
                     {
                         Gdiplus::GdiplusStartupInput gdiSI2;
@@ -164,7 +168,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
 
     g_hInst = hInstance;
-    SetProcessDPIAware();
+    DpiHelper::EnablePerMonitorV2();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     // GDI+
@@ -191,6 +195,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = mainWndProc;
     wc.hInstance = hInstance;
+    wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
+    wc.hIconSm = wc.hIcon;
     wc.lpszClassName = PinyinIME_MAIN_WINDOW_CLASS;
     RegisterClassExW(&wc);
     g_hWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -205,7 +211,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     g_trayIcon.uID = 1;
     g_trayIcon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_trayIcon.uCallbackMessage = WM_TRAYICON;
-    g_trayIcon.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    g_trayIcon.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
     wcscpy_s(g_trayIcon.szTip, L"PinyinIME 拼音输入法");
     ensureTrayIcon();
 

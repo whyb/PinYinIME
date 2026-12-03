@@ -1,0 +1,3 @@
+#include "resource.h"
+IDR_ABOUT_AVATAR RCDATA "about_avatar.png"
+IDI_APP_ICON ICON "../assets/PinyinIME.ico"

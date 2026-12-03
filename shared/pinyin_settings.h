@@ -139,7 +139,7 @@ struct PinyinSettings {
         return true;
     }
 
-    bool saveToFile(const std::string& path) {
+    bool saveToFile(const std::string& path) const {
         const std::string tempPath = path + ".tmp";
         bool writeOk = false;
         {
@@ -192,7 +192,11 @@ struct PinyinSettings {
         }
         return true;
     }
+
+    void resetToDefaults() { *this = PinyinSettings{}; }
 };
+
+using ImeSettings = PinyinSettings;
 
 // 预设皮肤定义 (5 款暗色 + 4 款亮色)
 inline const PinyinSettings::Skin PinyinSettings::skins[] = {

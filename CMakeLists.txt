@@ -24,6 +24,8 @@ set(SHARED_HEADERS
     shared/double_pinyin.h
     shared/double_pinyin_tables_generated.h
     shared/ime_ipc.h
+    shared/dpi_helper.h
+    shared/candidate_renderer.h
 )
 
 # ==================== DLL: PinyinIMETSF.dll ====================
@@ -32,6 +34,7 @@ set(DLL_SOURCES
     dll/text_service.cpp
     dll/trie_dict.cpp
     dll/shm_dict.cpp
+    shared/candidate_renderer.cpp
 )
 
 set(DLL_HEADERS
@@ -76,11 +79,19 @@ add_custom_command(TARGET PinyinIMETSF POST_BUILD
 # ==================== EXE: PinyinIME.exe ====================
 set(EXE_SOURCES
     exe/main.cpp
+    exe/settings_window.cpp
+    exe/PinyinIME.rc
+    shared/candidate_renderer.cpp
 )
 
 set(EXE_HEADERS
     ${SHARED_HEADERS}
     exe/settings_window.h
+    exe/resource.h
+    assets/PinyinIME.svg
+    assets/PinyinIME.png
+    assets/PinyinIME.ico
+    exe/PinyinIME.manifest
     exe/registration.h
     exe/uninstall_window.h
     exe/register_window.h
@@ -95,7 +106,7 @@ target_include_directories(PinyinIME PRIVATE
 )
 
 target_link_libraries(PinyinIME PRIVATE
-    user32 gdi32 kernel32 comctl32 shell32
+    user32 gdi32 kernel32 comctl32 shell32 comdlg32
     ole32 oleaut32 gdiplus advapi32 taskschd
 )
 
@@ -337,6 +348,32 @@ add_custom_command(TARGET test_compose POST_BUILD
         "$<TARGET_FILE_DIR:test_compose>/dict.bin"
     COMMENT "Copying dict.bin for composition test..."
 )
+
+# User dictionary normalization, ranking, and deferred persistence test
+add_executable(test_user_dict
+    test/test_user_dict.cpp
+    dll/pinyin_engine.h
+    dll/dict_client.h
+    dll/ipc_client.h
+    dll/s2t_data.h
+    ${SHARED_HEADERS}
+)
+
+target_include_directories(test_user_dict PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_user_dict PRIVATE kernel32 user32)
+
+set_target_properties(test_user_dict PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 # Settings compatibility and persistence test
 add_executable(test_pinyin_settings
     test/test_pinyin_settings.cpp

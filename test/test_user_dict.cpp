@@ -1,0 +1,164 @@
+// User-dictionary normalization, ranking, and deferred persistence test.
+#include <windows.h>
+#include <cstdio>
+#include <fstream>
+#include <string>
+#include <unordered_set>
+
+#include "../dll/pinyin_engine.h"
+
+HINSTANCE g_hDllInst = nullptr;
+
+namespace {
+
+bool Fail(const char* message) {
+    std::fprintf(stderr, "FAIL: %s\n", message);
+    return false;
+}
+
+bool WriteFile(const std::string& path, const char* text) {
+    std::ofstream out(path, std::ios::trunc);
+    if (!out.is_open()) return false;
+    out << text;
+    out.flush();
+    return out.good();
+}
+
+std::string ReadFile(const std::string& path) {
+    std::ifstream in(path);
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+int main() {
+    char module[MAX_PATH]{};
+    if (!GetModuleFileNameA(nullptr, module, MAX_PATH)) return 1;
+    std::string path(module);
+    const size_t slash = path.find_last_of("\\/");
+    path.resize(slash == std::string::npos ? 0 : slash + 1);
+    const std::string dictPath = path + "user.dict";
+
+    if (!WriteFile(dictPath,
+        "# legacy duplicate file\n"
+        "nihao\t你好\t100\n"
+        "nihao\t你好\t200\n"
+        "nihao\t拟好\t50\n"
+        "nihao\t拟好\t75\n"
+        "wo\t我\t29569262\n")) {
+        return 1;
+    }
+
+    PinyinEngine engine;
+    engine.loadUserDict();
+    auto it = engine.m_userDict.find("nihao");
+    if (it == engine.m_userDict.end() || it->second.size() != 2)
+        return Fail("duplicate rows were not collapsed");
+    if (it->second[0].first != "你好" || it->second[0].second != 200)
+        return Fail("duplicate weight was not merged");
+    auto legacy = engine.m_userDict.find("wo");
+    if (legacy == engine.m_userDict.end() || legacy->second.size() != 1 ||
+        legacy->second[0].second != PinyinEngine::USER_WEIGHT_LEGACY_MAX) {
+        return Fail("legacy weight was not migrated");
+    }
+
+    WIN32_FILE_ATTRIBUTE_DATA before{};
+    if (!GetFileAttributesExA(dictPath.c_str(), GetFileExInfoStandard, &before))
+        return Fail("could not inspect dictionary before learning");
+
+    for (int i = 0; i < 40; ++i) {
+        engine.m_lookupKey = "nihao";
+        engine.m_candidates = {{"你好", 200}, {"拟好", 75}};
+        if (engine.selectCandidate(i % 2).empty())
+            return Fail("selection failed");
+    }
+
+    WIN32_FILE_ATTRIBUTE_DATA after{};
+    if (!GetFileAttributesExA(dictPath.c_str(), GetFileExInfoStandard, &after))
+        return Fail("could not inspect dictionary after learning");
+    if (before.ftLastWriteTime.dwLowDateTime != after.ftLastWriteTime.dwLowDateTime ||
+        before.ftLastWriteTime.dwHighDateTime != after.ftLastWriteTime.dwHighDateTime) {
+        return Fail("candidate selection wrote the dictionary in real time");
+    }
+
+    auto learned = engine.m_userDict.find("nihao");
+    if (learned == engine.m_userDict.end() || learned->second.size() != 2)
+        return Fail("learning created duplicate entries");
+    for (size_t i = 0; i < learned->second.size(); ++i) {
+        for (size_t j = i + 1; j < learned->second.size(); ++j) {
+            if (learned->second[i].first == learned->second[j].first)
+                return Fail("learned word appears more than once");
+        }
+    }
+    if (!engine.m_userDictDirty)
+        return Fail("learning did not mark the dictionary dirty");
+
+    engine.saveUserDict();
+    const std::string saved = ReadFile(dictPath);
+    std::ifstream lines(dictPath);
+    std::unordered_set<std::string> unique;
+    std::string line;
+    int dataLines = 0;
+    while (std::getline(lines, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        const size_t t1 = line.find('\t');
+        const size_t t2 = line.find('\t', t1 + 1);
+        if (t1 == std::string::npos || t2 == std::string::npos) continue;
+        const std::string key = line.substr(0, t1) + "\t" + line.substr(t1 + 1, t2 - t1 - 1);
+        if (!unique.insert(key).second) return Fail("saved file still contains duplicates");
+        ++dataLines;
+    }
+    if (dataLines != 3 || saved.find("# PinyinIME user dictionary v2") == std::string::npos)
+        return Fail("saved dictionary format is incorrect");
+
+    lines.close();
+
+    auto weightOf = [](const PinyinEngine& value, const char* word) {
+        auto keyIt = value.m_userDict.find("nihao");
+        if (keyIt == value.m_userDict.end()) return 0;
+        for (const auto& entry : keyIt->second) {
+            if (entry.first == word) return entry.second;
+        }
+        return 0;
+    };
+    const int baselineWeight = weightOf(engine, "你好");
+
+    // Two app processes may learn the same candidate from the same snapshot.
+    // Net deltas must both survive sequential deferred saves.
+    PinyinEngine first;
+    PinyinEngine second;
+    first.loadUserDict();
+    second.loadUserDict();
+    first.m_lookupKey = second.m_lookupKey = "nihao";
+    first.m_candidates = second.m_candidates = {{"你好", 200}, {"拟好", 75}};
+    first.selectCandidate(0);
+    second.selectCandidate(0);
+    first.saveUserDict();
+    second.saveUserDict();
+
+    PinyinEngine repeated;
+    repeated.loadUserDict();
+    const int repeatBaseline = weightOf(repeated, "你好");
+    for (int i = 0; i < 3; ++i) {
+        repeated.m_lookupKey = "nihao";
+        repeated.m_candidates = {{"你好", 200}, {"拟好", 75}};
+        repeated.selectCandidate(0);
+    }
+    if (weightOf(repeated, "你好") != repeatBaseline + 3000)
+        return Fail("repeated selection did not accumulate weight");
+
+    PinyinEngine merged;
+    merged.loadUserDict();
+    const int mergedWeight = weightOf(merged, "你好");
+    if (mergedWeight != baselineWeight + 2000) {
+        std::fprintf(stderr, "baseline=%d merged=%d expected=%d\n",
+                     baselineWeight, mergedWeight, baselineWeight + 2000);
+        return Fail("concurrent learned weights were not merged");
+    }
+
+    DeleteFileA(dictPath.c_str());
+
+    std::printf("All user dictionary tests passed\n");
+    return 0;
+}

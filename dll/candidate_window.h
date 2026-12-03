@@ -3,12 +3,16 @@
 #pragma once
 #include <windows.h>
 #include <commctrl.h>
+#include <windowsx.h>
 #include <gdiplus.h>
 #include <oleacc.h>
 #include <UIAutomationClient.h>
 #include <string>
 #include <vector>
+#include <cstring>
 #include "../shared/pinyin_settings.h"
+#include "../shared/dpi_helper.h"
+#include "../shared/candidate_renderer.h"
 #include "../shared/utf_utils.h"
 #include "../shared/ime_ipc.h"
 #include "pinyin_engine.h"
@@ -24,17 +28,24 @@ inline UINT candidateSettingsChangedMessageId() {
 class CandidateWindow {
 public:
     HWND m_hwnd = nullptr;
-    HFONT m_font = nullptr;
     bool m_visible = false;
     RECT m_settingsBtnRect = {};
     bool m_trackingMouse = false;
+    bool m_gearHovered = false;
     int m_selectedIndex = 0;  // 当前选中的候选词索引 (相对当前页)
-    int m_textY = 6;
-    int m_rowH = 24;
-    HRGN m_roundRgn = nullptr;
-    int m_roundR = 10;
+    int m_surfaceWidth = 0;
+    int m_surfaceHeight = 0;
+    HDC m_surfaceDc = nullptr;
+    HBITMAP m_surfaceBitmap = nullptr;
+    HGDIOBJ m_surfaceOldBitmap = nullptr;
+    void* m_surfaceBits = nullptr;
+    POINT m_anchor = {0, 0};
+    POINT m_frameOrigin = {0, 0};
+    RECT m_workArea = {};
     float m_dpiScale = 1.0f;
     PinyinSettings* m_pSettings = nullptr;
+    CandidateRenderOptions m_renderOptions;
+    CandidateRenderLayout m_renderLayout;
     // TSF 标准: 在 edit session 内通过 ITfContextView::GetTextExt 拿到准确坐标,
     // 缓存后供 getCaretPosition 优先使用 (解决 Firefox 等不使用 Win32 caret 的应用)
     POINT m_tsfCaretPos = {0, 0};
@@ -57,31 +68,73 @@ public:
         ReleaseDC(nullptr, hdcScreen);
         m_dpiScale = dpi / 96.0f;
 
-        int fontSize = m_pSettings ? m_pSettings->fontSize : 20;
-        m_font = CreateFontW(-(int)(fontSize * m_dpiScale + 0.5f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
-            m_pSettings ? m_pSettings->fontName.c_str() : L"Microsoft YaHei");
-
         WNDCLASSEXW wc = {};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = wndProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.hbrBackground = CreateSolidBrush(getBgColor());
+        wc.hbrBackground = nullptr;
         wc.lpszClassName = L"PinyinIMECandidateDLL";
         RegisterClassExW(&wc);
 
-        m_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        m_hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             L"PinyinIMECandidateDLL", L"", WS_POPUP,
             0, 0, 400, 30, nullptr, nullptr, hInst, nullptr);
         SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
     }
 
+    void releaseSurface() {
+        if (m_surfaceDc && m_surfaceOldBitmap) {
+            SelectObject(m_surfaceDc, m_surfaceOldBitmap);
+        }
+        if (m_surfaceBitmap) DeleteObject(m_surfaceBitmap);
+        if (m_surfaceDc) DeleteDC(m_surfaceDc);
+        m_surfaceDc = nullptr;
+        m_surfaceBitmap = nullptr;
+        m_surfaceOldBitmap = nullptr;
+        m_surfaceBits = nullptr;
+        m_surfaceWidth = 0;
+        m_surfaceHeight = 0;
+    }
+
     void destroy() {
-        if (m_roundRgn) { DeleteObject(m_roundRgn); m_roundRgn = nullptr; }
-        if (m_font) { DeleteObject(m_font); m_font = nullptr; }
+        releaseSurface();
         if (m_hwnd) { DestroyWindow(m_hwnd); m_hwnd = nullptr; }
+        m_visible = false;
+        m_settingsBtnRect = {};
+        m_gearHovered = false;
+    }
+
+    bool ensureSurface(int width, int height) {
+        if (width <= 0 || height <= 0) return false;
+        if (m_surfaceDc && width == m_surfaceWidth && height == m_surfaceHeight &&
+            m_surfaceBits) return true;
+
+        releaseSurface();
+        HDC screen = GetDC(nullptr);
+        if (!screen) return false;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        m_surfaceDc = CreateCompatibleDC(screen);
+        m_surfaceBitmap = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS,
+                                           &m_surfaceBits, nullptr, 0);
+        ReleaseDC(nullptr, screen);
+        if (!m_surfaceDc || !m_surfaceBitmap || !m_surfaceBits) {
+            releaseSurface();
+            return false;
+        }
+        m_surfaceOldBitmap = SelectObject(m_surfaceDc, m_surfaceBitmap);
+        m_surfaceWidth = width;
+        m_surfaceHeight = height;
+        return true;
     }
 
     POINT getCaretPosition() {
@@ -238,297 +291,262 @@ public:
         return pt;
     }
 
-    void show(const std::vector<std::pair<std::string,int>>& candidates, int pageIndex) {
-        if (!m_hwnd) return;
-        m_selectedIndex = 0;  // 新候选列表默认选中第一个
-        POINT pt = getCaretPosition();
-
-        // ── 根据目标显示器更新 DPI 缩放比例 ──
-        {
-            HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            UINT dpiY = 96;
-            HMODULE hShcore = LoadLibraryW(L"shcore.dll");
-            if (hShcore) {
-                auto pfn = (HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*))
-                    GetProcAddress(hShcore, "GetDpiForMonitor");
-                if (pfn) { UINT dpiX; pfn(hMon, 0, &dpiX, &dpiY); }
-                FreeLibrary(hShcore);
-            } else {
-                HDC hdcScreen = GetDC(nullptr);
-                dpiY = GetDeviceCaps(hdcScreen, LOGPIXELSY);
-                ReleaseDC(nullptr, hdcScreen);
-            }
-            m_dpiScale = dpiY / 96.0f;
+    CandidateRenderOptions makeRenderOptions(
+        const std::vector<std::pair<std::string,int>>& candidates) {
+        CandidateRenderOptions options;
+        options.settings = m_pSettings;
+        options.dpi = static_cast<UINT>(m_dpiScale * 96.0f + 0.5f);
+        options.selectedIndex = m_selectedIndex;
+        options.composition = g_pSharedEngine ? utf8ToWide(g_pSharedEngine->displayBuffer()) : L"";
+        options.includeComposition = !options.composition.empty();
+        options.showGear = m_pSettings ? m_pSettings->showSettingsGear : true;
+        options.gearHovered = m_gearHovered;
+        options.candidates.reserve(candidates.size());
+        for (const auto& entry : candidates) {
+            std::wstring text = utf8ToWide(entry.first);
+            if (m_pSettings && m_pSettings->useTraditional) text = toTraditional(text);
+            options.candidates.push_back(std::move(text));
         }
-        auto S = [this](int v) -> int { return (int)(v * m_dpiScale + 0.5f); };
-
-        HDC hdc = GetDC(m_hwnd);
-        SelectObject(hdc, m_font);
-        TEXTMETRICW tm; GetTextMetrics(hdc, &tm);
-
-        bool vert = m_pSettings ? m_pSettings->verticalLayout : false;
-        bool showGear = m_pSettings ? m_pSettings->showSettingsGear : true;
-        int leftPad = S(8), rightPad = S(12), candSpacing = S(8);
-
-        int width; SIZE sz;
-        if (vert && !candidates.empty()) {
-            // 竖排: 宽度取最宽候选词 + 内边距
-            width = leftPad + rightPad;
-            for (int i = 0; i < (int)candidates.size(); i++) {
-                std::wstring wtext = utf8ToWide(std::to_string(i + 1) + "." + candidates[i].first);
-                GetTextExtentPoint32W(hdc, wtext.c_str(), (int)wtext.size(), &sz);
-                int candW = leftPad + sz.cx + rightPad;
-                if (candW > width) width = candW;
-            }
-            if (showGear) {
-                SIZE gearSz;
-                GetTextExtentPoint32W(hdc, L"⚙", 1, &gearSz);
-                int gearW = leftPad + gearSz.cx + rightPad;
-                if (gearW > width) width = gearW;
-            }
-        } else {
-            // 横排: 所有候选词宽度之和 + 间距 (与 WM_PAINT 的 x+=totalW+8 保持一致)
-            width = leftPad;
-            for (int i = 0; i < (int)candidates.size(); i++) {
-                std::wstring wtext = utf8ToWide(std::to_string(i + 1) + "." + candidates[i].first);
-                GetTextExtentPoint32W(hdc, wtext.c_str(), (int)wtext.size(), &sz);
-                width += sz.cx + candSpacing;
-            }
-            if (showGear) {
-                SIZE gearSz;
-                GetTextExtentPoint32W(hdc, L"⚙", 1, &gearSz);
-                width += gearSz.cx;
-            }
-            width += rightPad;
-        }
-        ReleaseDC(m_hwnd, hdc);
-
-        RECT screen; SystemParametersInfoW(SPI_GETWORKAREA, 0, &screen, 0);
-        int maxWidth = (screen.right - screen.left) * 85 / 100;
-        if (width > maxWidth) width = maxWidth;
-
-        int borderW = S(3);
-        m_roundR = (std::max)(6, (std::min)(16, (int)(tm.tmHeight * 2 / 3)));
-        int height;
-        if (vert && !candidates.empty()) {
-            m_rowH = tm.tmHeight + S(6);
-            m_textY = borderW + S(4);
-            height = m_textY + ((int)candidates.size() + 1) * m_rowH + borderW + S(6);
-        } else {
-            int pad = (std::max)(4, (int)(tm.tmHeight / 8));
-            m_textY = borderW + pad;
-            height = m_textY + tm.tmHeight + pad + borderW;
-            m_rowH = tm.tmHeight;
-        }
-
-        if (m_roundRgn) { DeleteObject(m_roundRgn); m_roundRgn = nullptr; }
-        if (m_pSettings && m_pSettings->roundedCorner) {
-            m_roundRgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, m_roundR * 2, m_roundR * 2);
-            SetWindowRgn(m_hwnd, m_roundRgn, TRUE);
-        } else {
-            SetWindowRgn(m_hwnd, nullptr, TRUE);
-        }
-
-        int x = pt.x, y = pt.y + 5;
-        if (x + width > screen.right) x = screen.right - width;
-        if (x < screen.left) x = screen.left;
-        if (y + height > screen.bottom) y = pt.y - height - 5;
-
-        SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        m_visible = true;
-        // 触发 light dismiss 可访问性事件 (ime.md 要求)
-        NotifyWinEvent(EVENT_OBJECT_IME_SHOW, m_hwnd, OBJID_CLIENT, CHILDID_SELF);
-        InvalidateRect(m_hwnd, nullptr, TRUE);
+        return options;
     }
 
+    void updateMonitorBounds(POINT pt) {
+        m_anchor = pt;
+        m_dpiScale = DpiHelper::GetDpiForPoint(pt) / 96.0f;
+        HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(monitor, &info)) m_workArea = info.rcWork;
+        else SystemParametersInfoW(SPI_GETWORKAREA, 0, &m_workArea, 0);
+    }
+
+    bool updateLayeredWindow(bool reposition) {
+        if (!m_hwnd) return false;
+        m_renderOptions.dpi = static_cast<UINT>(m_dpiScale * 96.0f + 0.5f);
+        m_renderOptions.gearHovered = m_gearHovered;
+
+        HDC measureDc = GetDC(m_hwnd);
+        if (!measureDc) return false;
+        const CandidateRenderLayout layout = MeasureCandidateWindow(measureDc, m_renderOptions);
+        ReleaseDC(m_hwnd, measureDc);
+        if (layout.width <= 0 || layout.height <= 0) return false;
+
+        const UINT dpi = m_renderOptions.dpi;
+        const int padding = std::max(1, DpiHelper::Scale(6, dpi));
+        const int surfaceW = layout.width + padding * 2;
+        const int surfaceH = layout.height + padding * 2;
+        if (!ensureSurface(surfaceW, surfaceH)) return false;
+
+        std::memset(m_surfaceBits, 0,
+                    static_cast<size_t>(surfaceW) * static_cast<size_t>(surfaceH) * 4);
+        {
+            Gdiplus::Bitmap bitmap(surfaceW, surfaceH, surfaceW * 4,
+                                   PixelFormat32bppPARGB,
+                                   static_cast<BYTE*>(m_surfaceBits));
+            if (bitmap.GetLastStatus() != Gdiplus::Ok) return false;
+            Gdiplus::Graphics graphics(&bitmap);
+            graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
+            DrawCandidateWindow(graphics, POINT{padding, padding}, m_renderOptions,
+                                layout, true);
+            graphics.Flush();
+        }
+
+        POINT frameOrigin{m_frameOrigin.x, m_frameOrigin.y};
+        if (reposition) {
+            const int caretGap = std::max(1, DpiHelper::Scale(5, dpi));
+            frameOrigin.x = m_anchor.x;
+            frameOrigin.y = m_anchor.y + caretGap;
+            if (frameOrigin.x + layout.width > m_workArea.right)
+                frameOrigin.x = m_workArea.right - layout.width;
+            if (frameOrigin.x < m_workArea.left) frameOrigin.x = m_workArea.left;
+            if (frameOrigin.y + layout.height > m_workArea.bottom)
+                frameOrigin.y = m_anchor.y - layout.height - caretGap;
+            if (frameOrigin.y < m_workArea.top) frameOrigin.y = m_workArea.top;
+        } else {
+            if (frameOrigin.x + layout.width > m_workArea.right)
+                frameOrigin.x = m_workArea.right - layout.width;
+            if (frameOrigin.x < m_workArea.left) frameOrigin.x = m_workArea.left;
+            if (frameOrigin.y + layout.height > m_workArea.bottom)
+                frameOrigin.y = m_workArea.bottom - layout.height;
+            if (frameOrigin.y < m_workArea.top) frameOrigin.y = m_workArea.top;
+        }
+
+        m_frameOrigin = frameOrigin;
+        m_renderLayout = layout;
+        m_settingsBtnRect = layout.gear;
+        if (m_settingsBtnRect.right || m_settingsBtnRect.bottom)
+            OffsetRect(&m_settingsBtnRect, padding, padding);
+        else m_settingsBtnRect = {};
+
+        POINT destination{frameOrigin.x - padding, frameOrigin.y - padding};
+        POINT source{0, 0};
+        SIZE size{surfaceW, surfaceH};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        HDC screen = GetDC(nullptr);
+        if (!screen) return false;
+        const BOOL updated = UpdateLayeredWindow(
+            m_hwnd, screen, &destination, &size, m_surfaceDc, &source, 0,
+            &blend, ULW_ALPHA);
+        ReleaseDC(nullptr, screen);
+        if (!updated) return false;
+
+        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        return true;
+    }
+
+    void refresh() {
+        if (!m_hwnd || !m_visible) return;
+        const int oldMaxWidth = m_renderOptions.maxWidth;
+        const int oldMaxHeight = m_renderOptions.maxHeight;
+        if (g_pSharedEngine) {
+            m_renderOptions = makeRenderOptions(g_pSharedEngine->getPageCandidates());
+        }
+        m_renderOptions.maxWidth = oldMaxWidth;
+        m_renderOptions.maxHeight = oldMaxHeight;
+        updateLayeredWindow(false);
+    }
+
+    void reflow() {
+        if (!m_hwnd || !m_visible) return;
+        updateMonitorBounds(getCaretPosition());
+        m_renderOptions = makeRenderOptions(
+            g_pSharedEngine ? g_pSharedEngine->getPageCandidates()
+                            : std::vector<std::pair<std::string,int>>{});
+        m_renderOptions.maxWidth =
+            static_cast<int>((m_workArea.right - m_workArea.left) * 0.85f);
+        m_renderOptions.maxHeight =
+            static_cast<int>((m_workArea.bottom - m_workArea.top) * 0.78f);
+        updateLayeredWindow(true);
+    }
+
+    void show(const std::vector<std::pair<std::string,int>>& candidates, int pageIndex) {
+        (void)pageIndex;
+        if (!m_hwnd) return;
+        m_selectedIndex = 0;
+        m_gearHovered = false;
+        updateMonitorBounds(getCaretPosition());
+
+        m_renderOptions = makeRenderOptions(candidates);
+        m_renderOptions.maxWidth =
+            static_cast<int>((m_workArea.right - m_workArea.left) * 0.85f);
+        m_renderOptions.maxHeight =
+            static_cast<int>((m_workArea.bottom - m_workArea.top) * 0.78f);
+
+        if (!updateLayeredWindow(true)) return;
+        m_visible = true;
+        NotifyWinEvent(EVENT_OBJECT_IME_SHOW, m_hwnd, OBJID_CLIENT, CHILDID_SELF);
+    }
     void hide() {
         if (m_hwnd && m_visible) {
-            // 触发 light dismiss 可访问性事件 (ime.md 要求)
             NotifyWinEvent(EVENT_OBJECT_IME_HIDE, m_hwnd, OBJID_CLIENT, CHILDID_SELF);
             ShowWindow(m_hwnd, SW_HIDE);
             m_visible = false;
+            m_trackingMouse = false;
+            m_gearHovered = false;
+            m_settingsBtnRect = {};
         }
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        CandidateWindow* self = (CandidateWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         const UINT settingsChangedMsg = candidateSettingsChangedMessageId();
         if (settingsChangedMsg != 0 && msg == settingsChangedMsg) {
-            CandidateWindow* self = (CandidateWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
             if (g_pSharedEngine) g_pSharedEngine->reloadSettings();
             if (self) self->hide();
-            InvalidateRect(hwnd, nullptr, TRUE);
             return 0;
         }
+        if (msg == WM_ERASEBKGND) return TRUE;
         if (msg == WM_PAINT) {
-            CandidateWindow* self = (CandidateWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-            if (self && self->m_visible && g_pSharedEngine) {
-                PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
-                RECT rc; GetClientRect(hwnd, &rc);
-
-                {   // GDI+ 背景 + 渐变边框 (FillPath 同心层叠, 边框粗细均匀)
-                    Gdiplus::Graphics graphics(hdc);
-                    graphics.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-                    int w = rc.right, h = rc.bottom, cr = self->m_roundR;
-                    if(self->m_pSettings && !self->m_pSettings->roundedCorner) cr = 0;
-                    auto makeRR = [](Gdiplus::GraphicsPath& p, int x, int y, int rw, int rh, int rad) {
-                        p.Reset(); p.StartFigure();
-                        if(rad<=0){
-                            p.AddLine(Gdiplus::Point(x,y),Gdiplus::Point(x+rw,y));
-                            p.AddLine(Gdiplus::Point(x+rw,y),Gdiplus::Point(x+rw,y+rh));
-                            p.AddLine(Gdiplus::Point(x+rw,y+rh),Gdiplus::Point(x,y+rh));
-                            p.AddLine(Gdiplus::Point(x,y+rh),Gdiplus::Point(x,y));
-                        }else{
-                            int dia = rad * 2;
-                            p.AddArc(x, y, dia, dia, 180, 90);
-                            p.AddArc(x + rw - dia, y, dia, dia, 270, 90);
-                            p.AddArc(x + rw - dia, y + rh - dia, dia, dia, 0, 90);
-                            p.AddArc(x, y + rh - dia, dia, dia, 90, 90);
-                        }
-                        p.CloseFigure();
-                    };
-                    COLORREF bc=self->getBorderColor(), bgc=self->getBgColor();
-                    int rr2=GetRValue(bc),rg2=GetGValue(bc),rb2=GetBValue(bc);
-                    int bgb=(GetRValue(bgc)*299+GetGValue(bgc)*587+GetBValue(bgc)*114)/1000;
-                    int dir=(bgb<128)?1:-1;
-                    auto clmp=[](int v)->int{return v<0?0:(v>255?255:v);};
-                    // 4层同心FillPath: 3层边框(每层1px) + 1层背景
-                    for(int layer=0;layer<4;layer++){
-                        int off=layer, lw=w-off*2, lh=h-off*2, lcr=cr-off;
-                        if(cr>0 && lcr<2) lcr=2;
-                        int delta=(layer==0)?40:(layer==1)?18:0;
-                        COLORREF col=(layer<3)?RGB(clmp(rr2+delta*dir),clmp(rg2+delta*dir),clmp(rb2+delta*dir)):bgc;
-                        Gdiplus::SolidBrush br(Gdiplus::Color(255, GetRValue(col), GetGValue(col), GetBValue(col)));
-                        Gdiplus::GraphicsPath pth;
-                        makeRR(pth,off,off,lw,lh,lcr);
-                        graphics.FillPath(&br,&pth);
-                    }
-                }
-
-                SelectObject(hdc, self->m_font);
-                SetBkMode(hdc, TRANSPARENT);
-                auto S = [self](int v) -> int { return (int)(v * self->m_dpiScale + 0.5f); };
-                int x = S(8), y = self->m_textY;
-                auto candidates = g_pSharedEngine->getPageCandidates();
-                int candBaseY=y; SIZE sz;
-                bool vert = self->m_pSettings ? self->m_pSettings->verticalLayout : false;
-                for(int i=0;i<(int)candidates.size();i++){
-                    int cy = vert ? (candBaseY+i*self->m_rowH) : y;
-                    bool selected = (i == self->m_selectedIndex);
-                    std::wstring widx=std::to_wstring(i+1)+L".";
-                    std::wstring wtext=utf8ToWide(candidates[i].first);
-                    SIZE szIdx,szTxt;
-                    GetTextExtentPoint32W(hdc,widx.c_str(),(int)widx.size(),&szIdx);
-                    GetTextExtentPoint32W(hdc,wtext.c_str(),(int)wtext.size(),&szTxt);
-                    int totalW=szIdx.cx+szTxt.cx;
-                    // 选中项: 反色圆角矩形背景
-                    if(selected){
-                        int selPadX = S(4), selPadY = S(1);
-                        RECT selRc = {x - selPadX, cy - selPadY, x + totalW + selPadX, cy + self->m_rowH + selPadY - S(2)};
-                        int selR=(self->m_pSettings && !self->m_pSettings->roundedCorner)?0:(std::max)(2,(std::min)(4,self->m_roundR/3));
-                        Gdiplus::Graphics g(hdc);
-                        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-                        COLORREF tc=self->getTextColor();
-                        Gdiplus::SolidBrush selBr(Gdiplus::Color(255, GetRValue(tc), GetGValue(tc), GetBValue(tc)));
-                        Gdiplus::GraphicsPath sp;
-                        sp.StartFigure();
-                        if(selR<=0){
-                            sp.AddLine(Gdiplus::Point(selRc.left,selRc.top),Gdiplus::Point(selRc.right,selRc.top));
-                            sp.AddLine(Gdiplus::Point(selRc.right,selRc.top),Gdiplus::Point(selRc.right,selRc.bottom));
-                            sp.AddLine(Gdiplus::Point(selRc.right,selRc.bottom),Gdiplus::Point(selRc.left,selRc.bottom));
-                            sp.AddLine(Gdiplus::Point(selRc.left,selRc.bottom),Gdiplus::Point(selRc.left,selRc.top));
-                        }else{
-                            int dia = selR * 2;
-                            sp.AddArc(selRc.left, selRc.top, dia, dia, 180, 90);
-                            sp.AddArc(selRc.right - dia, selRc.top, dia, dia, 270, 90);
-                            sp.AddArc(selRc.right - dia, selRc.bottom - dia, dia, dia, 0, 90);
-                            sp.AddArc(selRc.left, selRc.bottom - dia, dia, dia, 90, 90);
-                        }
-                        sp.CloseFigure();
-                        g.FillPath(&selBr,&sp);
-                        SetTextColor(hdc,self->getBgColor());
-                        TextOutW(hdc,x,cy,widx.c_str(),(int)widx.size());
-                        TextOutW(hdc,x+szIdx.cx,cy,wtext.c_str(),(int)wtext.size());
-                    }else{
-                        SetTextColor(hdc,self->getIndexColor());
-                        TextOutW(hdc,x,cy,widx.c_str(),(int)widx.size());
-                        SetTextColor(hdc,self->getTextColor());
-                        TextOutW(hdc,x+szIdx.cx,cy,wtext.c_str(),(int)wtext.size());
-                    }
-                    if(!vert) x += totalW + S(8);
-                }
-                // ── 齿轮按钮 ──
-                bool showGear = self->m_pSettings ? self->m_pSettings->showSettingsGear : true;
-                if (showGear) {
-                    int pageY=y,pageX=x;
-                    if(vert){pageY = candBaseY + (int)candidates.size() * self->m_rowH + S(2); pageX = S(8);}
-                    SetTextColor(hdc,RGB(80,80,200)); std::wstring wgear=L"⚙";
-                    SIZE gearSz; GetTextExtentPoint32W(hdc,wgear.c_str(),1,&gearSz);
-                    int gearCY=pageY+(self->m_rowH-gearSz.cy)/2;
-                    TextOutW(hdc,pageX,gearCY,wgear.c_str(),1);
-                    self->m_settingsBtnRect = {pageX, gearCY, pageX + gearSz.cx + S(4), gearCY + gearSz.cy};
-                } else {
-                    self->m_settingsBtnRect={};
-                }
-                EndPaint(hwnd,&ps);
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        if (msg == WM_DPICHANGED) {
+            if (self) {
+                self->m_dpiScale = static_cast<float>(HIWORD(wp)) / 96.0f;
+                self->reflow();
             }
             return 0;
         }
-        if(msg==WM_LBUTTONDOWN){
-            CandidateWindow* self=(CandidateWindow*)GetWindowLongPtrW(hwnd,GWLP_USERDATA);
-            if(self){POINT pt={LOWORD(lp),HIWORD(lp)};
-                bool showGear = self->m_pSettings ? self->m_pSettings->showSettingsGear : true;
-                // ⚙ 齿轮按钮: 打开 PinyinIME.exe 设置窗口 (IPC)
-                if(showGear && PtInRect(&self->m_settingsBtnRect,pt)){
-                // DLL 加载到其他进程后工作目录可能不对, 必须用完整路径
-                wchar_t exePath[MAX_PATH];
-                GetModuleFileNameW(g_hDllInst, exePath, MAX_PATH);
-                std::wstring dir(exePath);
-                size_t pos = dir.find_last_of(L"\\/");
-                if (pos == std::wstring::npos) return 0;
-                dir = dir.substr(0, pos + 1);
-
-                // 检查 EXE 是否已在运行
-                HANDLE hMutex = OpenMutexW(SYNCHRONIZE, FALSE, PinyinIME_SINGLE_INSTANCE_MUTEX);
-                if (hMutex) {
-                    CloseHandle(hMutex);
-                    // EXE 已在运行: 通过跨进程消息唤起设置窗口
-                    static UINT s_msgOS = RegisterWindowMessageW(PinyinIME_MSG_OPEN_SETTINGS);
-                    HWND hExe = FindWindowW(PinyinIME_MAIN_WINDOW_CLASS, L"PinyinIME");
-                    if (hExe && s_msgOS) {
-                        PostMessageW(hExe, s_msgOS, 0, 0);
-                    }
-                } else {
-                    // EXE 未运行: 启动 (默认行为即打开设置窗口)
-                    std::wstring settingsExe = dir + L"PinyinIME.exe";
-                    ShellExecuteW(nullptr, L"open", settingsExe.c_str(),
-                        nullptr, dir.c_str(), SW_SHOWNORMAL);
-                }
-            }}
+        if (msg == WM_DISPLAYCHANGE) {
+            if (self) self->reflow();
             return 0;
         }
-        if(msg==WM_MOUSEMOVE){
-            CandidateWindow* self=(CandidateWindow*)GetWindowLongPtrW(hwnd,GWLP_USERDATA);
-            if(self){
-                POINT pt={LOWORD(lp),HIWORD(lp)};
-                bool gearHov = PtInRect(&self->m_settingsBtnRect,pt);
-                // 注册 WM_MOUSELEAVE 通知
-                if(gearHov && !self->m_trackingMouse){
-                    TRACKMOUSEEVENT tme={sizeof(tme),TME_LEAVE,hwnd,0};
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        if (msg == WM_NCHITTEST) {
+            if (!self) return HTTRANSPARENT;
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            return PtInRect(&self->m_settingsBtnRect, pt) ? HTCLIENT : HTTRANSPARENT;
+        }
+        if (msg == WM_SETCURSOR) {
+            if (self) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                if (PtInRect(&self->m_settingsBtnRect, pt)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        if (msg == WM_LBUTTONDOWN) {
+            if (self) {
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                if (PtInRect(&self->m_settingsBtnRect, pt)) {
+                    wchar_t exePath[MAX_PATH];
+                    GetModuleFileNameW(g_hDllInst, exePath, MAX_PATH);
+                    std::wstring dir(exePath);
+                    size_t pos = dir.find_last_of(L"\\/");
+                    if (pos == std::wstring::npos) return 0;
+                    dir = dir.substr(0, pos + 1);
+
+                    HANDLE hMutex = OpenMutexW(SYNCHRONIZE, FALSE, PinyinIME_SINGLE_INSTANCE_MUTEX);
+                    if (hMutex) {
+                        CloseHandle(hMutex);
+                        static UINT openSettingsMsg =
+                            RegisterWindowMessageW(PinyinIME_MSG_OPEN_SETTINGS);
+                        HWND settingsWnd = FindWindowW(PinyinIME_MAIN_WINDOW_CLASS, L"PinyinIME");
+                        if (settingsWnd && openSettingsMsg)
+                            PostMessageW(settingsWnd, openSettingsMsg, 0, 0);
+                    } else {
+                        std::wstring settingsExe = dir + L"PinyinIME.exe";
+                        ShellExecuteW(nullptr, L"open", settingsExe.c_str(),
+                                      nullptr, dir.c_str(), SW_SHOWNORMAL);
+                    }
+                }
+            }
+            return 0;
+        }
+        if (msg == WM_MOUSEMOVE) {
+            if (self) {
+                if (!self->m_trackingMouse) {
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
                     TrackMouseEvent(&tme);
-                    self->m_trackingMouse=true;
+                    self->m_trackingMouse = true;
+                }
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                const bool hovering = PtInRect(&self->m_settingsBtnRect, pt) != FALSE;
+                if (hovering != self->m_gearHovered) {
+                    self->m_gearHovered = hovering;
+                    self->refresh();
                 }
             }
             return 0;
         }
-        if(msg==WM_MOUSELEAVE){
-            CandidateWindow* self=(CandidateWindow*)GetWindowLongPtrW(hwnd,GWLP_USERDATA);
-            if(self){
-                self->m_trackingMouse=false;
-                InvalidateRect(hwnd,nullptr,TRUE);
+        if (msg == WM_MOUSELEAVE) {
+            if (self) {
+                self->m_trackingMouse = false;
+                if (self->m_gearHovered) {
+                    self->m_gearHovered = false;
+                    self->refresh();
+                }
             }
             return 0;
         }
-        return DefWindowProcW(hwnd,msg,wp,lp);
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
 };
 
