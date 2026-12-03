@@ -75,7 +75,7 @@ struct PinyinSettings {
         inputColor  = skins[idx].input;
     }
 
-    bool loadFromFile(const std::string& path) {
+    bool loadIniFile(const std::string& path) {
         // New fields must fall back safely when a file, key, or value is
         // missing. Other existing settings keep their prior in-memory values
         // when a key is absent.
@@ -139,8 +139,10 @@ struct PinyinSettings {
         return true;
     }
 
-    bool saveToFile(const std::string& path) const {
-        const std::string tempPath = path + ".tmp";
+    bool saveIniFile(const std::string& path) const {
+        const std::string tempPath = path + "." +
+            std::to_string(GetCurrentProcessId()) + "." +
+            std::to_string(GetCurrentThreadId()) + ".tmp";
         bool writeOk = false;
         {
             std::ofstream fout(tempPath, std::ios::trunc);
@@ -191,6 +193,211 @@ struct PinyinSettings {
             return false;
         }
         return true;
+    }
+
+
+    // ==================== JSON storage ====================
+    // settings.json intentionally uses a flat UTF-8 object written one field
+    // per line. The parser accepts escapes and both JSON booleans/numbers;
+    // unknown fields are ignored so future versions remain forward-compatible.
+    static std::string trimCopy(const std::string& value) {
+        size_t first = value.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) return {};
+        size_t last = value.find_last_not_of(" \t\r\n");
+        return value.substr(first, last - first + 1);
+    }
+
+    static std::string jsonUnescape(const std::string& value) {
+        std::string out;
+        out.reserve(value.size());
+        for (size_t i = 0; i < value.size(); ++i) {
+            char c = value[i];
+            if (c != '\\' || i + 1 >= value.size()) { out.push_back(c); continue; }
+            char next = value[++i];
+            switch (next) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            default: out.push_back(next); break;
+            }
+        }
+        return out;
+    }
+
+    static std::string jsonEscape(const std::string& value) {
+        std::string out;
+        out.reserve(value.size() + 8);
+        for (char c : value) {
+            switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out.push_back(c); break;
+            }
+        }
+        return out;
+    }
+
+    static bool boolValue(const std::string& value) {
+        return value == "1" || value == "true" || value == "True" || value == "TRUE";
+    }
+
+    void applyConfigValue(const std::string& key, const std::string& val) {
+        auto safeStoul = [](const std::string& s, unsigned long def = 0) -> unsigned long {
+            try { return std::stoul(s); } catch (...) { return def; }
+        };
+        auto safeStoi = [](const std::string& s, int def = 0) -> int {
+            try { return std::stoi(s); } catch (...) { return def; }
+        };
+
+        if (key == "configVersion") configVersion = safeStoi(val, 2);
+        else if (key == "inputMode") inputMode = inputModeFromConfig(val);
+        else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
+        else if (key == "useTraditional") useTraditional = boolValue(val);
+        else if (key == "bgColor") bgColor = (COLORREF)safeStoul(val, RGB(0xF0,0xF5,0xF0));
+        else if (key == "borderColor") borderColor = (COLORREF)safeStoul(val, RGB(0x96,0xC6,0x96));
+        else if (key == "textColor") textColor = (COLORREF)safeStoul(val, RGB(0x28,0x3D,0x28));
+        else if (key == "indexColor") indexColor = (COLORREF)safeStoul(val, RGB(0x3C,0x81,0x3C));
+        else if (key == "inputColor") inputColor = (COLORREF)safeStoul(val, RGB(0x32,0x64,0x32));
+        else if (key == "fontName") fontName = utf8ToWide(val);
+        else if (key == "fontSize") fontSize = safeStoi(val, 20);
+        else if (key == "candidateCount") candidateCount = safeStoi(val, 5);
+        else if (key == "verticalLayout") verticalLayout = boolValue(val);
+        else if (key == "fuzzyZ_Zh") fuzzyZ_Zh = boolValue(val);
+        else if (key == "fuzzyC_Ch") fuzzyC_Ch = boolValue(val);
+        else if (key == "fuzzyS_Sh") fuzzyS_Sh = boolValue(val);
+        else if (key == "fuzzyN_L") fuzzyN_L = boolValue(val);
+        else if (key == "fuzzyF_H") fuzzyF_H = boolValue(val);
+        else if (key == "fuzzyEn_Eng") fuzzyEn_Eng = boolValue(val);
+        else if (key == "fuzzyIn_Ing") fuzzyIn_Ing = boolValue(val);
+        else if (key == "chinesePunctuation") chinesePunctuation = boolValue(val);
+        else if (key == "enableMinusEqualsPage") enableMinusEqualsPage = boolValue(val);
+        else if (key == "enableCommaPeriodPage") enableCommaPeriodPage = boolValue(val);
+        else if (key == "enableTabPage") enableTabPage = boolValue(val);
+        else if (key == "enableBracketPage") enableBracketPage = boolValue(val);
+        else if (key == "showSettingsGear") showSettingsGear = boolValue(val);
+        else if (key == "roundedCorner") roundedCorner = boolValue(val);
+        else if (key == "toggleHotkey") toggleHotkey = (DWORD)safeStoul(val, VK_SHIFT);
+        else if (key == "toggleModifier") toggleModifier = (DWORD)safeStoul(val, 0);
+    }
+
+    bool loadFromJsonFile(const std::string& path) {
+        configVersion = 2;
+        inputMode = InputMode::FullPinyin;
+        doublePinyinScheme = DoublePinyinScheme::Natural;
+
+        std::ifstream fin(path);
+        if (!fin.is_open()) return false;
+
+        std::string line;
+        while (std::getline(fin, line)) {
+            line = trimCopy(line);
+            if (line.empty() || line[0] == '{' || line[0] == '}') continue;
+            if (!line.empty() && line.back() == ',') line.pop_back();
+            size_t colon = std::string::npos;
+            bool inString = false;
+            bool escaped = false;
+            for (size_t i = 0; i < line.size(); ++i) {
+                char c = line[i];
+                if (escaped) { escaped = false; continue; }
+                if (c == '\\') { escaped = true; continue; }
+                if (c == '"') { inString = !inString; continue; }
+                if (c == ':' && !inString) { colon = i; break; }
+            }
+            if (colon == std::string::npos) continue;
+
+            std::string key = trimCopy(line.substr(0, colon));
+            std::string value = trimCopy(line.substr(colon + 1));
+            if (key.size() >= 2 && key.front() == '"' && key.back() == '"') {
+                key = jsonUnescape(key.substr(1, key.size() - 2));
+            }
+            if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+                value = jsonUnescape(value.substr(1, value.size() - 2));
+            }
+            applyConfigValue(key, value);
+        }
+        return true;
+    }
+
+    bool saveToJsonFile(const std::string& path) const {
+        const std::string tempPath = path + "." +
+            std::to_string(GetCurrentProcessId()) + "." +
+            std::to_string(GetCurrentThreadId()) + ".tmp";
+        bool writeOk = false;
+        {
+            std::ofstream fout(tempPath, std::ios::trunc | std::ios::binary);
+            if (!fout.is_open()) return false;
+            fout << "{\n";
+            fout << "  \"configVersion\": " << configVersion << ",\n";
+            fout << "  \"inputMode\": \"" << jsonEscape(inputModeToConfig(inputMode)) << "\",\n";
+            fout << "  \"doublePinyinScheme\": \"" << jsonEscape(doublePinyinSchemeToConfig(doublePinyinScheme)) << "\",\n";
+            fout << "  \"useTraditional\": " << (useTraditional ? "true" : "false") << ",\n";
+            fout << "  \"bgColor\": " << (unsigned long)bgColor << ",\n";
+            fout << "  \"borderColor\": " << (unsigned long)borderColor << ",\n";
+            fout << "  \"textColor\": " << (unsigned long)textColor << ",\n";
+            fout << "  \"indexColor\": " << (unsigned long)indexColor << ",\n";
+            fout << "  \"inputColor\": " << (unsigned long)inputColor << ",\n";
+            fout << "  \"fontName\": \"" << jsonEscape(wideToUtf8(fontName)) << "\",\n";
+            fout << "  \"fontSize\": " << fontSize << ",\n";
+            fout << "  \"candidateCount\": " << candidateCount << ",\n";
+            fout << "  \"verticalLayout\": " << (verticalLayout ? "true" : "false") << ",\n";
+            fout << "  \"fuzzyZ_Zh\": " << (fuzzyZ_Zh ? "true" : "false") << ",\n";
+            fout << "  \"fuzzyC_Ch\": " << (fuzzyC_Ch ? "true" : "false") << ",\n";
+            fout << "  \"fuzzyS_Sh\": " << (fuzzyS_Sh ? "true" : "false") << ",\n";
+            fout << "  \"fuzzyN_L\": " << (fuzzyN_L ? "true" : "false") << ",\n";
+            fout << "  \"fuzzyF_H\": " << (fuzzyF_H ? "true" : "false") << ",\n";
+            fout << "  \"fuzzyEn_Eng\": " << (fuzzyEn_Eng ? "true" : "false") << ",\n";
+            fout << "  \"fuzzyIn_Ing\": " << (fuzzyIn_Ing ? "true" : "false") << ",\n";
+            fout << "  \"chinesePunctuation\": " << (chinesePunctuation ? "true" : "false") << ",\n";
+            fout << "  \"enableMinusEqualsPage\": " << (enableMinusEqualsPage ? "true" : "false") << ",\n";
+            fout << "  \"enableCommaPeriodPage\": " << (enableCommaPeriodPage ? "true" : "false") << ",\n";
+            fout << "  \"enableTabPage\": " << (enableTabPage ? "true" : "false") << ",\n";
+            fout << "  \"enableBracketPage\": " << (enableBracketPage ? "true" : "false") << ",\n";
+            fout << "  \"showSettingsGear\": " << (showSettingsGear ? "true" : "false") << ",\n";
+            fout << "  \"roundedCorner\": " << (roundedCorner ? "true" : "false") << ",\n";
+            fout << "  \"toggleHotkey\": " << (unsigned long)toggleHotkey << ",\n";
+            fout << "  \"toggleModifier\": " << (unsigned long)toggleModifier << "\n";
+            fout << "}\n";
+            fout.flush();
+            writeOk = fout.good();
+            fout.close();
+            writeOk = writeOk && !fout.fail();
+        }
+        if (!writeOk) {
+            DeleteFileA(tempPath.c_str());
+            return false;
+        }
+        if (!MoveFileExA(tempPath.c_str(), path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileA(tempPath.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    bool loadFromFile(const std::string& path) {
+        std::ifstream probe(path, std::ios::binary);
+        char first = 0;
+        while (probe.get(first)) {
+            if (first != ' ' && first != '\t' && first != '\r' && first != '\n') break;
+        }
+        const bool json = path.size() >= 5 && path.compare(path.size() - 5, 5, ".json") == 0;
+        probe.close();
+        return json || first == '{' ? loadFromJsonFile(path) : loadIniFile(path);
+    }
+
+    bool saveToFile(const std::string& path) const {
+        const bool json = path.size() >= 5 && path.compare(path.size() - 5, 5, ".json") == 0;
+        return json ? saveToJsonFile(path) : saveIniFile(path);
     }
 
     void resetToDefaults() { *this = PinyinSettings{}; }

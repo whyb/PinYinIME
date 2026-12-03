@@ -17,12 +17,15 @@
 #include <unordered_set>
 #include <algorithm>
 #include <atomic>
+#include <fcntl.h>
+#include <io.h>
 
 #include "../shared/unique_handle.h"
 #include "../shared/dict_binary.h"
 #include "../shared/hot_dict.h"
 #include "../shared/ipc_protocol.h"
 #include "../shared/ime_ipc.h"
+#include "../shared/runtime_paths.h"
 
 // ── Logging helper (writes to stderr with newline) ──────────────────────
 #define LOG(fmt, ...) fprintf(stderr, "[svc] " fmt "\n", ##__VA_ARGS__)
@@ -485,12 +488,19 @@ int wmain(int argc, wchar_t* argv[])
     LOG("========================================");
 
     // ── Determine paths ─────────────────────────────────────────────────
-    wchar_t exePath[MAX_PATH];
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring dir(exePath);
-    size_t pos = dir.find_last_of(L"\\/");
-    if (pos != std::wstring::npos) dir = dir.substr(0, pos + 1);
-    std::wstring dictPath = dir + L"dict.bin";
+    // Application binaries and dictionary sources stay under Program Files.
+    // All generated/runtime data is machine-wide under ProgramData.
+    std::wstring dir = pinyin_paths::ModuleDirectoryW();
+    pinyin_paths::EnsurePinyinDataDirectoriesW();
+    std::wstring dictPath = pinyin_paths::GetPinyinDictPathW();
+
+    // Keep a durable service log alongside the other runtime data.
+    FILE* logFile = nullptr;
+    const std::wstring logPath = pinyin_paths::JoinPath(
+        pinyin_paths::GetPinyinLogsDirectoryW(), L"service.log");
+    if (_wfreopen_s(&logFile, logPath.c_str(), L"a", stderr) == 0 && logFile) {
+        setvbuf(stderr, nullptr, _IOLBF, 0);
+    }
     LOG("exe dir: %ls", dir.c_str());
     LOG("dict path: %ls", dictPath.c_str());
 
@@ -526,7 +536,7 @@ int wmain(int argc, wchar_t* argv[])
 
         if (GetFileAttributesW(compilerPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
             GetFileAttributesW(cnDictsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            std::wstring cmdLine = L"\"" + compilerPath + L"\" \"" + cnDictsPath + L"\" \"" + dictPath + L"\" --max-chars 16 --phrase-min-freq 500 --hotwords 150000";
+            std::wstring cmdLine = L"\"" + compilerPath + L"\" \"" + cnDictsPath + L"\" \"" + dictPath + L"\" --max-chars 3 --hotwords 150000";
             LOG("Running: %ls", cmdLine.c_str());
 
             STARTUPINFOW si = {}; si.cb = sizeof(si);
@@ -587,7 +597,7 @@ int wmain(int argc, wchar_t* argv[])
 
     if (!service.initialize(dictPath.c_str())) {
         LOG("=== INITIALIZATION FAILED ===");
-        unique_handle hReady(CreateEventW(nullptr, TRUE, TRUE, PinyinIME_SERVICE_READY_EVENT));
+        // Do not signal ServiceReady on failure.
         g_pService = nullptr;
         return 1;
     }

@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
-project(PinyinIME VERSION 2.0 LANGUAGES CXX)
+project(PinyinIME VERSION 2.0.0 LANGUAGES CXX)
+
+set(PINYINIME_DISPLAY_VERSION "${PROJECT_VERSION}" CACHE STRING "PinyinIME display version")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
+configure_file(
+    "${CMAKE_SOURCE_DIR}/shared/pinyin_version.h.in"
+    "${CMAKE_BINARY_DIR}/generated/pinyin_version.h"
+    @ONLY
+)
 
 # MSVC 静态 CRT (/MT)
 if(MSVC)
@@ -100,6 +108,7 @@ set(EXE_HEADERS
 add_executable(PinyinIME WIN32 ${EXE_SOURCES} ${EXE_HEADERS})
 
 target_include_directories(PinyinIME PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_SOURCE_DIR}/exe
     ${CMAKE_SOURCE_DIR}/shared
     ${CMAKE_SOURCE_DIR}
@@ -183,6 +192,87 @@ target_link_libraries(dict_compiler PRIVATE
 
 set_target_properties(dict_compiler PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+
+# ==================== Installer / Uninstaller ====================
+# Native Win32 bootstrapper. The installer executable receives a self-contained,
+# uncompressed payload appended by tools/package_installer.py. This keeps the
+# setup independent of Inno/NSIS runtimes and produces the requested exact
+# installer.exe / uninstaller.exe binaries.
+
+add_executable(PinyinIMEInstaller WIN32
+    installer/installer.cpp
+    installer/installer.rc
+    installer/installer_resources.h
+    installer/installer.manifest
+    assets/PinyinIME.ico
+)
+target_include_directories(PinyinIMEInstaller PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/installer
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+target_link_options(PinyinIMEInstaller PRIVATE /MANIFEST:NO)
+target_link_libraries(PinyinIMEInstaller PRIVATE
+    user32 gdi32 kernel32 comctl32 shell32 comdlg32 ole32 advapi32 rstrtmgr
+)
+set_target_properties(PinyinIMEInstaller PROPERTIES
+    OUTPUT_NAME "installer"
+    WIN32_EXECUTABLE TRUE
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+
+add_executable(PinyinIMEUninstaller WIN32
+    installer/uninstaller.cpp
+    installer/uninstaller.rc
+    installer/installer_resources.h
+    installer/installer.manifest
+    assets/PinyinIME.ico
+)
+target_include_directories(PinyinIMEUninstaller PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/installer
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+target_link_options(PinyinIMEUninstaller PRIVATE /MANIFEST:NO)
+target_link_libraries(PinyinIMEUninstaller PRIVATE
+    user32 gdi32 kernel32 comctl32 shell32 ole32 advapi32 rstrtmgr
+)
+set_target_properties(PinyinIMEUninstaller PROPERTIES
+    OUTPUT_NAME "uninstaller"
+    WIN32_EXECUTABLE TRUE
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+
+# Local convenience target: stage the exact machine-wide payload, then append it
+# to the installer executable. CI invokes the same script with the tag version.
+set(PINYINIME_LOCAL_STAGE "${CMAKE_BINARY_DIR}/package/PinyinIME")
+set(PINYINIME_LOCAL_SETUP "${CMAKE_BINARY_DIR}/package/PinyinIME-Setup-${PINYINIME_DISPLAY_VERSION}.exe")
+add_custom_target(installer_payload
+    COMMAND ${CMAKE_COMMAND} -E rm -rf "${CMAKE_BINARY_DIR}/package"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PINYINIME_LOCAL_STAGE}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIME>" "${PINYINIME_LOCAL_STAGE}/PinyinIME.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMETSF>" "${PINYINIME_LOCAL_STAGE}/PinyinIMETSF.dll"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMEDictService>" "${PINYINIME_LOCAL_STAGE}/PinyinIMEDictService.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:dict_compiler>" "${PINYINIME_LOCAL_STAGE}/dict_compiler.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMEUninstaller>" "${PINYINIME_LOCAL_STAGE}/uninstaller.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts" "${PINYINIME_LOCAL_STAGE}/cn_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${PINYINIME_LOCAL_STAGE}/LICENSE"
+    DEPENDS PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler PinyinIMEUninstaller
+    COMMENT "Staging PinyinIME installer payload..."
+    VERBATIM
+)
+add_custom_target(package_installer
+    COMMAND python "${CMAKE_SOURCE_DIR}/tools/package_installer.py"
+        --base "$<TARGET_FILE:PinyinIMEInstaller>"
+        --stage "${PINYINIME_LOCAL_STAGE}"
+        --output "${PINYINIME_LOCAL_SETUP}"
+        --version "${PINYINIME_DISPLAY_VERSION}"
+    DEPENDS PinyinIMEInstaller installer_payload
+    COMMENT "Appending payload to PinyinIME installer..."
+    VERBATIM
 )
 
 # ==================== Tests ====================
@@ -397,7 +487,7 @@ set_target_properties(test_pinyin_settings PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 # ==================== 安装 ====================
-install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler
+install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler PinyinIMEInstaller PinyinIMEUninstaller
     RUNTIME DESTINATION .
     LIBRARY DESTINATION .
 )

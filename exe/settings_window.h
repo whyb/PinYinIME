@@ -8,7 +8,7 @@
 #include <string>
 #include "../shared/pinyin_settings.h"
 
-// External integration points. The defaults persist pinyin_config.ini and open
+// External integration points. The defaults persist ProgramData settings.json and open
 // the existing TSF register/unregister workflows, so main.cpp can keep using
 // SettingsWindow::show(hInst, parent) unchanged.
 struct SettingsWindowCallbacks {

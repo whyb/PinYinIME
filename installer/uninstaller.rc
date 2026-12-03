@@ -1,0 +1,31 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "installer_resources.h"
+
+IDI_APP_ICON ICON "../assets/PinyinIME.ico"
+1 RT_MANIFEST "installer.manifest"
+
+IDD_UNINSTALLER DIALOGEX 0, 0, 420, 250
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "PinyinIME 卸载程序"
+FONT 9, "Segoe UI", 400, 0, 0x0
+BEGIN
+    ICON            IDI_APP_ICON, IDC_HEADER_ICON, 16, 12, 24, 24
+    LTEXT           "PinyinIME", IDC_HEADER_TITLE, 52, 13, 260, 15
+    LTEXT           "卸载程序", IDC_HEADER_SUBTITLE, 52, 31, 200, 12
+
+    LTEXT           "是否卸载 PinyinIME", IDC_CONFIRM_TITLE, 22, 72, 340, 18
+    LTEXT           "将停止后台服务并注销 TSF 与 COM 组件。", IDC_CONFIRM_MESSAGE, 22, 98, 380, 26
+    AUTOCHECKBOX    "保留用户设置和词库", IDC_PRESERVE_DATA, 22, 140, 220, 14
+
+    LTEXT           "正在卸载...", IDC_PROGRESS_TITLE, 22, 72, 300, 16
+    LTEXT           "准备卸载", IDC_PROGRESS_STATUS, 22, 96, 380, 14
+    CONTROL         "", IDC_PROGRESS_BAR, "msctls_progress32", WS_BORDER, 22, 114, 380, 14
+    EDITTEXT        IDC_PROGRESS_LOG, 22, 136, 380, 72, ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL
+
+    LTEXT           "PinyinIME 已成功卸载", IDC_FINISH_TITLE, 22, 74, 340, 18
+    LTEXT           "所有安装文件已被删除。", IDC_FINISH_DETAIL, 22, 102, 380, 50
+
+    DEFPUSHBUTTON   "下一步", IDC_PRIMARY_BUTTON, 294, 226, 52, 16
+    PUSHBUTTON      "取消", IDC_CANCEL_BUTTON, 352, 226, 52, 16
+END

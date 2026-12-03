@@ -15,11 +15,13 @@
 #include "../shared/utf_utils.h"
 #include "../shared/ime_ipc.h"
 #include "../shared/dpi_helper.h"
+#include "../shared/runtime_paths.h"
 #include "settings_window.h"
 #include "resource.h"
 #include "register_window.h"
 #include "uninstall_window.h"
 #include "registration.h"
+#include "maintenance.h"
 
 // ==================== 全局变量 ====================
 static HINSTANCE g_hInst = nullptr;
@@ -102,6 +104,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(lpCmdLine, &argc);
         if (argv) {
+            const int maintenanceExit = maintenance::RunMaintenanceCommand(argc, argv);
+            if (maintenanceExit >= 0) {
+                LocalFree(argv);
+                return maintenanceExit;
+            }
             for (int i = 0; i < argc; i++) {
                 if (wcscmp(argv[i], L"--register-system") == 0 ||
                     wcscmp(argv[i], L"--register-with-ui") == 0) {
@@ -115,7 +122,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                         Gdiplus::GdiplusStartup(&gdiToken3, &gdiSI3, nullptr);
                         INITCOMMONCONTROLSEX icex3 = { sizeof(icex3), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
                         InitCommonControlsEx(&icex3);
-                        std::string configPath3 = getModuleDirectory(nullptr) + "pinyin_config.ini";
+                        pinyin_paths::EnsurePinyinDataDirectoriesW();
+                        std::string configPath3 = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
                         g_settings.loadFromFile(configPath3);
                         RegisterWindow::show(hInstance, nullptr, g_settings);
                         Gdiplus::GdiplusShutdown(gdiToken3);
@@ -135,7 +143,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                         Gdiplus::GdiplusStartup(&gdiToken2, &gdiSI2, nullptr);
                         INITCOMMONCONTROLSEX icex2 = { sizeof(icex2), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
                         InitCommonControlsEx(&icex2);
-                        std::string configPath2 = getModuleDirectory(nullptr) + "pinyin_config.ini";
+                        pinyin_paths::EnsurePinyinDataDirectoriesW();
+                        std::string configPath2 = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
                         g_settings.loadFromFile(configPath2);
                         UninstallWindow::show(hInstance, nullptr, g_settings);
                         Gdiplus::GdiplusShutdown(gdiToken2);
@@ -183,7 +192,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     InitCommonControlsEx(&icex);
 
     // 加载设置
-    std::string configPath = getModuleDirectory(nullptr) + "pinyin_config.ini";
+    pinyin_paths::EnsurePinyinDataDirectoriesW();
+    std::string configPath = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
     g_settings.loadFromFile(configPath);  // 首次运行使用默认值, 忽略返回值
 
     // 注册跨进程消息

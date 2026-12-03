@@ -28,6 +28,7 @@ int main() {
 
     const std::string oldPath = std::string(tempDir) + "pinyinime_settings_old.ini";
     const std::string newPath = std::string(tempDir) + "pinyinime_settings_new.ini";
+    const std::string jsonPath = std::string(tempDir) + "pinyinime_settings_new.json";
 
     int failures = 0;
     if (!WriteFile(oldPath,
@@ -87,8 +88,33 @@ int main() {
         }
     }
 
+    PinyinSettings jsonSettings;
+    jsonSettings.inputMode = InputMode::DoublePinyin;
+    jsonSettings.doublePinyinScheme = DoublePinyinScheme::Mspy;
+    jsonSettings.useTraditional = true;
+    jsonSettings.fontName = L"Microsoft YaHei";
+    jsonSettings.candidateCount = 8;
+    jsonSettings.fuzzyEn_Eng = true;
+    if (!jsonSettings.saveToFile(jsonPath)) {
+        std::fprintf(stderr, "FAIL: save JSON config\n");
+        ++failures;
+    } else {
+        PinyinSettings loaded;
+        if (!loaded.loadFromFile(jsonPath)) {
+            std::fprintf(stderr, "FAIL: reload JSON config\n");
+            ++failures;
+        } else if (loaded.inputMode != InputMode::DoublePinyin ||
+                   loaded.doublePinyinScheme != DoublePinyinScheme::Mspy ||
+                   !loaded.useTraditional || loaded.candidateCount != 8 ||
+                   !loaded.fuzzyEn_Eng || loaded.fontName != L"Microsoft YaHei") {
+            std::fprintf(stderr, "FAIL: JSON settings round-trip\n");
+            ++failures;
+        }
+    }
+
     DeleteFileA(oldPath.c_str());
     DeleteFileA(newPath.c_str());
+    DeleteFileA(jsonPath.c_str());
 
     if (failures != 0) {
         std::fprintf(stderr, "%d settings test(s) failed\n", failures);

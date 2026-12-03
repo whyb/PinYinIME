@@ -20,6 +20,7 @@
 #include "../shared/dpi_helper.h"
 #include "../shared/ime_ipc.h"
 #include "../shared/utf_utils.h"
+#include "../shared/runtime_paths.h"
 #include "register_window.h"
 #include "resource.h"
 #include "registration.h"
@@ -256,7 +257,8 @@ std::vector<std::wstring> EnumSystemFonts() {
 }
 
 bool DefaultPersistSettings(const ImeSettings& settings) {
-    const std::string path = getModuleDirectory(nullptr) + "pinyin_config.ini";
+    pinyin_paths::EnsurePinyinDataDirectoriesW();
+    const std::string path = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
     if (!settings.saveToFile(path)) return false;
     g_settings = settings;
     return true;
@@ -268,7 +270,8 @@ void DefaultNotifySettingsChanged(const ImeSettings&) {
 }
 
 void DefaultOpenUserDictionary(HWND owner) {
-    const std::wstring path = utf8ToWide(getModuleDirectory(nullptr)) + L"user.dict";
+    pinyin_paths::EnsurePinyinDataDirectoriesW();
+    const std::wstring path = pinyin_paths::GetPinyinUserDictPathW();
     HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);

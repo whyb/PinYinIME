@@ -8,7 +8,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write  # needed for creating releases
+  contents: write
 
 jobs:
   build-windows-x64:
@@ -16,150 +16,142 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      # ── 1. Checkout with submodules ──────────────────────────
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: true
 
-      # ── 2. Create default runtime files ───────────────────────
-      - name: Create default config & user dict
+      - name: Resolve version
+        id: version
+        shell: pwsh
         run: |
-          @"
-          # PinyinIME Settings
-          configVersion=2
-          inputMode=full_pinyin
-          doublePinyinScheme=double_pinyin
-          useTraditional=0
-          bgColor=15724527
-          borderColor=11842740
-          textColor=3289650
-          indexColor=13107200
-          inputColor=13107200
-          fontSize=18
-          candidateCount=5
-          verticalLayout=0
-          fuzzyZ_Zh=0
-          fuzzyC_Ch=0
-          fuzzyS_Sh=0
-          fuzzyN_L=0
-          fuzzyF_H=0
-          fuzzyEn_Eng=0
-          fuzzyIn_Ing=0
-          chinesePunctuation=1
-          toggleHotkey=16
-          toggleModifier=17
-          "@ | Out-File -FilePath pinyin_config.ini -Encoding utf8
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $version = '2.0.0-dev'
+          }
+          "value=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "PinyinIME version: $version"
 
-          "# PinyinIME User Dictionary" | Out-File -FilePath user.dict -Encoding utf8
-
-      # ── 3. Configure CMake (VS 2022, x64, Release) ───────────
       - name: Configure CMake
-        run: cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release
-
-      # ── 4. Build production targets ──────────────────────────
-      - name: Build production targets
+        shell: pwsh
         run: |
-          cmake --build build --config Release --target PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler
+          cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release `
+            -DPINYINIME_DISPLAY_VERSION="${{ steps.version.outputs.value }}"
 
-      # ── 5. Build test dictionary and run core tests ──────────
+      - name: Build production and installer targets
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target `
+            PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler `
+            PinyinIMEInstaller PinyinIMEUninstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build test dictionary
+        shell: pwsh
         run: |
           & build\Release\dict_compiler.exe build\Release\cn_dicts build\Release\dict.bin --max-chars 16 --phrase-min-freq 500 --hotwords 150000
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build and run core tests
+        shell: pwsh
         run: |
-          cmake --build build --config Release --target test_double_pinyin test_double_pinyin_dict test_pinyin_settings test_compose test_partial
-          & build\Release\test\Release\test_double_pinyin.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & build\Release\test\Release\test_double_pinyin_dict.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & build\Release\test\Release\test_pinyin_settings.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & build\Release\test\Release\test_compose.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & build\Release\test\Release\test_partial.exe xianz
+          cmake --build build --config Release --target `
+            test_double_pinyin test_double_pinyin_dict test_pinyin_settings `
+            test_compose test_partial test_user_dict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # ── 6. Stage and package ─────────────────────────────────
-      - name: Create ZIP package
+          $tests = @(
+            'build\Release\test\Release\test_double_pinyin.exe',
+            'build\Release\test\Release\test_double_pinyin_dict.exe',
+            'build\Release\test\Release\test_pinyin_settings.exe',
+            'build\Release\test\Release\test_compose.exe',
+            'build\Release\test\Release\test_user_dict.exe'
+          )
+          foreach ($test in $tests) {
+            & $test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          & build\Release\test\Release\test_partial.exe xianz build\Release\dict.bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build self-contained installer
+        shell: pwsh
         run: |
-          $staging = "staging\PinyinIME"
+          $version = '${{ steps.version.outputs.value }}'
+          cmake --build build --config Release --target package_installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setup = "build\package\PinyinIME-Setup-$version.exe"
+          if (!(Test-Path $setup)) { throw "missing $setup" }
+          & $setup --verify-payload
+          if ($LASTEXITCODE -ne 0) { throw "installer payload verification failed" }
+          Copy-Item $setup "PinyinIME-Setup-$version.exe"
+
+      - name: Create portable ZIP
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.value }}'
+          $stagingRoot = "staging\PinyinIME-$version-portable"
+          $staging = "$stagingRoot\PinyinIME"
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
           Copy-Item build\Release\PinyinIME.exe -Destination $staging\
           Copy-Item build\Release\PinyinIMETSF.dll -Destination $staging\
           Copy-Item build\Release\PinyinIMEDictService.exe -Destination $staging\
           Copy-Item build\Release\dict_compiler.exe -Destination $staging\
-          Copy-Item build\Release\cn_dicts\ -Destination $staging\cn_dicts\ -Recurse
-          Copy-Item pinyin_config.ini -Destination $staging\
-          Copy-Item user.dict -Destination $staging\
+          Copy-Item build\Release\uninstaller.exe -Destination $staging\
+          Copy-Item build\Release\cn_dicts -Destination "$staging\cn_dicts" -Recurse
+          Copy-Item LICENSE -Destination $staging\
 
-          # dict.bin / dict_hotwords.bin are NOT pre-built. They get compiled at
-          # install time by the registration wizard. We ship the source YAML
-          # files + the compiler, not the large generated dictionary binaries.
-
-          Write-Host "=== Staged files ==="
+          Write-Host "=== Portable files ==="
           Get-ChildItem $staging -Recurse | ForEach-Object {
-              $sizeKB = if ($_.Length) { [math]::Round($_.Length / 1KB, 1) } else { 0 }
-              Write-Host "  $($_.FullName.Replace($pwd.Path + '\staging\', '')) ($sizeKB KB)"
+            $sizeKB = if ($_.Length) { [math]::Round($_.Length / 1KB, 1) } else { 0 }
+            Write-Host "  $($_.FullName.Replace($pwd.Path + '\', '')) ($sizeKB KB)"
           }
 
-          Compress-Archive -Path "$staging\*" -DestinationPath PinyinIME-windows-x64.zip -Force
+          $zip = "PinyinIME-$version-portable.zip"
+          Compress-Archive -Path "$stagingRoot\*" -DestinationPath $zip -Force
+          Write-Host "Portable ZIP created: $zip"
 
-          $zipSize = [math]::Round((Get-Item PinyinIME-windows-x64.zip).Length / 1MB, 1)
-          Write-Host "ZIP created: PinyinIME-windows-x64.zip ($zipSize MB)"
-
-      # ── 7a. Upload artifact (all pushes) ─────────────────────
-      - name: Upload artifact
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PinyinIME-windows-x64
-          path: PinyinIME-windows-x64.zip
+          name: PinyinIME-${{ steps.version.outputs.value }}-windows-x64
+          path: |
+            PinyinIME-Setup-${{ steps.version.outputs.value }}.exe
+            PinyinIME-${{ steps.version.outputs.value }}-portable.zip
           retention-days: 30
 
-      # ── 7b. Create draft release (tags only) ─────────────────
       - name: Create draft release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          files: PinyinIME-windows-x64.zip
+          files: |
+            PinyinIME-Setup-${{ steps.version.outputs.value }}.exe
+            PinyinIME-${{ steps.version.outputs.value }}-portable.zip
           body: |
-            ## 📦 PinyinIME ${{ github.ref_name }}
+            ## PinyinIME ${{ github.ref_name }}
 
-            极简拼音输入法 — 基于 [rime-ice](https://github.com/iDvel/rime-ice) 词库，支持全拼和 7 种双拼方案。
+            极简、开源、无需联网的 Windows TSF 拼音输入法。
 
-            ### 使用方法
-            1. 解压 `PinyinIME-windows-x64.zip`
-            2. 以**管理员身份**运行 `PinyinIME.exe`（TSF 注册需要管理员权限）
-            3. 按 **Ctrl+Shift**（默认）切换中英文模式
-            4. 在设置中选择全拼或双拼方案（自然码/小鹤/微软/搜狗/智能 ABC/拼音加加/紫光）
-            5. 支持长词、整词缩写和连续词条组句，例如 `cqmyg`、`chuangqianmingyueguangysdss`
-            6. 中文模式下输入拼音：**空格**确认，**数字 1-9** 选词
+            ### 正式安装包
+            1. 下载并运行 `PinyinIME-Setup-${{ steps.version.outputs.value }}.exe`
+            2. 安装到 `%ProgramFiles%\PinyinIME`，运行时数据保存到 `%ProgramData%\PinyinIME`
+            3. 安装器会自动编译词库、注册 COM/TSF、创建全用户启动任务并启动后台服务
+            4. 通过 **Win+Space** 切换到 PinyinIME
 
-            ### 包含文件
-            | 文件 | 说明 |
-            |---|---|
-            | `PinyinIME.exe` | 配置工具 (设置 + 注册/卸载 + 托盘) |
-            | `PinyinIMETSF.dll` | TSF 文本服务 (注入到应用进程) |
-            | `PinyinIMEDictService.exe` | 后台词库服务 (开机自启, IPC 查词) |
-            | `dict_compiler.exe` | 离线词库编译器 (注册时自动运行) |
-            | `cn_dicts/` | rime-ice 原版 YAML 词库 (编译器输入) |
-            | `pinyin_config.ini` | 默认配置文件 |
-            | `user.dict` | 用户自学习词库 |
+            覆盖升级会保留 `settings.json` 和 `user.dict`。程序会出现在“应用和功能”中，可通过随安装部署的 `uninstaller.exe` 完整卸载。
 
-            ### 安装方法
-            1. 解压 `PinyinIME-windows-x64.zip`
-            2. 以**管理员身份**运行 `PinyinIME.exe`
-            3. 点击 **"注册到系统"** 按钮
-            4. 注册向导会自动: 编译词库 → 启动后台服务 → 注册 TSF → 设置开机自启
-            5. 按 **Win+Space** 切换到 "PinyinIME" 即可使用
+            ### 绿色版
+            `PinyinIME-${{ steps.version.outputs.value }}-portable.zip` 继续提供免安装文件。运行时写入仍统一保存到 `%ProgramData%\PinyinIME`。
 
-            ### 架构
-            三层分立: DLL (TSF 注入) + Service (后台查词, mmap 零膨胀加载) + EXE (配置管理)。
-            dict.bin 和 dict_hotwords.bin 不在压缩包中 — 由注册向导在安装时以“高频长词 + 热词缓存”参数自动编译生成。
+            ### 卸载
+            - 在 Windows“应用和功能”中卸载 PinyinIME
+            - 可选择保留或删除用户设置和词库
+            - 被占用的文件会通过 Restart Manager 处理，必要时使用 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)` 在重启后完成替换或删除
 
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

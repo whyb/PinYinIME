@@ -3,6 +3,7 @@
 #include "text_service.h"
 #include "class_factory.h"
 #include "../shared/utf_utils.h"
+#include "../shared/runtime_paths.h"
 
 // ==================== 中文标点映射表 ====================
 // VK + Shift → 全角标点 (U+FF00 系列 + 中文特有符号)
@@ -1132,8 +1133,9 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
 
 // ==================== 辅助方法 ====================
 void CPinyinTextService::loadSettings() {
-    std::string dir = getModuleDirectory(g_hDllInst);
-    if (!m_settings.loadFromFile(dir + "pinyin_config.ini")) {
+    pinyin_paths::EnsurePinyinDataDirectoriesW();
+    const std::string path = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
+    if (!m_settings.loadFromFile(path)) {
         // 首次运行, 使用默认值 (已初始化)
     }
 }

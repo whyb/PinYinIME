@@ -13,6 +13,7 @@
 #include "../shared/pinyin_settings.h"
 #include "registration.h"
 #include "service_manager.h"
+#include "maintenance.h"
 
 // ==================== 自定义消息 ====================
 #define WM_APP_REG_STEP_COMPLETE (WM_APP + 20)
@@ -686,70 +687,14 @@ struct RegisterWindow {
             }
         }
 
-        // 3c. 编译 dict.bin / dict_hotwords.bin (如缺失)
-        std::wstring dictBinPath = exeDir + L"dict.bin";
-        std::wstring hotwordsBinPath = exeDir + L"dict_hotwords.bin";
-        const bool dictMissing = GetFileAttributesW(dictBinPath.c_str()) == INVALID_FILE_ATTRIBUTES;
-        const bool hotwordsMissing = GetFileAttributesW(hotwordsBinPath.c_str()) == INVALID_FILE_ATTRIBUTES;
-        if (dictMissing || hotwordsMissing) {
-            std::wstring compilerPath = exeDir + L"dict_compiler.exe";
-            std::wstring cnDictsPath  = exeDir + L"cn_dicts";
-
-            if (GetFileAttributesW(compilerPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
-                GetFileAttributesW(cnDictsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-
-                detail += L"正在编译词库 (dict.bin)... ";
-
-                std::wstring cmdLine = L"\"" + compilerPath + L"\" \""
-                                     + cnDictsPath + L"\" \""
-                                     + dictBinPath + L"\" --max-chars 16 --phrase-min-freq 500 --hotwords 150000";
-
-                STARTUPINFOW si = {};
-                si.cb = sizeof(si);
-                si.dwFlags = STARTF_USESHOWWINDOW;
-                si.wShowWindow = SW_HIDE;
-
-                PROCESS_INFORMATION pi = {};
-                std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
-                cmdBuf.push_back(L'\0');
-
-                if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr,
-                                   FALSE, CREATE_NO_WINDOW, nullptr,
-                                   exeDir.c_str(), &si, &pi)) {
-                    CloseHandle(pi.hThread);
-                    // 编译大词库可能需要 1-2 分钟
-                    DWORD waitResult = WaitForSingleObject(pi.hProcess, 180000);
-                    CloseHandle(pi.hProcess);
-
-                    if (waitResult == WAIT_OBJECT_0) {
-                        if (GetFileAttributesW(dictBinPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
-                            GetFileAttributesW(hotwordsBinPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                            detail += L"编译完成 (含热词缓存); ";
-                        } else {
-                            detail += L"编译失败 (dict.bin 或 dict_hotwords.bin 未生成); ";
-                            r.detail = detail;
-                            r.success = false;
-                            return r;
-                        }
-                    } else {
-                        detail += L"编译超时; ";
-                        r.detail = detail;
-                        r.success = false;
-                        return r;
-                    }
-                } else {
-                    detail += L"无法启动 dict_compiler.exe; ";
-                    r.detail = detail;
-                    r.success = false;
-                    return r;
-                }
-            } else {
-                detail += L"未找到 dict_compiler.exe 或 cn_dicts 目录, 无法编译词库; ";
-                r.detail = detail;
-                r.success = false;
-                return r;
-            }
+        // 3c. 编译到 ProgramData；复用 installer/CLI 共同使用的实现。
+        std::wstring compileDetail;
+        if (!maintenance::CompileDictionary(exeDir, &compileDetail)) {
+            r.detail = detail + compileDetail;
+            r.success = false;
+            return r;
         }
+        detail += compileDetail + L"; ";
 
         // 3d. 注册 Task Scheduler 开机自启
         bool taskOk = ServiceManager::installAutoStart(exeDir);

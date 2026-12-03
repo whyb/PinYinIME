@@ -53,11 +53,12 @@ public:
     // 返回 true 表示服务已就绪
 
     static bool waitForServiceReady(DWORD timeoutMs = 30000) {
-        // Try Local\ first (matches service's Local-first strategy)
+        // Prefer the machine-wide event used by the SYSTEM boot task. Keep a
+        // Local fallback for older/portable builds.
         auto tryOpen = []() -> unique_handle {
-            unique_handle h(OpenEventW(SYNCHRONIZE, FALSE, L"Local\\PinyinIME_ServiceReady"));
+            unique_handle h(OpenEventW(SYNCHRONIZE, FALSE, PinyinIME_SERVICE_READY_EVENT));
             if (!h.valid()) {
-                h.reset(OpenEventW(SYNCHRONIZE, FALSE, PinyinIME_SERVICE_READY_EVENT));
+                h.reset(OpenEventW(SYNCHRONIZE, FALSE, L"Local\\PinyinIME_ServiceReady"));
             }
             return h;
         };
@@ -196,7 +197,7 @@ public:
         IExecAction* pExecAction = nullptr;
         ITriggerCollection* pTriggerCollection = nullptr;
         ITrigger* pTrigger = nullptr;
-        ILogonTrigger* pLogonTrigger = nullptr;
+        IBootTrigger* pBootTrigger = nullptr;
         IRegisteredTask* pRegisteredTask = nullptr;
         ITaskSettings* pSettings = nullptr;
 
@@ -229,13 +230,13 @@ public:
         hr = pTask->get_Triggers(&pTriggerCollection);
         if (FAILED(hr)) goto cleanup;
 
-        hr = pTriggerCollection->Create(TASK_TRIGGER_LOGON, &pTrigger);
+        hr = pTriggerCollection->Create(TASK_TRIGGER_BOOT, &pTrigger);
         if (FAILED(hr)) goto cleanup;
 
-        hr = pTrigger->QueryInterface(IID_ILogonTrigger, (void**)&pLogonTrigger);
+        hr = pTrigger->QueryInterface(IID_IBootTrigger, (void**)&pBootTrigger);
         if (FAILED(hr)) goto cleanup;
 
-        pLogonTrigger->put_Id(_bstr_t(L"LogonTrigger"));
+        pBootTrigger->put_Id(_bstr_t(L"BootTrigger"));
 
         // ── 设置执行动作 ──────────────────────────────────────────────────
         hr = pTask->get_Actions(&pActionCollection);
@@ -275,9 +276,9 @@ public:
             _bstr_t(L"PinyinIME Dict Service"),
             pTask,
             TASK_CREATE_OR_UPDATE,
-            _variant_t(),                             // user (当前用户)
+            _variant_t(L"SYSTEM"),                    // machine-wide service account
             _variant_t(),                             // password
-            TASK_LOGON_INTERACTIVE_TOKEN,             // 仅交互式登录
+            TASK_LOGON_SERVICE_ACCOUNT,               // boot task, independent of user sessions
             _variant_t(L""),
             &pRegisteredTask);
 
@@ -294,7 +295,7 @@ public:
     cleanup:
         if (pRegisteredTask) pRegisteredTask->Release();
         if (pSettings) pSettings->Release();
-        if (pLogonTrigger) pLogonTrigger->Release();
+        if (pBootTrigger) pBootTrigger->Release();
         if (pTrigger) pTrigger->Release();
         if (pTriggerCollection) pTriggerCollection->Release();
         if (pExecAction) pExecAction->Release();
@@ -334,10 +335,12 @@ public:
 
         if (!ok) return false;
 
-        WaitForSingleObject(pi.hProcess, 10000);
+        DWORD wait = WaitForSingleObject(pi.hProcess, 10000);
+        DWORD exitCode = 1;
+        GetExitCodeProcess(pi.hProcess, &exitCode);
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
-        return true;
+        return wait == WAIT_OBJECT_0 && (exitCode == 0 || exitCode == 1);
     }
 
     // ── 停止服务进程 ────────────────────────────────────────────────────

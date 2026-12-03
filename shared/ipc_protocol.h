@@ -96,6 +96,7 @@
 #define PinyinIME_IPC_EVT_QUERY  L"Global\\PinyinIME_EvtQuery"
 #define PinyinIME_IPC_EVT_REPLY  L"Global\\PinyinIME_EvtReply"
 #define PinyinIME_IPC_MUTEX      L"Global\\PinyinIME_IpcMutex"
+#define PinyinIME_IPC_MUTEX_FALLBACK L"Local\\PinyinIME_IpcMutex"
 
 // FALLBACK NAMES (Local\ namespace — only visible to non-sandboxed processes).
 // Used when the service process lacks SeCreateGlobalPrivilege (rare).

@@ -20,6 +20,7 @@
 #include "../shared/pinyin_settings.h"
 #include "../shared/double_pinyin.h"
 #include "../shared/utf_utils.h"
+#include "../shared/runtime_paths.h"
 #include "s2t_data.h"
 
 extern HINSTANCE g_hDllInst;
@@ -66,7 +67,8 @@ public:
     bool reloadSettings() {
         if (!m_pSettings) return false;
         PinyinSettings loaded;
-        const std::string path = getModuleDirectory(g_hDllInst) + "pinyin_config.ini";
+        pinyin_paths::EnsurePinyinDataDirectoriesW();
+        const std::string path = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
         if (!loaded.loadFromFile(path)) return false;
         *m_pSettings = loaded;
         clear();
@@ -119,10 +121,13 @@ public:
         // the same engine instance.
         if (m_userDictDirty) return;
 
-        const std::string dir = getModuleDirectory(g_hDllInst);
+        pinyin_paths::EnsurePinyinDataDirectoriesW();
+        const std::wstring runtimeDir = pinyin_paths::GetPinyinDataDirectoryW();
+        const std::string userDictPath = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinUserDictPathW());
+        const std::string tempDictPath = pinyin_paths::Utf8FromWide(pinyin_paths::JoinPath(runtimeDir, L"user.dict.tmp"));
         UserDict loaded;
-        if (!readUserDictFile(dir + "user.dict", loaded)) {
-            readUserDictFile(dir + "user.dict.tmp", loaded);
+        if (!readUserDictFile(userDictPath, loaded)) {
+            readUserDictFile(tempDictPath, loaded);
         }
         m_userDict = std::move(loaded);
         normalizeUserDict();
@@ -179,25 +184,28 @@ public:
 
     void saveUserDict() {
         if (!m_userDictDirty) return;
-        const std::string dir = getModuleDirectory(g_hDllInst);
-        const std::string mainPath = dir + "user.dict";
-        const std::string tempPath = dir + "user.dict." +
+        pinyin_paths::EnsurePinyinDataDirectoriesW();
+        const std::wstring runtimeDir = pinyin_paths::GetPinyinDataDirectoryW();
+        const std::string mainPath = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinUserDictPathW());
+        const std::string tempPath = pinyin_paths::Utf8FromWide(pinyin_paths::JoinPath(runtimeDir, L"user.dict.")) +
             std::to_string(GetCurrentProcessId()) + "." +
             std::to_string(GetCurrentThreadId()) + ".tmp";
 
-        // All injected TSF processes share one user dictionary. Serialize the
-        // read-merge-write transaction and use a per-writer temp filename.
-        HANDLE saveMutex = CreateMutexW(nullptr, FALSE, L"Local\\PinyinIME_UserDictSave");
-        if (!saveMutex) return;
-        const DWORD wait = WaitForSingleObject(saveMutex, 2000);
-        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
-            CloseHandle(saveMutex);
-            return;
+        // All injected TSF processes and all interactive sessions share this
+        // ProgramData file. An exclusive lock file serializes the whole
+        // read-merge-write transaction without relying on session-local names.
+        const std::wstring lockPath = pinyin_paths::JoinPath(runtimeDir, L"user.dict.lock");
+        HANDLE saveLock = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 40 && saveLock == INVALID_HANDLE_VALUE; ++attempt) {
+            saveLock = CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (saveLock == INVALID_HANDLE_VALUE) Sleep(50);
         }
+        if (saveLock == INVALID_HANDLE_VALUE) return;
 
         UserDict merged;
         if (!readUserDictFile(mainPath, merged)) {
-            readUserDictFile(dir + "user.dict.tmp", merged);
+            readUserDictFile(pinyin_paths::Utf8FromWide(pinyin_paths::JoinPath(runtimeDir, L"user.dict.tmp")), merged);
         }
 
         // Apply this process's net changes to the latest on-disk state. This
@@ -265,8 +273,7 @@ public:
             m_userDictDirty = false;
         }
 
-        ReleaseMutex(saveMutex);
-        CloseHandle(saveMutex);
+        CloseHandle(saveLock);
     }
 
     void reinforceUserCandidate(const std::string& key, const std::string& word) {

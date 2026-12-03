@@ -72,7 +72,8 @@ public:
         // Step 1: Try Global\ namespace first (required for sandboxed apps)
         if (tryConnect(PinyinIME_IPC_MAPPING,
                        PinyinIME_IPC_EVT_QUERY,
-                       PinyinIME_IPC_EVT_REPLY)) {
+                       PinyinIME_IPC_EVT_REPLY,
+                       PinyinIME_IPC_MUTEX)) {
             m_namespaceUsed = IpcNamespace::Global;
             m_connected = true;
             return true;
@@ -81,7 +82,8 @@ public:
         // Step 2: Fall back to Local\ namespace (when service lacked SeCreateGlobalPrivilege)
         if (tryConnect(PinyinIME_IPC_MAPPING_FALLBACK,
                        PinyinIME_IPC_EVT_QUERY_FALLBACK,
-                       PinyinIME_IPC_EVT_REPLY_FALLBACK)) {
+                       PinyinIME_IPC_EVT_REPLY_FALLBACK,
+                       PinyinIME_IPC_MUTEX_FALLBACK)) {
             m_namespaceUsed = IpcNamespace::Local;
             m_connected = true;
             return true;
@@ -304,7 +306,8 @@ private:
     // can be opened successfully.
     bool tryConnect(const wchar_t* mappingName,
                     const wchar_t* queryEventName,
-                    const wchar_t* replyEventName)
+                    const wchar_t* replyEventName,
+                    const wchar_t* mutexName)
     {
         // Step 1: Open the shared memory
         unique_handle hMapping(OpenFileMappingW(
@@ -331,7 +334,7 @@ private:
         }
 
         // Step 3: Open the IPC mutex (prevents concurrent query corruption)
-        unique_handle hMutex(OpenMutexW(SYNCHRONIZE, FALSE, PinyinIME_IPC_MUTEX));
+        unique_handle hMutex(OpenMutexW(SYNCHRONIZE, FALSE, mutexName));
         // Mutex is optional — protocol still works without it (best-effort)
 
         // Step 4: Store handles

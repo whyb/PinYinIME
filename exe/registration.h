@@ -101,6 +101,82 @@ inline HRESULT RegisterTSFProfile(const wchar_t* dllPath) {
     return hr;
 }
 
+// ==================== COM 注册 / 注销 ====================
+inline HRESULT RegisterComServer(const wchar_t* dllPath) {
+    HMODULE module = LoadLibraryW(dllPath);
+    if (!module) return HRESULT_FROM_WIN32(GetLastError());
+    using DllRegisterServerFn = HRESULT(STDAPICALLTYPE*)();
+    auto registerServer = reinterpret_cast<DllRegisterServerFn>(
+        GetProcAddress(module, "DllRegisterServer"));
+    HRESULT hr = registerServer ? registerServer() : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    FreeLibrary(module);
+    return hr;
+}
+
+inline HRESULT UnregisterComServer(const wchar_t* dllPath) {
+    HMODULE module = LoadLibraryW(dllPath);
+    if (!module) {
+        module = LoadLibraryExW(dllPath, nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    }
+    if (!module) return HRESULT_FROM_WIN32(GetLastError());
+    using DllUnregisterServerFn = HRESULT(STDAPICALLTYPE*)();
+    auto unregisterServer = reinterpret_cast<DllUnregisterServerFn>(
+        GetProcAddress(module, "DllUnregisterServer"));
+    HRESULT hr = unregisterServer ? unregisterServer() : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    FreeLibrary(module);
+    return hr;
+}
+
+// ==================== TSF Profile 注销 ====================
+inline HRESULT UnregisterTSFProfile() {
+    HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool coInit = SUCCEEDED(init);
+    HRESULT hr = S_OK;
+
+    ITfInputProcessorProfileMgr* profileMgr = nullptr;
+    HRESULT create = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
+        CLSCTX_INPROC_SERVER, IID_ITfInputProcessorProfileMgr,
+        reinterpret_cast<void**>(&profileMgr));
+    if (SUCCEEDED(create) && profileMgr) {
+        profileMgr->UnregisterProfile(CLSID_PinyinIME, 0x0804, GUID_PinyinProfile, 0);
+        profileMgr->Release();
+    }
+
+    ITfInputProcessorProfiles* profiles = nullptr;
+    create = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
+        CLSCTX_INPROC_SERVER, IID_ITfInputProcessorProfiles,
+        reinterpret_cast<void**>(&profiles));
+    if (SUCCEEDED(create) && profiles) {
+        profiles->RemoveLanguageProfile(CLSID_PinyinIME, 0x0804, GUID_PinyinProfile);
+        hr = profiles->Unregister(CLSID_PinyinIME);
+        profiles->Release();
+    }
+
+    ITfCategoryMgr* categories = nullptr;
+    create = CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
+        IID_ITfCategoryMgr, reinterpret_cast<void**>(&categories));
+    if (SUCCEEDED(create) && categories) {
+        const GUID* categoryIds[] = {
+            &GUID_TFCAT_TIP_KEYBOARD,
+            &GUID_TFCAT_TIPCAP_SECUREMODE,
+            &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+            &GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+            &GUID_TFCAT_TIPCAP_COMLESS
+        };
+        for (const GUID* category : categoryIds) {
+            categories->UnregisterCategory(CLSID_PinyinIME, *category, CLSID_PinyinIME);
+        }
+        categories->Release();
+    }
+
+    for (int i = 0; i < 5; ++i) {
+        CoFreeUnusedLibrariesEx(0, 0);
+        Sleep(100);
+    }
+    if (coInit) CoUninitialize();
+    return hr;
+}
+
 // ==================== 占用 DLL 的进程信息 ====================
 struct LockedProcess {
     std::wstring name;

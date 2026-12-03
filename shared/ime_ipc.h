@@ -32,7 +32,7 @@
 // ── Dict service process management ─────────────────────────────────────
 // The EXE (PinyinIME.exe) uses these to manage the background dict service.
 #define PinyinIME_DICT_SERVICE_EXE       L"PinyinIMEDictService.exe"
-#define PinyinIME_DICT_SERVICE_MUTEX     L"Local\\PinyinIME_DictService_SingleInstance"
+#define PinyinIME_DICT_SERVICE_MUTEX     L"Global\\PinyinIME_DictService_SingleInstance"
 
 // ── Dict service stop event ─────────────────────────────────────────────
 // The EXE signals this event to request the service to gracefully shut down.

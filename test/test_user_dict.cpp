@@ -33,12 +33,17 @@ std::string ReadFile(const std::string& path) {
 }  // namespace
 
 int main() {
-    char module[MAX_PATH]{};
-    if (!GetModuleFileNameA(nullptr, module, MAX_PATH)) return 1;
-    std::string path(module);
-    const size_t slash = path.find_last_of("\\/");
-    path.resize(slash == std::string::npos ? 0 : slash + 1);
-    const std::string dictPath = path + "user.dict";
+    char tempRoot[MAX_PATH]{};
+    if (GetTempPathA(MAX_PATH, tempRoot) == 0) return 1;
+    const std::string testRoot = std::string(tempRoot) +
+        "pinyinime_user_dict_" + std::to_string(GetCurrentProcessId());
+    const std::string dataDir = testRoot + "\\PinyinIME";
+    if (!CreateDirectoryA(testRoot.c_str(), nullptr) &&
+        GetLastError() != ERROR_ALREADY_EXISTS) return 1;
+    if (!CreateDirectoryA(dataDir.c_str(), nullptr) &&
+        GetLastError() != ERROR_ALREADY_EXISTS) return 1;
+    if (!SetEnvironmentVariableA("ProgramData", testRoot.c_str())) return 1;
+    const std::string dictPath = dataDir + "\\user.dict";
 
     if (!WriteFile(dictPath,
         "# legacy duplicate file\n"
@@ -158,6 +163,9 @@ int main() {
     }
 
     DeleteFileA(dictPath.c_str());
+    DeleteFileA((dataDir + "\\user.dict.lock").c_str());
+    RemoveDirectoryA(dataDir.c_str());
+    RemoveDirectoryA(testRoot.c_str());
 
     std::printf("All user dictionary tests passed\n");
     return 0;

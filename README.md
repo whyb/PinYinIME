@@ -86,12 +86,43 @@ cmake --build build --config Release
 输出：
 - `build/Release/PinyinIMETSF.dll` — TSF 文本服务 DLL
 - `build/Release/PinyinIMEDictService.exe` — 后台词库服务
-- `build/Release/PinyinIME.exe` — 设置/注册程序
+- `build/Release/PinyinIME.exe` — 设置/维护程序
 - `build/Release/dict_compiler.exe` — 离线词库编译器
-- `build/Release/dict.bin` — 全拼主词库
-- `build/Release/dict_hotwords.bin` — 高频多字词热缓存
+- `build/Release/uninstaller.exe` — 正式卸载程序
+- `build/Release/installer.exe` — 安装器基程序（CI 会在其后附加 payload）
+
+`dict.bin` / `dict_hotwords.bin` 不再由普通构建生成，而是由安装器在首次安装或升级时编译到运行时数据目录。
+
+生成带完整 payload 的安装包：
+
+```cmd
+cmake --build build --config Release --target package_installer
+```
+
+输出：`build/package/PinyinIME-Setup-2.0.0.exe`。该 EXE 自包含程序文件、`dict_compiler.exe`、`cn_dicts` 和 `uninstaller.exe`，不依赖 Inno/NSIS/Electron/Qt 运行时。
+
+技术选型：安装器采用自研原生 Win32 bootstrapper，而不是 Inno Setup、WiX 或 NSIS。原因是项目需要精确产出 `installer.exe` / `uninstaller.exe`、复用现有 C++ 注册代码、保持单 EXE 自包含、自定义现代页面，并直接控制 Restart Manager 与 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`；同时该方案只依赖 Windows SDK/CMake，天然适合 GitHub Actions。
+
 
 所有产物均静态链接 CRT (`/MT`)，无需安装任何运行时。
+
+### 数据目录
+
+正式安装模式仅支持 All Users：
+
+- 程序：`%ProgramFiles%\PinyinIME`
+- 运行时数据：`%ProgramData%\PinyinIME`
+
+运行时数据目录由安装器创建并设置 ACL（Authenticated Users: Modify；Administrators: Full Control），包含：
+
+- `settings.json`
+- `user.dict`
+- `dict.bin`
+- `dict_hotwords.bin`
+- `logs/`
+- `cache/`
+
+覆盖升级不会清空 `settings.json` 或 `user.dict`。旧版安装目录中的 `pinyin_config.ini` 会迁移为 `settings.json`。
 
 ### 测试
 
@@ -140,17 +171,27 @@ cmake --build build --config Release --target test_service --target test_client
 
 ## 使用方法
 
-### 注册为系统输入法
+### 正式安装
+1. 运行 `PinyinIME-Setup-x.y.z.exe`，安装器会自动请求 UAC 管理员权限
+2. 检查或自定义安装目录；已有安装会自动进入覆盖升级流程
+3. 安装器会显示真实复制进度，并自动编译词库、注册 COM/TSF、创建全用户启动任务、启动后台服务
+4. 完成后可勾选“启动设置程序”
+5. 使用 **Win+Space** 切换到 PinyinIME
+
+卸载入口位于 **Windows 设置 → 应用 → 已安装的应用 → PinyinIME**，或运行安装目录中的 `uninstaller.exe`。卸载确认页默认不勾选“保留用户设置和词库”；勾选后只删除程序文件，未勾选则同时删除 `%ProgramData%\PinyinIME`。
+
+升级和文件占用处理：
+- 优先使用 Restart Manager 温和关闭占用文件的程序，并在安装后重启这些程序
+- 用户可选择重试或忽略
+- 无法立即替换/删除的文件使用 `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)`，重启 Windows 后自动完成
+
+### 从源码手动注册（开发）
 1. 运行 `build\Release\PinyinIME.exe`（需**管理员权限**）
 2. 打开设置 → 点击「📌 注册输入法到系统」
 3. 进入 **Windows 设置 → 时间和语言 → 语言 → 中文 → 键盘 → 添加键盘 → PinyinIME**
 4. 使用 **Win+Space** 切换到 PinyinIME
 
-注册过程会自动：
-- 注册 COM 组件和 TSF Profile
-- 编译 dict.bin（如不存在）
-- 创建 Task Scheduler 开机自启任务
-- 启动后台词库服务
+手动注册同样复用安装器使用的 COM/TSF 与后台服务逻辑，并将词库编译到 `%ProgramData%\PinyinIME`。
 
 ## 简繁转换
 

@@ -23,8 +23,8 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo.
-echo [2/2] Building Release...
-cmake --build build --config Release
+echo [2/2] Building Release and packaging installer...
+cmake --build build --config Release --target package_installer
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Build failed!
     pause
@@ -34,13 +34,13 @@ if %ERRORLEVEL% NEQ 0 (
 echo.
 echo ==========================================
 echo   Build OK ^^!
-echo   DLL: build\Release\PinyinIMETSF.dll
-echo   EXE: build\Release\PinyinIME.exe
+echo   DLL:         build\Release\PinyinIMETSF.dll
+echo   Settings:    build\Release\PinyinIME.exe
+echo   Service:     build\Release\PinyinIMEDictService.exe
+echo   Uninstaller: build\Release\uninstaller.exe
+echo   Installer:   build\package\PinyinIME-Setup-2.0.0.exe
 echo ==========================================
 echo.
-echo Usage:
-echo   1. Run build\Release\PinyinIME.exe
-echo   2. Open Settings -^> click "Register IME to System"
-echo   3. Add PinyinIME in Windows Language Settings
-echo   4. Use Win+Space to switch to PinyinIME
+echo Run the installer to register PinyinIME for all users.
+echo Runtime data is stored in %%ProgramData%%\PinyinIME.
 echo.
