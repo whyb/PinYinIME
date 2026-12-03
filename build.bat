@@ -38,7 +38,7 @@ echo   DLL:         build\Release\PinyinIMETSF.dll
 echo   Settings:    build\Release\PinyinIME.exe
 echo   Service:     build\Release\PinyinIMEDictService.exe
 echo   Uninstaller: build\Release\uninstaller.exe
-echo   Installer:   build\package\PinyinIME-Setup-2.0.0.exe
+echo   Installer:   build\package\PinyinIME-Setup-v0.0.8.exe
 echo ==========================================
 echo.
 echo Run the installer to register PinyinIME for all users.

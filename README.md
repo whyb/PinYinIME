@@ -78,6 +78,8 @@
 
 ### 构建
 
+仓库根目录的 `VERSION` 是唯一版本源，当前内容为：`v0.0.8`。CMake、EXE 文件版本、安装器文件名和 CI 发布名都会读取该文件；Git tag 必须与它一致。
+
 ```cmd
 cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
@@ -99,7 +101,7 @@ cmake --build build --config Release
 cmake --build build --config Release --target package_installer
 ```
 
-输出：`build/Release/installer.exe`，并同步复制为 `build/package/PinyinIME-Setup-2.0.0.exe`。两者是同一个自包含单文件安装器，内部包含程序文件、`dict_compiler.exe`、`cn_dicts/`、`uninstaller.exe` 等全部 payload，不依赖相邻文件或 Inno/NSIS/Electron/Qt 运行时。
+输出：`build/Release/installer.exe`，并同步复制为 `build/package/PinyinIME-Setup-v0.0.8.exe`。两者是同一个自包含单文件安装器，内部包含程序文件、`dict_compiler.exe`、`cn_dicts/`、`uninstaller.exe` 等全部 payload，不依赖相邻文件或 Inno/NSIS/Electron/Qt 运行时。
 
 技术选型：安装器采用自研原生 Win32 bootstrapper，而不是 Inno Setup、WiX 或 NSIS。原因是项目需要精确产出 `installer.exe` / `uninstaller.exe`、复用现有 C++ 注册代码、保持单 EXE 自包含、自定义现代页面，并直接控制 Restart Manager 与 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`；同时该方案只依赖 Windows SDK/CMake，天然适合 GitHub Actions。
 
@@ -172,7 +174,7 @@ cmake --build build --config Release --target test_service --target test_client
 ## 使用方法
 
 ### 正式安装
-1. 运行 `PinyinIME-Setup-x.y.z.exe`，安装器会自动请求 UAC 管理员权限
+1. 运行 `PinyinIME-Setup-vX.Y.Z.exe`，安装器会自动请求 UAC 管理员权限
 2. 检查或自定义安装目录；已有安装会自动进入覆盖升级流程
 3. 安装器会显示真实复制进度，并自动编译词库、注册 COM/TSF、创建全用户启动任务、启动后台服务
 4. 完成后可勾选“启动设置程序”

@@ -13,6 +13,22 @@
 
 // ==================== 工具函数 ====================
 inline bool IsRunningAsAdmin() {
+    // CheckTokenMembership can report the Administrators group for a filtered
+    // UAC token. Registration must require an actually elevated token.
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        TOKEN_ELEVATION elevation = {};
+        DWORD bytes = 0;
+        BOOL elevated = FALSE;
+        if (GetTokenInformation(token, TokenElevation, &elevation,
+                sizeof(elevation), &bytes)) {
+            elevated = elevation.TokenIsElevated;
+            CloseHandle(token);
+            return elevated != FALSE;
+        }
+        CloseHandle(token);
+    }
+
     BOOL isAdmin = FALSE;
     PSID adminSid = nullptr;
     SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;

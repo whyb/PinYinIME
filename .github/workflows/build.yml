@@ -25,10 +25,12 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF -like 'refs/tags/v*') {
-            $version = $env:GITHUB_REF_NAME.Substring(1)
-          } else {
-            $version = '2.0.0-dev'
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "VERSION must contain a v-prefixed semantic version: $version"
+          }
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and $env:GITHUB_REF_NAME -ne $version) {
+            throw "Git tag $env:GITHUB_REF_NAME does not match VERSION $version"
           }
           "value=$version" >> $env:GITHUB_OUTPUT
           Write-Host "PinyinIME version: $version"

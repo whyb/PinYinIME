@@ -389,6 +389,9 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         installDir, 11 * 60 * 1000);
     if (!compile.started || compile.timedOut || compile.exitCode != 0) {
         error = compile.timedOut ? L"词库编译超时" : L"词库编译失败";
+        const std::wstring log = ReadFileTailUtf8(pinyin_paths::JoinPath(
+            pinyin_paths::GetPinyinLogsDirectoryW(), L"maintenance.log"));
+        if (!log.empty()) error += L"\r\n\r\n" + log;
         return false;
     }
 
@@ -396,9 +399,17 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     ProcessRunResult registrationResult = RunHiddenAndWait(appExe,
         L"--maintenance-register --install-dir \"" + installDir + L"\"",
         installDir, 3 * 60 * 1000);
-    registrationWarning = !registrationResult.started || registrationResult.timedOut || registrationResult.exitCode != 0;
+    registrationWarning = !registrationResult.started || registrationResult.timedOut ||
+        registrationResult.exitCode != 0;
     if (registrationWarning && !rebootRequired) {
         error = L"输入法注册或后台服务启动失败";
+        error += L"（退出码 " + std::to_wstring(registrationResult.exitCode) + L"）";
+        const std::wstring log = ReadFileTailUtf8(pinyin_paths::JoinPath(
+            pinyin_paths::GetPinyinLogsDirectoryW(), L"maintenance.log"));
+        const std::wstring serviceLog = ReadFileTailUtf8(pinyin_paths::JoinPath(
+            pinyin_paths::GetPinyinLogsDirectoryW(), L"service.log"));
+        if (!log.empty()) error += L"\r\n\r\n" + log;
+        if (!serviceLog.empty()) error += L"\r\n\r\n" + serviceLog;
         return false;
     }
 

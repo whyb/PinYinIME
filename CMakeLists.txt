@@ -1,11 +1,29 @@
 cmake_minimum_required(VERSION 3.16)
-project(PinyinIME VERSION 2.0.0 LANGUAGES CXX)
 
-set(PINYINIME_DISPLAY_VERSION "${PROJECT_VERSION}" CACHE STRING "PinyinIME display version")
+# Single source of truth for every build: repository-root VERSION.
+file(READ "${CMAKE_SOURCE_DIR}/VERSION" PINYINIME_VERSION_FILE)
+string(STRIP "${PINYINIME_VERSION_FILE}" PINYINIME_VERSION_TAG)
+if(NOT PINYINIME_VERSION_TAG MATCHES "^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
+    message(FATAL_ERROR "VERSION must contain a v-prefixed semantic version, for example v0.0.8")
+endif()
+set(PINYINIME_VERSION_MAJOR "${CMAKE_MATCH_1}")
+set(PINYINIME_VERSION_MINOR "${CMAKE_MATCH_2}")
+set(PINYINIME_VERSION_PATCH "${CMAKE_MATCH_3}")
+set(PINYINIME_VERSION_NUMERIC "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
+set(PINYINIME_VERSION_QUAD "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3},0")
+set(PINYINIME_DISPLAY_VERSION "${PINYINIME_VERSION_TAG}" CACHE STRING "PinyinIME display version" FORCE)
+
+project(PinyinIME VERSION ${PINYINIME_VERSION_NUMERIC} LANGUAGES CXX)
+
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
 configure_file(
     "${CMAKE_SOURCE_DIR}/shared/pinyin_version.h.in"
     "${CMAKE_BINARY_DIR}/generated/pinyin_version.h"
+    @ONLY
+)
+configure_file(
+    "${CMAKE_SOURCE_DIR}/shared/pinyin_version_numbers.h.in"
+    "${CMAKE_BINARY_DIR}/generated/pinyin_version_numbers.h"
     @ONLY
 )
 

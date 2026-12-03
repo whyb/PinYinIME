@@ -57,15 +57,19 @@ inline bool DirectoryExists(const std::wstring& path) {
 }
 
 inline bool IsUserAdmin() {
-    BOOL admin = FALSE;
-    PSID sid = nullptr;
-    SID_IDENTIFIER_AUTHORITY authority = SECURITY_NT_AUTHORITY;
-    if (AllocateAndInitializeSid(&authority, 2, SECURITY_BUILTIN_DOMAIN_RID,
-            DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &sid)) {
-        CheckTokenMembership(nullptr, sid, &admin);
-        FreeSid(sid);
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        TOKEN_ELEVATION elevation = {};
+        DWORD bytes = 0;
+        BOOL elevated = FALSE;
+        if (GetTokenInformation(token, TokenElevation, &elevation,
+                sizeof(elevation), &bytes)) {
+            elevated = elevation.TokenIsElevated;
+        }
+        CloseHandle(token);
+        return elevated != FALSE;
     }
-    return admin != FALSE;
+    return false;
 }
 
 inline bool RelaunchElevated(HINSTANCE instance, const std::wstring& arguments) {
@@ -303,6 +307,33 @@ inline ProcessRunResult RunHiddenAndWait(const std::wstring& executable,
     GetExitCodeProcess(pi.hProcess, &result.exitCode);
     CloseHandle(pi.hProcess);
     return result;
+}
+
+inline std::wstring ReadFileTailUtf8(const std::wstring& path, size_t maxBytes = 8192) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) {
+        CloseHandle(file);
+        return {};
+    }
+    const uint64_t bytes = (uint64_t)size.QuadPart > maxBytes
+        ? maxBytes : (uint64_t)size.QuadPart;
+    LARGE_INTEGER start = {};
+    start.QuadPart = size.QuadPart - (LONGLONG)bytes;
+    if (!SetFilePointerEx(file, start, nullptr, FILE_BEGIN)) {
+        CloseHandle(file);
+        return {};
+    }
+    std::string utf8((size_t)bytes, '\0');
+    DWORD read = 0;
+    BOOL ok = ReadFile(file, utf8.data(), (DWORD)utf8.size(), &read, nullptr);
+    CloseHandle(file);
+    if (!ok) return {};
+    utf8.resize(read);
+    return utf8ToWide(utf8);
 }
 
 inline void StopServiceBestEffort(const std::wstring& installDirectory) {

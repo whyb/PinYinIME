@@ -17,8 +17,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <atomic>
-#include <fcntl.h>
-#include <io.h>
+#include <cstdarg>
 
 #include "../shared/unique_handle.h"
 #include "../shared/dict_binary.h"
@@ -27,8 +26,34 @@
 #include "../shared/ime_ipc.h"
 #include "../shared/runtime_paths.h"
 
-// ── Logging helper (writes to stderr with newline) ──────────────────────
-#define LOG(fmt, ...) fprintf(stderr, "[svc] " fmt "\n", ##__VA_ARGS__)
+// ── Logging helper ──────────────────────────────────────────────────────
+// The service is started hidden by the installer and by Task Scheduler, so
+// stderr may not have a valid console. Use the Win32 file API instead of
+// freopen(stderr): the latter can fast-fail with 0xC0000409 in that context.
+inline void ServiceLog(const char* fmt, ...) {
+    char body[8192] = {};
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf_s(body, sizeof(body), _TRUNCATE, fmt, args);
+    va_end(args);
+
+    std::string line = "[svc] ";
+    line += body;
+    if (line.empty() || line.back() != '\n') line += "\n";
+    OutputDebugStringA(line.c_str());
+
+    pinyin_paths::EnsurePinyinDataDirectoriesW();
+    const std::wstring path = pinyin_paths::JoinPath(
+        pinyin_paths::GetPinyinLogsDirectoryW(), L"service.log");
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(file, line.data(), (DWORD)line.size(), &written, nullptr);
+    CloseHandle(file);
+}
+#define LOG(...) ServiceLog(__VA_ARGS__)
 
 namespace {
 
@@ -494,13 +519,6 @@ int wmain(int argc, wchar_t* argv[])
     pinyin_paths::EnsurePinyinDataDirectoriesW();
     std::wstring dictPath = pinyin_paths::GetPinyinDictPathW();
 
-    // Keep a durable service log alongside the other runtime data.
-    FILE* logFile = nullptr;
-    const std::wstring logPath = pinyin_paths::JoinPath(
-        pinyin_paths::GetPinyinLogsDirectoryW(), L"service.log");
-    if (_wfreopen_s(&logFile, logPath.c_str(), L"a", stderr) == 0 && logFile) {
-        setvbuf(stderr, nullptr, _IOLBF, 0);
-    }
     LOG("exe dir: %ls", dir.c_str());
     LOG("dict path: %ls", dictPath.c_str());
 

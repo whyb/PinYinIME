@@ -200,6 +200,7 @@ public:
         IBootTrigger* pBootTrigger = nullptr;
         IRegisteredTask* pRegisteredTask = nullptr;
         ITaskSettings* pSettings = nullptr;
+        IPrincipal* pPrincipal = nullptr;
 
         hr = CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
                               IID_ITaskService, (void**)&pService);
@@ -226,7 +227,14 @@ public:
         hr = pService->NewTask(0, &pTask);
         if (FAILED(hr)) goto cleanup;
 
-        // ── 设置触发器: ONLOGON ──────────────────────────────────────────
+        // SYSTEM boot task: set the principal explicitly so Task Scheduler does not depend on the interactive caller identity.
+        hr = pTask->get_Principal(&pPrincipal);
+        if (FAILED(hr)) goto cleanup;
+        pPrincipal->put_LogonType(TASK_LOGON_SERVICE_ACCOUNT);
+        pPrincipal->put_RunLevel(TASK_RUNLEVEL_HIGHEST);
+        pPrincipal->put_UserId(_bstr_t(L"SYSTEM"));
+
+        // ── 设置触发器: BOOT ────────────────────────────────────────────
         hr = pTask->get_Triggers(&pTriggerCollection);
         if (FAILED(hr)) goto cleanup;
 
@@ -295,6 +303,7 @@ public:
     cleanup:
         if (pRegisteredTask) pRegisteredTask->Release();
         if (pSettings) pSettings->Release();
+        if (pPrincipal) pPrincipal->Release();
         if (pBootTrigger) pBootTrigger->Release();
         if (pTrigger) pTrigger->Release();
         if (pTriggerCollection) pTriggerCollection->Release();
