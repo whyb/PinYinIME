@@ -45,139 +45,116 @@ public:
             error = L"无法打开安装程序自身";
             return false;
         }
-        LARGE_INTEGER size = {};
-        if (!GetFileSizeEx(file_, &size) || size.QuadPart < 32) {
-            error = L"安装包缺少 payload";
+
+        LARGE_INTEGER fileSize = {};
+        if (!GetFileSizeEx(file_, &fileSize) || fileSize.QuadPart < 32) {
+            error = L"安装包缺少压缩 payload";
             return false;
         }
+
         struct Trailer {
             uint64_t offset;
             uint64_t size;
             char magic[16];
         } trailer = {};
-        if (!ReadAt((uint64_t)size.QuadPart - sizeof(trailer), &trailer, sizeof(trailer)) ||
+        if (!ReadAt((uint64_t)fileSize.QuadPart - sizeof(trailer),
+                    &trailer, sizeof(trailer)) ||
             memcmp(trailer.magic, kTrailerMagic, sizeof(kTrailerMagic)) != 0) {
             error = L"安装包 payload 标记无效";
             return false;
         }
-        if (trailer.offset + trailer.size > (uint64_t)size.QuadPart || trailer.size < 16) {
+        if (trailer.size < 22 ||
+            trailer.offset + trailer.size > (uint64_t)fileSize.QuadPart) {
             error = L"安装包 payload 长度无效";
             return false;
         }
 
-        struct Header {
-            char magic[8];
-            uint32_t version;
-            uint32_t count;
-        } header = {};
-        if (!ReadAt(trailer.offset, &header, sizeof(header)) ||
-            memcmp(header.magic, kArchiveMagic, sizeof(kArchiveMagic)) != 0 ||
-            header.version != kArchiveVersion || header.count == 0 || header.count > 1000) {
-            error = L"安装包 payload 头部无效";
+        uint32_t zipSignature = 0;
+        if (!ReadAt(trailer.offset, &zipSignature, sizeof(zipSignature)) ||
+            zipSignature != 0x04034b50) {
+            error = L"安装包 payload 不是有效 ZIP 文件";
             return false;
         }
 
-        uint64_t cursor = trailer.offset + sizeof(header);
-        entries_.reserve(header.count);
-        for (uint32_t i = 0; i < header.count; ++i) {
-            struct EntryHeader {
-                uint32_t pathLength;
-                uint32_t flags;
-                uint64_t size;
-            } entry = {};
-            if (!ReadAt(cursor, &entry, sizeof(entry))) {
-                error = L"安装包索引损坏";
-                return false;
-            }
-            cursor += sizeof(entry);
-            if (entry.pathLength == 0 || entry.pathLength > 32768 ||
-                cursor + entry.pathLength + entry.size > trailer.offset + trailer.size) {
-                error = L"安装包条目越界";
-                return false;
-            }
-            std::string utf8(entry.pathLength, '\0');
-            if (!ReadAt(cursor, utf8.data(), utf8.size())) {
-                error = L"安装包路径读取失败";
-                return false;
-            }
-            cursor += entry.pathLength;
-            std::wstring relative = Utf8ToWidePath(utf8);
-            if (relative.empty() || !PathIsSafeRelative(utf8)) {
-                error = L"安装包包含不安全路径";
-                return false;
-            }
-            std::replace(relative.begin(), relative.end(), L'/', L'\\');
-            entries_.push_back({ relative, cursor, entry.size });
-            cursor += entry.size;
-        }
-        totalBytes_ = 0;
-        for (const auto& entry : entries_) totalBytes_ += entry.size;
+        archiveOffset_ = trailer.offset;
+        archiveSize_ = trailer.size;
         return true;
     }
 
     bool HasRequiredFiles() const {
+        return archiveOffset_ != 0 && archiveSize_ >= 22;
+    }
+
+    bool Extract(const std::wstring& destination, std::wstring& error,
+                 const std::function<void(uint64_t, uint64_t, const std::wstring&)>& progress) {
+        if (!EnsureDirectory(destination)) {
+            error = L"无法创建临时解压目录";
+            return false;
+        }
+
+        const std::wstring zipPath = pinyin_paths::JoinPath(destination, L"payload.zip");
+        HANDLE zipFile = CreateFileW(zipPath.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (zipFile == INVALID_HANDLE_VALUE) {
+            error = L"无法写入临时 ZIP 文件";
+            return false;
+        }
+        std::vector<char> buffer(1024 * 1024);
+        uint64_t copied = 0;
+        bool copyOk = true;
+        while (copied < archiveSize_) {
+            DWORD chunk = (DWORD)std::min<uint64_t>(archiveSize_ - copied, buffer.size());
+            if (!ReadAt(archiveOffset_ + copied, buffer.data(), chunk) ||
+                !WriteAll(zipFile, buffer.data(), chunk)) {
+                copyOk = false;
+                break;
+            }
+            copied += chunk;
+            progress(copied, archiveSize_, L"准备解压安装文件");
+        }
+        CloseHandle(zipFile);
+        if (!copyOk) {
+            DeleteFileW(zipPath.c_str());
+            error = L"无法读取安装包中的 ZIP payload";
+            return false;
+        }
+
+        wchar_t systemDirectory[MAX_PATH] = {};
+        GetSystemDirectoryW(systemDirectory, MAX_PATH);
+        const std::wstring tarPath = pinyin_paths::JoinPath(systemDirectory, L"tar.exe");
+        const std::wstring arguments = L"-xf \"" + zipPath + L"\" -C \"" + destination + L"\"";
+        ProcessRunResult extract = RunHiddenAndWait(tarPath, arguments, destination,
+            10 * 60 * 1000);
+        DeleteFileW(zipPath.c_str());
+        if (!extract.started || extract.timedOut || extract.exitCode != 0) {
+            error = extract.timedOut ? L"解压安装文件超时" : L"解压安装文件失败";
+            return false;
+        }
+        if (!RequiredFilesOnDisk(destination)) {
+            error = L"解压后缺少必要安装文件";
+            return false;
+        }
+
+        progress(archiveSize_, archiveSize_, L"安装文件解压完成");
+        return true;
+    }
+
+private:
+    static bool RequiredFilesOnDisk(const std::wstring& directory) {
         const wchar_t* required[] = {
             L"PinyinIME.exe", L"PinyinIMETSF.dll", L"PinyinIMEDictService.exe",
             L"dict_compiler.exe", L"uninstaller.exe"
         };
         for (const wchar_t* name : required) {
-            bool found = false;
-            for (const auto& entry : entries_) {
-                if (_wcsicmp(entry.path.c_str(), name) == 0) { found = true; break; }
-            }
-            if (!found) return false;
+            if (!FileExists(pinyin_paths::JoinPath(directory, name))) return false;
         }
         return true;
     }
 
-    bool Extract(const std::wstring& destination, std::wstring& error,
-                 const std::function<void(uint64_t, uint64_t, const std::wstring&)>& progress) {
-        uint64_t completed = 0;
-        std::vector<char> buffer(1024 * 1024);
-        for (const auto& entry : entries_) {
-            const std::wstring target = pinyin_paths::JoinPath(destination, entry.path);
-            const std::wstring parent = target.substr(0, target.find_last_of(L"\\/"));
-            if (!EnsureDirectory(parent)) {
-                error = L"无法创建目录: " + parent;
-                return false;
-            }
-            HANDLE output = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr,
-                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (output == INVALID_HANDLE_VALUE) {
-                error = L"无法写入文件: " + target;
-                return false;
-            }
-            uint64_t remaining = entry.size;
-            uint64_t offset = entry.offset;
-            bool ok = true;
-            while (remaining > 0) {
-                DWORD chunk = (DWORD)std::min<uint64_t>(remaining, buffer.size());
-                if (!ReadAt(offset, buffer.data(), chunk) ||
-                    !WriteAll(output, buffer.data(), chunk)) {
-                    ok = false;
-                    break;
-                }
-                offset += chunk;
-                remaining -= chunk;
-                completed += chunk;
-                progress(completed, totalBytes_, entry.path);
-            }
-            CloseHandle(output);
-            if (!ok) {
-                error = L"解压文件失败: " + entry.path;
-                return false;
-            }
-        }
-        return true;
-    }
-
-    uint64_t total_bytes() const { return totalBytes_; }
-
-private:
     bool ReadAt(uint64_t offset, void* data, size_t bytes) {
-        LARGE_INTEGER pos = {};
-        pos.QuadPart = (LONGLONG)offset;
-        if (!SetFilePointerEx(file_, pos, nullptr, FILE_BEGIN)) return false;
+        LARGE_INTEGER position = {};
+        position.QuadPart = (LONGLONG)offset;
+        if (!SetFilePointerEx(file_, position, nullptr, FILE_BEGIN)) return false;
         BYTE* cursor = (BYTE*)data;
         size_t remaining = bytes;
         while (remaining > 0) {
@@ -208,12 +185,13 @@ private:
             CloseHandle(file_);
             file_ = INVALID_HANDLE_VALUE;
         }
-        entries_.clear();
+        archiveOffset_ = 0;
+        archiveSize_ = 0;
     }
 
     HANDLE file_ = INVALID_HANDLE_VALUE;
-    std::vector<PayloadEntry> entries_;
-    uint64_t totalBytes_ = 0;
+    uint64_t archiveOffset_ = 0;
+    uint64_t archiveSize_ = 0;
 };
 
 struct UiState {

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Append a deterministic file payload to the native PinyinIME installer."""
+"""Append a compressed ZIP payload to the native PinyinIME installer."""
 from __future__ import annotations
 
 import argparse
 import struct
+import tempfile
+import zipfile
 from pathlib import Path
 
-ARCHIVE_MAGIC = b"PYIMEAR1"
 TRAILER_MAGIC = b"PYIME_SETUP_V1!!"
-ARCHIVE_VERSION = 1
 REQUIRED = {
     "PinyinIME.exe",
     "PinyinIMETSF.dll",
@@ -33,28 +33,34 @@ def collect_files(stage: Path) -> list[tuple[str, Path]]:
 def build_payload(stage: Path, output: Path, base: Path) -> None:
     files = collect_files(stage)
     output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("wb") as dst:
-        with base.open("rb") as src:
-            while chunk := src.read(1024 * 1024):
-                dst.write(chunk)
-        archive_offset = dst.tell()
-        dst.write(ARCHIVE_MAGIC)
-        dst.write(struct.pack("<II", ARCHIVE_VERSION, len(files)))
-        copied = 0
-        for relative, path in files:
-            encoded = relative.encode("utf-8")
-            size = path.stat().st_size
-            dst.write(struct.pack("<IIQ", len(encoded), 0, size))
-            dst.write(encoded)
-            with path.open("rb") as src:
+
+    with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as temp:
+        zip_path = Path(temp.name)
+    try:
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED,
+                             compresslevel=9) as archive:
+            for relative, path in files:
+                archive.write(path, arcname=relative)
+
+        raw_size = sum(path.stat().st_size for _, path in files)
+        zip_size = zip_path.stat().st_size
+        with output.open("wb") as dst:
+            with base.open("rb") as src:
                 while chunk := src.read(1024 * 1024):
                     dst.write(chunk)
-                    copied += len(chunk)
-        archive_size = dst.tell() - archive_offset
-        dst.write(struct.pack("<QQ16s", archive_offset, archive_size, TRAILER_MAGIC))
+            archive_offset = dst.tell()
+            with zip_path.open("rb") as src:
+                while chunk := src.read(1024 * 1024):
+                    dst.write(chunk)
+            dst.write(struct.pack("<QQ16s", archive_offset, zip_size, TRAILER_MAGIC))
+    finally:
+        zip_path.unlink(missing_ok=True)
+
+    ratio = (1.0 - zip_size / raw_size) * 100 if raw_size else 0
     print(
-        f"Packaged {len(files)} files, {copied / 1024 / 1024:.2f} MiB payload "
-        f"into {output} ({output.stat().st_size / 1024 / 1024:.2f} MiB)"
+        f"Packaged {len(files)} files: {raw_size / 1024 / 1024:.2f} MiB raw -> "
+        f"{zip_size / 1024 / 1024:.2f} MiB ZIP ({ratio:.1f}% saved); "
+        f"setup={output.stat().st_size / 1024 / 1024:.2f} MiB"
     )
 
 
