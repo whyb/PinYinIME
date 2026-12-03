@@ -8,6 +8,7 @@
 
 #include "installer_common.h"
 #include "installer_resources.h"
+#include "installer_theme.h"
 #include "../shared/runtime_paths.h"
 
 using namespace installer;

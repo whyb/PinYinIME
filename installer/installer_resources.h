@@ -30,6 +30,7 @@
 
 #define IDC_PRIMARY_BUTTON           1400
 #define IDC_CANCEL_BUTTON            1401
+#define IDC_CLOSE_BUTTON             1402
 #define IDC_PRESERVE_DATA            1500
 #define IDC_CONFIRM_TITLE            1501
 #define IDC_CONFIRM_MESSAGE          1502

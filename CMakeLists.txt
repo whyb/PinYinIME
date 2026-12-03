@@ -221,6 +221,7 @@ add_executable(PinyinIMEInstaller WIN32
     installer/installer.cpp
     installer/installer.rc
     installer/installer_resources.h
+    installer/installer_theme.h
     installer/installer.manifest
     assets/PinyinIME.ico
 )
@@ -246,6 +247,7 @@ add_executable(PinyinIMEUninstaller WIN32
     installer/uninstaller.cpp
     installer/uninstaller.rc
     installer/installer_resources.h
+    installer/installer_theme.h
     installer/installer.manifest
     assets/PinyinIME.ico
 )
