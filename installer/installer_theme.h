@@ -194,9 +194,15 @@ inline LRESULT CALLBACK OwnerButtonSubclass(HWND hwnd, UINT message, WPARAM wPar
         }
         break;
     case WM_MOUSELEAVE:
-        RemovePropW(hwnd, L"PinyinInstallerButtonHot");
-        InvalidateRect(hwnd, nullptr, FALSE);
+        if (GetPropW(hwnd, L"PinyinInstallerButtonHot")) {
+            RemovePropW(hwnd, L"PinyinInstallerButtonHot");
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         break;
+    case WM_ERASEBKGND:
+        // DrawOwnerButton always paints the full control into an off-screen bitmap.
+        // Suppress the default button erase so no blank frame can reach the screen.
+        return TRUE;
     case WM_SETCURSOR:
         if (LOWORD(lParam) == HTCLIENT && IsWindowEnabled(hwnd)) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -315,10 +321,10 @@ inline void Paint(HWND hwnd, HDC dc, int cardBottom) {
     StrokeRoundRect(dc, border, Scale(hwnd, 14), Colors().borderStrong);
 }
 
-inline void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
+inline void DrawOwnerButtonContent(const DRAWITEMSTRUCT& item, HDC dc) {
     HWND parent = GetParent(item.hwndItem);
     FontSet* fonts = GetFonts(parent);
-    if (!fonts || item.CtlType != ODT_BUTTON) return;
+    if (!fonts || item.CtlType != ODT_BUTTON || !dc) return;
 
     const bool primary = item.CtlID == IDC_PRIMARY_BUTTON;
     const bool close = item.CtlID == IDC_CLOSE_BUTTON;
@@ -332,7 +338,6 @@ inline void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
     wchar_t textBuffer[256]{};
     GetWindowTextW(item.hwndItem, textBuffer, 256);
     const std::wstring text(textBuffer);
-    HDC dc = item.hDC;
     const bool cardSurface = checkbox || item.CtlID == IDC_BROWSE;
     FillRectColor(dc, item.rcItem,
                   close ? Colors().title : (cardSurface ? Colors().card : Colors().window));
@@ -421,6 +426,38 @@ inline void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
         InflateRect(&focus, -Scale(item.hwndItem, 3), -Scale(item.hwndItem, 3));
         DrawFocusRect(dc, &focus);
     }
+}
+
+inline void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
+    if (!item.hwndItem || !item.hDC || item.CtlType != ODT_BUTTON) return;
+
+    RECT client{};
+    if (!GetClientRect(item.hwndItem, &client)) return;
+    const int width = client.right - client.left;
+    const int height = client.bottom - client.top;
+    if (width <= 0 || height <= 0) return;
+
+    HDC memoryDc = CreateCompatibleDC(item.hDC);
+    if (!memoryDc) return;
+    HBITMAP bitmap = CreateCompatibleBitmap(item.hDC, width, height);
+    if (!bitmap) {
+        DeleteDC(memoryDc);
+        return;
+    }
+
+    HGDIOBJ oldBitmap = SelectObject(memoryDc, bitmap);
+    DRAWITEMSTRUCT buffered = item;
+    buffered.hDC = memoryDc;
+    OffsetRect(&buffered.rcItem, -client.left, -client.top);
+    DrawOwnerButtonContent(buffered, memoryDc);
+
+    // GDI+ can batch drawing through an HDC. Flush before the single screen blit.
+    GdiFlush();
+    BitBlt(item.hDC, client.left, client.top, width, height, memoryDc, 0, 0, SRCCOPY);
+
+    SelectObject(memoryDc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(memoryDc);
 }
 
 inline bool HandleDrawItem(LPARAM lParam) {

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
+#include <utility>
 
 #include "../shared/runtime_paths.h"
 #include "../shared/pinyin_settings.h"
@@ -591,6 +592,299 @@ inline void StopServiceBestEffort(const std::wstring& installDirectory) {
     Sleep(800);
 }
 
+inline std::wstring TrimProcessText(std::wstring value) {
+    const auto notSpace = [](wchar_t c) {
+        return c != L' ' && c != L'\t' && c != L'\r' && c != L'\n';
+    };
+    const auto first = std::find_if(value.begin(), value.end(), notSpace);
+    if (first == value.end()) return {};
+    const auto last = std::find_if(value.rbegin(), value.rend(), notSpace).base();
+    return std::wstring(first, last);
+}
+
+inline bool IsZeroFileTime(const FILETIME& value) {
+    return value.dwLowDateTime == 0 && value.dwHighDateTime == 0;
+}
+
+enum class ProcessIdentityState { Gone, Alive, Unknown };
+
+// Restart Manager reports a PID and its process creation time. Verifying both
+// closes the PID-reuse window and also filters entries that exited after the
+// last RmGetList call but before the user pressed a button.
+inline ProcessIdentityState QueryProcessIdentity(DWORD processId,
+                                                const FILETIME& expectedStartTime) {
+    if (processId == 0) return ProcessIdentityState::Gone;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                 FALSE, processId);
+    if (!process) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_FOUND) {
+            return ProcessIdentityState::Gone;
+        }
+        return ProcessIdentityState::Unknown;
+    }
+
+    FILETIME creation = {}, exitTime = {}, kernel = {}, user = {};
+    if (!GetProcessTimes(process, &creation, &exitTime, &kernel, &user)) {
+        const DWORD error = GetLastError();
+        CloseHandle(process);
+        if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_FOUND) {
+            return ProcessIdentityState::Gone;
+        }
+        return ProcessIdentityState::Unknown;
+    }
+    if (!IsZeroFileTime(expectedStartTime) &&
+        CompareFileTime(&creation, &expectedStartTime) != 0) {
+        CloseHandle(process);
+        return ProcessIdentityState::Gone;
+    }
+    const DWORD wait = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return wait == WAIT_OBJECT_0 ? ProcessIdentityState::Gone
+                                 : ProcessIdentityState::Alive;
+}
+
+inline std::wstring ExecutableNameForProcess(DWORD processId) {
+    if (processId == 0) return {};
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) return {};
+    std::vector<wchar_t> path(32768);
+    DWORD length = static_cast<DWORD>(path.size());
+    std::wstring result;
+    if (QueryFullProcessImageNameW(process, 0, path.data(), &length)) {
+        result = FileName(std::wstring(path.data(), length));
+    }
+    CloseHandle(process);
+    return result;
+}
+
+// Pure formatting helper used by the occupancy dialog.
+inline std::wstring FormatProcessDisplayName(
+        const std::wstring& appName,
+        const std::wstring& executableName,
+        const std::vector<std::wstring>& serviceNames = {}) {
+    std::wstring friendly = TrimProcessText(appName);
+    const std::wstring executable = FileName(TrimProcessText(executableName));
+
+    // Some RM providers put the image path in strAppName. Do not show the same
+    // executable twice when that path is the only "friendly" value available.
+    if (!friendly.empty() && !executable.empty() &&
+        _wcsicmp(FileName(friendly).c_str(), executable.c_str()) == 0) {
+        friendly = executable;
+    }
+    if (friendly.empty()) friendly = executable;
+    if (friendly.empty()) friendly = L"未知程序";
+
+    std::wstring details;
+    if (!executable.empty() && _wcsicmp(friendly.c_str(), executable.c_str()) != 0) {
+        details = executable;
+    }
+
+    std::set<std::wstring> serviceKeys;
+    std::vector<std::wstring> services;
+    for (const auto& rawService : serviceNames) {
+        const std::wstring service = TrimProcessText(rawService);
+        if (service.empty()) continue;
+        if (serviceKeys.insert(Lower(service)).second) services.push_back(service);
+    }
+    if (!services.empty()) {
+        if (!details.empty()) details += L"；";
+        details += L"服务: ";
+        for (size_t i = 0; i < services.size(); ++i) {
+            if (i != 0) details += L", ";
+            details += services[i];
+        }
+    }
+    return details.empty() ? friendly : friendly + L"（" + details + L"）";
+}
+
+inline std::wstring BuildOccupiedProcessList(
+        const std::vector<RM_PROCESS_INFO>& processes) {
+    struct DisplayGroup {
+        std::wstring key;
+        std::wstring friendlyName;
+        std::wstring executableName;
+        std::set<std::wstring> serviceKeys;
+        std::set<std::wstring> services;
+    };
+
+    std::vector<DisplayGroup> groups;
+    for (const auto& process : processes) {
+        const std::wstring appName = TrimProcessText(process.strAppName);
+        const std::wstring executable =
+            ExecutableNameForProcess(process.Process.dwProcessId);
+        const std::wstring service = TrimProcessText(process.strServiceShortName);
+        const std::wstring rawKey = !executable.empty()
+            ? L"exe:" + Lower(executable)
+            : !appName.empty() ? L"app:" + Lower(FileName(appName))
+                               : L"service:" + Lower(service);
+        const std::wstring key = rawKey.empty() ? L"unknown" : rawKey;
+
+        auto group = std::find_if(groups.begin(), groups.end(),
+            [&](const DisplayGroup& item) {
+                return _wcsicmp(item.key.c_str(), key.c_str()) == 0;
+            });
+        if (group == groups.end()) {
+            DisplayGroup item;
+            item.key = key;
+            item.friendlyName = appName;
+            item.executableName = executable;
+            groups.push_back(std::move(item));
+            group = groups.end() - 1;
+        }
+        if (group->friendlyName.empty() && !appName.empty()) {
+            group->friendlyName = appName;
+        }
+        if (group->executableName.empty() && !executable.empty()) {
+            group->executableName = executable;
+        }
+        if (!service.empty() &&
+            group->serviceKeys.insert(Lower(service)).second) {
+            group->services.insert(service);
+        }
+    }
+
+    std::wstring list;
+    for (const auto& group : groups) {
+        const std::vector<std::wstring> services(
+            group.services.begin(), group.services.end());
+        list += L"• " + FormatProcessDisplayName(
+            group.friendlyName, group.executableName, services) + L"\n";
+    }
+    return list;
+}
+
+struct ProcessTerminationResult {
+    size_t terminated = 0;
+    size_t alreadyExited = 0;
+    size_t failed = 0;
+};
+
+enum class ProcessTerminationOutcome { Terminated, AlreadyExited, Failed };
+
+inline ProcessTerminationOutcome TerminateRestartManagerProcess(
+        const RM_PROCESS_INFO& processInfo) {
+    const DWORD processId = processInfo.Process.dwProcessId;
+    if (processId == 0 || processId == GetCurrentProcessId()) {
+        return ProcessTerminationOutcome::AlreadyExited;
+    }
+
+    HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION |
+                                 SYNCHRONIZE, FALSE, processId);
+    if (!process) {
+        return QueryProcessIdentity(processId, processInfo.Process.ProcessStartTime) ==
+                       ProcessIdentityState::Gone
+            ? ProcessTerminationOutcome::AlreadyExited
+            : ProcessTerminationOutcome::Failed;
+    }
+
+    FILETIME creation = {}, exitTime = {}, kernel = {}, user = {};
+    if (!GetProcessTimes(process, &creation, &exitTime, &kernel, &user)) {
+        const DWORD error = GetLastError();
+        CloseHandle(process);
+        return error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_FOUND
+            ? ProcessTerminationOutcome::AlreadyExited
+            : ProcessTerminationOutcome::Failed;
+    }
+    if (!IsZeroFileTime(processInfo.Process.ProcessStartTime) &&
+        CompareFileTime(&creation, &processInfo.Process.ProcessStartTime) != 0) {
+        CloseHandle(process);
+        return ProcessTerminationOutcome::AlreadyExited;
+    }
+    if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+        CloseHandle(process);
+        return ProcessTerminationOutcome::AlreadyExited;
+    }
+
+    const BOOL requested = TerminateProcess(process, 1);
+    const DWORD wait = WaitForSingleObject(process, requested ? 5000 : 500);
+    CloseHandle(process);
+    if (wait == WAIT_OBJECT_0) {
+        return requested ? ProcessTerminationOutcome::Terminated
+                         : ProcessTerminationOutcome::AlreadyExited;
+    }
+    return ProcessTerminationOutcome::Failed;
+}
+
+inline ProcessTerminationResult ForceTerminateOccupiedProcesses(
+        const std::vector<RM_PROCESS_INFO>& processes) {
+    ProcessTerminationResult result;
+    for (const auto& process : processes) {
+        switch (TerminateRestartManagerProcess(process)) {
+        case ProcessTerminationOutcome::Terminated:
+            ++result.terminated;
+            break;
+        case ProcessTerminationOutcome::AlreadyExited:
+            ++result.alreadyExited;
+            break;
+        case ProcessTerminationOutcome::Failed:
+            ++result.failed;
+            break;
+        }
+    }
+    return result;
+}
+
+inline std::wstring BuildForceEndFailureNotice(
+        const ProcessTerminationResult& result) {
+    if (result.failed == 0) return {};
+    std::wstring notice = result.terminated > 0
+        ? L"部分占用进程未能强制结束。"
+        : L"占用进程未能强制结束。";
+    notice += L"\n有 " + std::to_wstring(result.failed) +
+              L" 个占用进程仍未能结束，正在重新检查当前占用。\n\n";
+    return notice;
+}
+
+inline bool OpenRestartManagerSession(const std::vector<std::wstring>& files,
+                                      DWORD* session) {
+    *session = 0;
+    wchar_t key[CCH_RM_SESSION_KEY + 1] = {};
+    DWORD newSession = 0;
+    if (RmStartSession(&newSession, 0, key) != ERROR_SUCCESS) return false;
+
+    std::vector<LPCWSTR> paths;
+    paths.reserve(files.size());
+    for (const auto& file : files) paths.push_back(file.c_str());
+    if (RmRegisterResources(newSession, static_cast<UINT>(paths.size()), paths.data(),
+                            0, nullptr, 0, nullptr) != ERROR_SUCCESS) {
+        RmEndSession(newSession);
+        return false;
+    }
+    *session = newSession;
+    return true;
+}
+
+inline void CloseRestartManagerSession(DWORD& session) {
+    if (session != 0) {
+        RmEndSession(session);
+        session = 0;
+    }
+}
+
+inline bool QueryRestartManagerProcesses(DWORD session,
+                                         std::vector<RM_PROCESS_INFO>* processes) {
+    processes->clear();
+    for (;;) {
+        UINT needed = 0;
+        UINT count = 0;
+        DWORD reason = 0;
+        DWORD result = RmGetList(session, &needed, &count, nullptr, &reason);
+        if (result == ERROR_SUCCESS && needed == 0) return true;
+        if (result != ERROR_MORE_DATA && result != ERROR_SUCCESS) return false;
+        if (needed == 0) return true;
+
+        std::vector<RM_PROCESS_INFO> buffer(needed);
+        count = needed;
+        result = RmGetList(session, &needed, &count, buffer.data(), &reason);
+        if (result == ERROR_MORE_DATA) continue;
+        if (result != ERROR_SUCCESS) return false;
+        buffer.resize(count);
+        *processes = std::move(buffer);
+        return true;
+    }
+}
+
 class RestartManagerSession {
 public:
     RestartManagerSession() = default;
@@ -599,21 +893,17 @@ public:
     RestartManagerSession& operator=(const RestartManagerSession&) = delete;
 
     bool Open(const std::vector<std::wstring>& files) {
-        std::vector<std::wstring> existing;
-        for (const auto& file : files) if (FileExists(file)) existing.push_back(file);
-        if (existing.empty()) return true;
-        registeredFiles_ = existing;
-        wchar_t key[CCH_RM_SESSION_KEY + 1] = {};
-        if (RmStartSession(&session_, 0, key) != ERROR_SUCCESS) return false;
-        active_ = true;
-        std::vector<LPCWSTR> paths;
-        paths.reserve(existing.size());
-        for (const auto& file : existing) paths.push_back(file.c_str());
-        if (RmRegisterResources(session_, (UINT)paths.size(), paths.data(),
-                0, nullptr, 0, nullptr) != ERROR_SUCCESS) {
-            End();
-            return false;
+        registeredFiles_.clear();
+        for (const auto& file : files) {
+            if (FileExists(file)) registeredFiles_.push_back(file);
         }
+        if (registeredFiles_.empty()) return true;
+
+        // Validate that Restart Manager is available up front, but do not keep
+        // this session for occupancy checks. Every check below uses a new one.
+        DWORD probe = 0;
+        if (!OpenRestartManagerSession(registeredFiles_, &probe)) return false;
+        CloseRestartManagerSession(probe);
         return true;
     }
 
@@ -621,46 +911,43 @@ public:
 
     Resolution Resolve(HWND owner, const wchar_t* actionName = L"安装",
                        bool uninstallMode = false) {
-        if (!active_) return Resolution::Proceed;
+        if (registeredFiles_.empty()) return Resolution::Proceed;
+
+        std::wstring forceFailureNotice;
         for (;;) {
-            UINT needed = 0, count = 0;
-            DWORD reason = 0;
-            DWORD result = RmGetList(session_, &needed, &count, nullptr, &reason);
-            if (result == ERROR_SUCCESS && needed == 0) return Resolution::Proceed;
-            if (result != ERROR_MORE_DATA && result != ERROR_SUCCESS) return Resolution::Failed;
-            if (needed == 0) return Resolution::Proceed;
-            std::vector<RM_PROCESS_INFO> processes(needed);
-            count = needed;
-            result = RmGetList(session_, &needed, &count, processes.data(), &reason);
-            if (result != ERROR_SUCCESS) return Resolution::Failed;
-            if (count == 0) return Resolution::Proceed;
+            DWORD session = 0;
+            std::vector<RM_PROCESS_INFO> processes;
+            if (!OpenRestartManagerSession(registeredFiles_, &session) ||
+                !QueryRestartManagerProcesses(session, &processes)) {
+                CloseRestartManagerSession(session);
+                return Resolution::Failed;
+            }
 
             std::vector<RM_PROCESS_INFO> relevant;
-            for (UINT i = 0; i < count; ++i) {
+            for (const auto& process : processes) {
                 // The running uninstaller always owns its own executable. It must
                 // never block the UI; its file is scheduled for reboot cleanup by
                 // the normal delete fallback after this process exits.
                 if (uninstallMode &&
-                    processes[i].Process.dwProcessId == GetCurrentProcessId()) {
+                    process.Process.dwProcessId == GetCurrentProcessId()) {
                     continue;
                 }
-                relevant.push_back(processes[i]);
-            }
-            if (relevant.empty()) return Resolution::Proceed;
-
-            std::wstring list;
-            std::set<std::wstring> unique;
-            for (const auto& process : relevant) {
-                std::wstring name = process.strAppName;
-                if (name.empty()) name = L"未知程序";
-                if (process.strServiceShortName[0]) {
-                    name += L" (服务: ";
-                    name += process.strServiceShortName;
-                    name += L")";
+                // RmGetList can contain a process that has exited since the call.
+                // Skip only entries whose PID and creation time prove they are
+                // gone; access-denied entries remain visible rather than clearing
+                // the lock warning incorrectly.
+                if (QueryProcessIdentity(process.Process.dwProcessId,
+                        process.Process.ProcessStartTime) == ProcessIdentityState::Gone) {
+                    continue;
                 }
-                if (unique.insert(Lower(name)).second) list += L"• " + name + L"\n";
+                relevant.push_back(process);
+            }
+            if (relevant.empty()) {
+                CloseRestartManagerSession(session);
+                return Resolution::Proceed;
             }
 
+            const std::wstring list = BuildOccupiedProcessList(relevant);
             TASKDIALOG_BUTTON installButtons[] = {
                 { 1001, L"重试" },
                 { 1002, L"强制结束" }
@@ -672,6 +959,10 @@ public:
             };
             std::wstring content =
                 L"以下程序正在使用极简拼音输入法：\n\n" + list;
+            if (!forceFailureNotice.empty()) {
+                content = forceFailureNotice + content;
+                forceFailureNotice.clear();
+            }
             if (uninstallMode) {
                 content +=
                     L"\n重试：不关闭进程、不删除任何文件，只重新检查占用。\n"
@@ -684,7 +975,8 @@ public:
                     L"强制结束：立即强制终止这些程序，未保存的数据可能丢失。\n"
                     L"取消：退出安装。";
             }
-            const std::wstring windowTitle = std::wstring(L"极简拼音输入法") + actionName + L"程序";
+            const std::wstring windowTitle =
+                std::wstring(L"极简拼音输入法") + actionName + L"程序";
             TASKDIALOGCONFIG config = {};
             config.cbSize = sizeof(config);
             config.hwndParent = owner;
@@ -700,59 +992,58 @@ public:
             config.nDefaultButton = 1001;
             int selected = IDCANCEL;
             if (FAILED(TaskDialogIndirect(&config, &selected, nullptr, nullptr))) {
+                CloseRestartManagerSession(session);
                 MessageBoxW(owner, L"无法显示文件占用提示。请取消本次操作后重试。",
                             L"极简拼音输入法", MB_OK | MB_ICONERROR);
                 return Resolution::Failed;
             }
-            if (selected == IDCANCEL) return Resolution::Cancelled;
+            if (selected == IDCANCEL) {
+                CloseRestartManagerSession(session);
+                return Resolution::Cancelled;
+            }
             if (selected == 1003 && uninstallMode) {
+                CloseRestartManagerSession(session);
                 return Resolution::RebootCleanup;
             }
             if (selected == 1001) {
-                if (!uninstallMode && RmShutdown(session_, 0, nullptr) == ERROR_SUCCESS) {
-                    restartApplications_ = true;
-                    Sleep(1000);
+                bool shutdownSucceeded = false;
+                if (!uninstallMode) {
+                    // Keep the session that actually shut down the applications:
+                    // RmRestart must use that same session later. The next check
+                    // still starts an independent, fresh RM session.
+                    if (RmShutdown(session, 0, nullptr) == ERROR_SUCCESS) {
+                        restartSessions_.push_back(session);
+                        session = 0;
+                        shutdownSucceeded = true;
+                    }
                 }
+                CloseRestartManagerSession(session);
+                Sleep(shutdownSucceeded ? 1000 : 200);
                 continue;
             }
 
             if (selected == 1002) {
-                bool terminatedAny = false;
-                bool failedAny = false;
-                for (const auto& processInfo : relevant) {
-                    const DWORD processId = processInfo.Process.dwProcessId;
-                    if (processId == 0 || processId == GetCurrentProcessId()) continue;
-                    HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE,
-                                                 FALSE, processId);
-                    if (!process) {
-                        failedAny = true;
-                        continue;
-                    }
-                    if (TerminateProcess(process, 1)) {
-                        terminatedAny = true;
-                        WaitForSingleObject(process, 5000);
-                    } else {
-                        failedAny = true;
-                    }
-                    CloseHandle(process);
-                }
-                if (terminatedAny || failedAny) Sleep(700);
-                if (!terminatedAny && failedAny) {
-                    MessageBoxW(owner,
-                        L"无法强制结束占用文件的程序。\r\n\r\n"
-                        L"请在任务管理器中手动结束后重试。",
-                        L"极简拼音输入法强制结束失败", MB_OK | MB_ICONWARNING);
-                }
+                CloseRestartManagerSession(session);
+                const ProcessTerminationResult termination =
+                    ForceTerminateOccupiedProcesses(relevant);
+                forceFailureNotice = BuildForceEndFailureNotice(termination);
+                // Do not report a failure from the old snapshot. The next loop
+                // opens a fresh session and reports only locks that still exist.
+                Sleep(termination.terminated > 0 ? 500 : 200);
                 continue;
             }
+
+            CloseRestartManagerSession(session);
+            return Resolution::Failed;
         }
     }
 
     void RestartApplications() {
-        if (active_ && restartApplications_ && !restarted_) {
-            RmRestart(session_, 0, nullptr);
-            restarted_ = true;
+        if (restarted_) return;
+        for (DWORD session : restartSessions_) {
+            RmRestart(session, 0, nullptr);
         }
+        restarted_ = true;
     }
 
     bool ScheduleRegisteredResourcesForReboot() {
@@ -767,20 +1058,18 @@ public:
     }
 
     void End() {
-        if (active_) {
-            RmEndSession(session_);
-            active_ = false;
+        for (DWORD& session : restartSessions_) {
+            CloseRestartManagerSession(session);
         }
+        restartSessions_.clear();
+        restarted_ = true;
     }
 
 private:
-    DWORD session_ = 0;
-    bool active_ = false;
-    bool restartApplications_ = false;
+    std::vector<DWORD> restartSessions_;
     bool restarted_ = false;
     std::vector<std::wstring> registeredFiles_;
 };
-
 inline bool ScheduleDeleteOnReboot(const std::wstring& path) {
     return MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT) != FALSE;
 }
@@ -810,11 +1099,19 @@ inline bool CopyFileWithRebootFallback(const std::wstring& source,
     return true;
 }
 
-inline size_t DeleteTreeWithRebootFallback(const std::wstring& directory,
-                                           bool& rebootRequired,
-                                           size_t* failed = nullptr) {
+inline bool DirectoryScheduleFailureIsFatal(bool hasPendingDescendant) {
+    return !hasPendingDescendant;
+}
+
+inline size_t DeleteTreeWithRebootFallbackImpl(const std::wstring& directory,
+                                               bool& rebootRequired,
+                                               size_t* failed,
+                                               bool* hasPendingDeletion) {
     size_t pending = 0;
+    bool pendingDescendant = false;
+    if (hasPendingDeletion) *hasPendingDeletion = false;
     if (!DirectoryExists(directory)) return pending;
+
     WIN32_FIND_DATAW data = {};
     HANDLE find = FindFirstFileW(pinyin_paths::JoinPath(directory, L"*").c_str(), &data);
     if (find != INVALID_HANDLE_VALUE) {
@@ -832,7 +1129,10 @@ inline size_t DeleteTreeWithRebootFallback(const std::wstring& directory,
                         }
                     }
                 } else {
-                    pending += DeleteTreeWithRebootFallback(child, rebootRequired, failed);
+                    bool childPending = false;
+                    pending += DeleteTreeWithRebootFallbackImpl(
+                        child, rebootRequired, failed, &childPending);
+                    pendingDescendant = pendingDescendant || childPending;
                 }
             } else {
                 SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
@@ -848,17 +1148,36 @@ inline size_t DeleteTreeWithRebootFallback(const std::wstring& directory,
         } while (FindNextFileW(find, &data));
         FindClose(find);
     }
+
+    // Any scheduled child deletion makes the parent transiently non-empty.
+    // It is already enough to require a reboot; do not turn an expected parent
+    // RemoveDirectory/schedule failure into a second, false error.
+    pendingDescendant = pendingDescendant || pending > 0;
     if (!RemoveDirectoryW(directory.c_str())) {
         if (ScheduleDeleteOnReboot(directory)) {
             ++pending;
             rebootRequired = true;
-        } else if (failed) {
-            ++*failed;
+        } else if (DirectoryScheduleFailureIsFatal(pendingDescendant)) {
+            // A parent can be non-empty solely because a child file/directory
+            // was already scheduled for reboot deletion. That is not a cleanup
+            // failure; scheduling the still-non-empty parent may legitimately
+            // fail, and Windows will remove the child first at reboot. If the
+            // parent schedule is rejected, an empty directory can remain after
+            // reboot; do not turn that residue into a false uninstall failure.
+            if (failed) ++*failed;
         }
     }
+    if (hasPendingDeletion) *hasPendingDeletion = pending > 0;
     return pending;
 }
 
+inline size_t DeleteTreeWithRebootFallback(const std::wstring& directory,
+                                           bool& rebootRequired,
+                                           size_t* failed = nullptr) {
+    bool hasPendingDeletion = false;
+    return DeleteTreeWithRebootFallbackImpl(
+        directory, rebootRequired, failed, &hasPendingDeletion);
+}
 inline bool PathIsSafeRelative(const std::string& utf8Path) {
     if (utf8Path.empty() || utf8Path[0] == '/' || utf8Path[0] == '\\') return false;
     if (utf8Path.find(':') != std::string::npos || utf8Path.find('\0') != std::string::npos)
