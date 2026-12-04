@@ -93,43 +93,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "installer.exe payload verification failed" }
           & $setup --verify-payload
           if ($LASTEXITCODE -ne 0) { throw "setup payload verification failed" }
-          Copy-Item $installer "installer.exe"
           Copy-Item $setup "PinyinIME-Setup-$version.exe"
-
-      - name: Create portable ZIP
-        shell: pwsh
-        run: |
-          $version = '${{ steps.version.outputs.value }}'
-          $stagingRoot = "staging\PinyinIME-$version-portable"
-          $staging = "$stagingRoot\PinyinIME"
-          New-Item -ItemType Directory -Force -Path $staging | Out-Null
-
-          Copy-Item build\Release\PinyinIME.exe -Destination $staging\
-          Copy-Item build\Release\PinyinIMETSF.dll -Destination $staging\
-          Copy-Item build\Release\PinyinIMEDictService.exe -Destination $staging\
-          Copy-Item build\Release\dict_compiler.exe -Destination $staging\
-          Copy-Item build\Release\uninstaller.exe -Destination $staging\
-          Copy-Item build\Release\cn_dicts -Destination "$staging\cn_dicts" -Recurse
-          Copy-Item LICENSE -Destination $staging\
-
-          Write-Host "=== Portable files ==="
-          Get-ChildItem $staging -Recurse | ForEach-Object {
-            $sizeKB = if ($_.Length) { [math]::Round($_.Length / 1KB, 1) } else { 0 }
-            Write-Host "  $($_.FullName.Replace($pwd.Path + '\', '')) ($sizeKB KB)"
-          }
-
-          $zip = "PinyinIME-$version-portable.zip"
-          Compress-Archive -Path "$stagingRoot\*" -DestinationPath $zip -Force
-          Write-Host "Portable ZIP created: $zip"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: PinyinIME-${{ steps.version.outputs.value }}-windows-x64
-          path: |
-            installer.exe
-            PinyinIME-Setup-${{ steps.version.outputs.value }}.exe
-            PinyinIME-${{ steps.version.outputs.value }}-portable.zip
+          path: PinyinIME-Setup-${{ steps.version.outputs.value }}.exe
           retention-days: 30
 
       - name: Create draft release
@@ -137,9 +107,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          files: |
-            PinyinIME-Setup-${{ steps.version.outputs.value }}.exe
-            PinyinIME-${{ steps.version.outputs.value }}-portable.zip
+          files: PinyinIME-Setup-${{ steps.version.outputs.value }}.exe
           body: |
             ## PinyinIME ${{ github.ref_name }}
 
@@ -152,9 +120,6 @@ jobs:
             4. 通过 **Win+Space** 切换到 PinyinIME
 
             覆盖升级会保留 `settings.json` 和 `user.dict`。程序会出现在“应用和功能”中，可通过随安装部署的 `uninstaller.exe` 完整卸载。
-
-            ### 绿色版
-            `PinyinIME-${{ steps.version.outputs.value }}-portable.zip` 继续提供免安装文件。运行时写入仍统一保存到 `%ProgramData%\PinyinIME`。
 
             ### 卸载
             - 在 Windows“应用和功能”中卸载 PinyinIME

@@ -17,6 +17,8 @@
 ## 使用实录
 
 ![webp](https://raw.githubusercontent.com/whyb/PinYinIME/main/imgs/video.webp)
+![settings](https://raw.githubusercontent.com/whyb/PinYinIME/main/imgs/settings.webp)
+
 
 ## 特性
 
