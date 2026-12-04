@@ -171,6 +171,16 @@ public:
     STDMETHODIMP DoEditSession(TfEditCookie ec) override;
 };
 
+// ==================== Shift 中英文切换状态机 ====================
+struct ShiftToggleState
+{
+    bool shiftDown = false;
+    bool modifierUsed = false;
+    DWORD shiftDownTick = 0;
+    DWORD firstModifiedKey = 0;
+    DWORD shiftKey = 0;
+};
+
 // ==================== 主文本服务类 ====================
 class CPinyinTextService : public ITfTextInputProcessorEx,
                            public ITfKeyEventSink,
@@ -195,8 +205,9 @@ private:
     CandidateWindow m_candidateWin;
     PinyinSettings m_settings;
     ULONG_PTR m_gdiplusToken;
-    bool m_chineseMode;
-    bool m_shiftAlone = false; // Shift pressed without any other key in between
+    // TSF Compartment 是唯一真实状态源；此字段只保存同步后的本地缓存。
+    bool m_chineseModeCache;
+    ShiftToggleState m_shiftToggle;
 
     // 组合 (Composition) 状态
     enum PendingAction { ACT_NONE, ACT_START, ACT_UPDATE, ACT_COMMIT, ACT_CANCEL };
@@ -247,7 +258,10 @@ public:
     // 组合管理
     void startComposition(ITfContext* pContext, TfEditCookie ec);
     void updateComposition(ITfContext* pContext, TfEditCookie ec);
-    void commitComposition(const std::wstring& text);
+    bool commitComposition(const std::wstring& text, bool synchronous = false);
+    bool commitRawInputBuffer();
+    void handleShiftKeyDown(DWORD vk, LPARAM lParam);
+    void handleShiftKeyUp();
     void cancelComposition();
 
     // 辅助
@@ -255,20 +269,16 @@ public:
     void showCandidateWindow();
     void hideCandidateWindow();
     void handleKeyCommit(int candidateIndex);
-    bool shouldHandleDoublePinyinSemicolon() const;
+    bool shouldHandleDoublePinyinSemicolon();
 
-    // Check if a key event matches the configured toggle hotkey
-    bool isToggleHotkey(DWORD vk, bool ctrl, bool alt, bool win) const {
-        DWORD mod = m_settings.toggleModifier;
-        DWORD key = m_settings.toggleHotkey;
-        if ((ctrl && mod != VK_CONTROL) || (!ctrl && mod == VK_CONTROL)) return false;
-        if ((alt  && mod != VK_MENU)    || (!alt  && mod == VK_MENU))    return false;
-        if (win) return false;
-        // Accept VK_SHIFT, VK_LSHIFT, VK_RSHIFT interchangeably
-        if (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT)
-            return (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT);
-        return vk == key;
-    }
+    // TSF 中英文状态: GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION
+    bool isChineseMode();
+    bool readChineseModeFromCompartment(bool* chineseMode) const;
+    HRESULT writeChineseModeToCompartment(bool chineseMode);
+    HRESULT setChineseMode(bool chineseMode);
+    bool syncChineseModeFromCompartment(bool applyTransition);
+    void applyChineseModeTransition(bool chineseMode);
+    void initializeConversionCompartment();
 };
 
 // QueryInterface 实现在 text_service.cpp (需要完整类型)

@@ -60,7 +60,7 @@ CPinyinTextService::CPinyinTextService()
     : m_cRef(1), m_pThreadMgr(nullptr), m_clientId(0), m_activateFlags(0),
       m_dwKeyEventCookie(0), m_dwCompositionCookie(0), m_dwDisplayAttrCookie(0),
       m_dwCompartmentKeyboardCookie(0), m_dwCompartmentConversionCookie(0),
-      m_gdiplusToken(0), m_chineseMode(true), m_shiftAlone(false),
+      m_gdiplusToken(0), m_chineseModeCache(true), m_shiftToggle(),
       m_pendingAction(ACT_NONE), m_pComposition(nullptr), m_bComposing(false),
       m_pendingStripQuote(false)
 {
@@ -171,6 +171,9 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
         pCompMgr->Release();
     }
 
+    // 以 TSF Compartment 为唯一真实状态源，初始化本地缓存。
+    initializeConversionCompartment();
+
     // ── 3. 注册 DisplayAttributeProvider (组合文本显示属性) ──
     ITfSourceSingle* pSourceSingle = nullptr;
     if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfSourceSingle, (void**)&pSourceSingle))) {
@@ -224,6 +227,7 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
     }
     m_dwCompartmentKeyboardCookie = 0;
     m_dwCompartmentConversionCookie = 0;
+    m_shiftToggle = ShiftToggleState{};
 
     // ── 3. 注销 DisplayAttributeProvider ──
     if (m_pThreadMgr && m_dwDisplayAttrCookie) {
@@ -256,21 +260,82 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
 }
 
 // ==================== ITfKeyEventSink (从 keyboardProc 移植) ====================
-STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
+void CPinyinTextService::handleShiftKeyDown(DWORD vk, LPARAM /*lParam*/) {
+    if (!m_shiftToggle.shiftDown) {
+        m_shiftToggle.shiftDown = true;
+        m_shiftToggle.modifierUsed =
+            (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+        m_shiftToggle.shiftDownTick = GetTickCount();
+        m_shiftToggle.firstModifiedKey = 0;
+        m_shiftToggle.shiftKey = vk;
+    } else if (m_shiftToggle.shiftKey == 0) {
+        m_shiftToggle.shiftKey = vk;
+    } else if (m_shiftToggle.shiftKey != vk &&
+               m_shiftToggle.shiftKey != VK_SHIFT && vk != VK_SHIFT) {
+        // 双 Shift 组成组合键，不允许 Shift Up 时误切换模式。
+        m_shiftToggle.modifierUsed = true;
+    }
+}
+
+void CPinyinTextService::handleShiftKeyUp() {
+    if (!m_shiftToggle.shiftDown) return;
+
+    const bool shouldToggle = !m_shiftToggle.modifierUsed;
+    m_shiftToggle = ShiftToggleState{};
+    if (!shouldToggle) return;
+
+    const bool chineseMode = isChineseMode();
+    if (commitRawInputBuffer()) {
+        setChineseMode(!chineseMode);
+    }
+}
+
+STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     *pfEaten = FALSE;
 
     DWORD vk = (DWORD)wParam;
+    const bool isShiftKey = vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
+    if (isShiftKey) {
+        handleShiftKeyDown(vk, lParam);
+        return S_OK;
+    }
+
+    const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    if (shiftDown || m_shiftToggle.shiftDown) {
+        if (!m_shiftToggle.shiftDown) {
+            m_shiftToggle.shiftDown = true;
+            m_shiftToggle.modifierUsed = false;
+            m_shiftToggle.shiftDownTick = GetTickCount();
+            m_shiftToggle.firstModifiedKey = 0;
+            m_shiftToggle.shiftKey = 0;
+        }
+        m_shiftToggle.modifierUsed = true;
+        if (m_shiftToggle.firstModifiedKey == 0) {
+            if (commitRawInputBuffer()) {
+                m_shiftToggle.firstModifiedKey = vk;
+            } else {
+                // 同步提交失败时禁止该键先落屏，避免产生 A + nihao 的错误顺序。
+                *pfEaten = TRUE;
+            }
+        }
+        // 提交成功后当前按键继续交给系统。
+        return S_OK;
+    }
+
     bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     bool altDown  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
     bool winDown  = (GetAsyncKeyState(VK_LWIN)    & 0x8000) != 0
                  || (GetAsyncKeyState(VK_RWIN)    & 0x8000) != 0;
 
     // 中文模式下, 以下按键需要 IME 处理:
-    if (m_chineseMode && !ctrlDown && !altDown && !winDown) {
+    if (isChineseMode() && !ctrlDown && !altDown && !winDown) {
         // 字母键 A-Z (拼音输入)
         if (vk >= 'A' && vk <= 'Z') {
             bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
-            if (!capsLock) {
+            if (!capsLock && !shiftDown) {
                 *pfEaten = TRUE;
                 return S_OK;
             }
@@ -363,56 +428,29 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
                 return S_OK;
             }
             // Shift+数字键 → 全角标点 )!@#$%^&*(
-            bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
             if (shiftDown && vk >= '0' && vk <= '9') {
                 *pfEaten = TRUE;
                 return S_OK;
             }
         }
     }
-    // 始终监听中英文切换热键 (不受中文模式限制)
-    // Plain Shift is NOT eaten here — it must pass through so Shift+key
-    // combinations (e.g. Shift+? → ？) work correctly. The mode toggle
-    // for plain Shift happens in OnKeyUp instead.
-    if (isToggleHotkey(vk, ctrlDown, altDown, winDown)) {
-        bool isPlainShift = !ctrlDown && !altDown && !winDown
-            && (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT);
-        if (!isPlainShift) {
-            *pfEaten = TRUE;
-        }
-    }
 
     return S_OK;
 }
-STDMETHODIMP CPinyinTextService::OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* pfEaten) {
+STDMETHODIMP CPinyinTextService::OnTestKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
     *pfEaten = FALSE;
+    const DWORD vk = (DWORD)wParam;
+    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
+        handleShiftKeyUp();
+    }
     return S_OK;
 }
 STDMETHODIMP CPinyinTextService::OnKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
-    DWORD vk = (DWORD)wParam;
-    // Toggle Chinese mode on plain Shift release — but only if no other
-    // key was pressed while Shift was held (otherwise it was a Shift+key
-    // combination, which should NOT toggle the mode).
-    if ((vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) && m_shiftAlone) {
-        bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-        bool altDown  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
-        if (!ctrlDown && !altDown) {
-            if (m_chineseMode && !m_engine.m_buffer.empty()) {
-                std::string rawText = m_engine.m_buffer;
-                rawText.erase(std::remove(rawText.begin(), rawText.end(), '\''), rawText.end());
-                m_engine.clear();
-                hideCandidateWindow();
-                commitComposition(utf8ToWide(rawText));
-            }
-            m_chineseMode = !m_chineseMode;
-            if (!m_chineseMode) {
-                m_engine.clear();
-                hideCandidateWindow();
-            }
-            *pfEaten = TRUE;
-        }
+    *pfEaten = FALSE;
+    const DWORD vk = (DWORD)wParam;
+    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
+        handleShiftKeyUp();
     }
-    m_shiftAlone = false;
     return S_OK;
 }
 
@@ -420,55 +458,49 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     DWORD vk = (DWORD)wParam;
     *pfEaten = FALSE;
 
+    const bool isShiftKey = vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
+    if (isShiftKey) {
+        handleShiftKeyDown(vk, lParam);
+        return S_OK;
+    }
+
+    if (!m_shiftToggle.shiftDown &&
+        (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) {
+        m_shiftToggle.shiftDown = true;
+        m_shiftToggle.modifierUsed = false;
+        m_shiftToggle.shiftDownTick = GetTickCount();
+        m_shiftToggle.firstModifiedKey = 0;
+        m_shiftToggle.shiftKey = 0;
+    }
+
+    // Shift+任意非 Shift 键：先提交原始输入，再把该键完整交给系统。
+    if (m_shiftToggle.shiftDown) {
+        m_shiftToggle.modifierUsed = true;
+        if (m_shiftToggle.firstModifiedKey == 0) {
+            if (commitRawInputBuffer()) {
+                m_shiftToggle.firstModifiedKey = vk;
+            } else {
+                *pfEaten = TRUE;
+                return S_OK;
+            }
+        }
+        return S_OK;
+    }
+
     // 读取修饰键状态
     bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     bool altDown  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
     bool winDown  = (GetAsyncKeyState(VK_LWIN)    & 0x8000) != 0
                  || (GetAsyncKeyState(VK_RWIN)    & 0x8000) != 0;
 
-    // ── 切换中/英文模式 (使用配置的热键) ──
-    if (isToggleHotkey(vk, ctrlDown, altDown, winDown)) {
-        bool isPlainShift = !ctrlDown && !altDown && !winDown
-            && (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT);
-        if (isPlainShift) {
-            // Plain Shift: don't toggle yet — wait for OnKeyUp.
-            // If another key is pressed before Shift is released,
-            // m_shiftAlone gets cleared and the toggle is cancelled.
-            m_shiftAlone = true;
-            return S_OK;
-        } else {
-            // Ctrl+Shift, Alt+Shift, Ctrl+Space: toggle immediately
-            if (m_chineseMode && !m_engine.m_buffer.empty()) {
-                std::string rawText = m_engine.m_buffer;
-                rawText.erase(std::remove(rawText.begin(), rawText.end(), '\''), rawText.end());
-                m_engine.clear();
-                hideCandidateWindow();
-                commitComposition(utf8ToWide(rawText));
-            }
-            m_chineseMode = !m_chineseMode;
-            if (!m_chineseMode) {
-                m_engine.clear();
-                hideCandidateWindow();
-            }
-            *pfEaten = TRUE;
-            return S_OK;
-        }
-    }
-
-    // Any non-Shift key cancels the "Shift alone" flag
-    if (vk != VK_SHIFT && vk != VK_LSHIFT && vk != VK_RSHIFT) {
-        m_shiftAlone = false;
-    }
-
     // 透传含 Ctrl/Win/Alt 的组合键
     if (ctrlDown || winDown || altDown) {
         return S_OK;
     }
 
-    if (!m_chineseMode) {
+    if (!isChineseMode()) {
         return S_OK;  // 英文模式: 全部放行
     }
-
     // ── Enter: 剥离 ' 后提交拼音 ──
     if (vk == VK_RETURN && !m_engine.m_buffer.empty()) {
         std::string rawText = m_engine.m_buffer;
@@ -711,10 +743,10 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     }
 
     // ── 中文标点符号: 仅在中文模式下生效 ──
-    // m_chineseMode ⊂ chinesePunctuation: 两者同时为 true 才转换全角标点
+    // 中文状态与 chinesePunctuation 同时为 true 才转换全角标点
     // If the candidate window is open, commit the selected candidate first,
     // then append the punctuation (e.g. "nihao" + ";" → "你好；").
-    if (m_chineseMode && m_settings.chinesePunctuation) {
+    if (isChineseMode() && m_settings.chinesePunctuation) {
         bool shiftDown2 = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
         const wchar_t* full = getFullWidthPunct(vk, shiftDown2);
         if (full) {
@@ -739,8 +771,9 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
 
         if (capsLock) return S_OK;  // Caps Lock: 放行英文
+        if (shiftDown) return S_OK;  // Shift+字母是组合键，交给应用输出大写字母
 
-        char c = shiftDown ? (char)vk : (char)(vk + 32);
+        char c = (char)(vk + 32);
         m_engine.addChar(c);
         showCandidateWindow();
 
@@ -787,8 +820,12 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
 
 // ITfKeyEventSink::OnSetFocus — 焦点丢失时清理候选窗口
 STDMETHODIMP CPinyinTextService::OnSetFocus(BOOL fForeground) {
-    if (!fForeground) {
+    if (fForeground) {
+        // 焦点恢复时从 TSF 重新同步，避免使用陈旧的本地缓存。
+        syncChineseModeFromCompartment(true);
+    } else {
         // 失去焦点: 取消组合 + 隐藏候选窗口 + 清除位置缓存
+        m_shiftToggle = ShiftToggleState{};
         if (!m_engine.m_buffer.empty()) {
             m_engine.clear();
         }
@@ -810,6 +847,8 @@ STDMETHODIMP CPinyinTextService::OnCompositionTerminated(TfEditCookie, ITfCompos
         m_bComposing = false;
         m_candidateWin.m_hasTsfCaretPos = false;
         m_candidateWin.m_hasPreCompCaretPos = false;
+        m_engine.clear();
+        hideCandidateWindow();
     }
     return S_OK;
 }
@@ -836,8 +875,152 @@ STDMETHODIMP CPinyinTextService::GetDisplayAttributeInfo(REFGUID guidInfo,
     return E_FAIL;
 }
 
+// ==================== TSF Conversion Compartment ====================
+bool CPinyinTextService::readChineseModeFromCompartment(bool* chineseMode) const {
+    if (!chineseMode || !m_pThreadMgr) return false;
+    *chineseMode = false;
+
+    ITfCompartmentMgr* pCompMgr = nullptr;
+    if (FAILED(m_pThreadMgr->QueryInterface(IID_ITfCompartmentMgr, (void**)&pCompMgr)) || !pCompMgr) {
+        return false;
+    }
+
+    ITfCompartment* pComp = nullptr;
+    HRESULT hr = pCompMgr->GetCompartment(
+        GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, &pComp);
+    pCompMgr->Release();
+    if (FAILED(hr) || !pComp) {
+        return false;
+    }
+
+    VARIANT value;
+    VariantInit(&value);
+    hr = pComp->GetValue(&value);
+    if (SUCCEEDED(hr) && value.vt == VT_I4) {
+        *chineseMode = (value.lVal & TF_CONVERSIONMODE_NATIVE) != 0;
+    } else {
+        hr = E_FAIL;
+    }
+    VariantClear(&value);
+    pComp->Release();
+    return SUCCEEDED(hr);
+}
+
+HRESULT CPinyinTextService::writeChineseModeToCompartment(bool chineseMode) {
+    if (!m_pThreadMgr) return E_UNEXPECTED;
+
+    ITfCompartmentMgr* pCompMgr = nullptr;
+    HRESULT hr = m_pThreadMgr->QueryInterface(
+        IID_ITfCompartmentMgr, (void**)&pCompMgr);
+    if (FAILED(hr) || !pCompMgr) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    ITfCompartment* pComp = nullptr;
+    hr = pCompMgr->GetCompartment(
+        GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, &pComp);
+    pCompMgr->Release();
+    if (FAILED(hr) || !pComp) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    VARIANT value;
+    VariantInit(&value);
+    value.vt = VT_I4;
+    value.lVal = chineseMode ? TF_CONVERSIONMODE_NATIVE : 0;
+    hr = pComp->SetValue(m_clientId, &value);
+    VariantClear(&value);
+    pComp->Release();
+    return hr;
+}
+
+bool CPinyinTextService::syncChineseModeFromCompartment(bool applyTransition) {
+    bool chineseMode = false;
+    if (!readChineseModeFromCompartment(&chineseMode)) {
+        return false;
+    }
+
+    const bool changed = chineseMode != m_chineseModeCache;
+    m_chineseModeCache = chineseMode;
+    if (changed && applyTransition) {
+        applyChineseModeTransition(chineseMode);
+    }
+    return true;
+}
+
+bool CPinyinTextService::isChineseMode() {
+    // 查询路径只刷新缓存；切换副作用统一由 OnChange/SetValue 路径执行。
+    syncChineseModeFromCompartment(false);
+    return m_chineseModeCache;
+}
+
+HRESULT CPinyinTextService::setChineseMode(bool chineseMode) {
+    bool currentMode = false;
+    if (!readChineseModeFromCompartment(&currentMode)) {
+        currentMode = m_chineseModeCache;
+    }
+    if (currentMode == chineseMode) {
+        m_chineseModeCache = currentMode;
+        return S_OK;
+    }
+
+    // 先更新缓存以吞掉 SetValue 可能同步触发的 OnChange 重入。
+    m_chineseModeCache = chineseMode;
+    HRESULT hr = writeChineseModeToCompartment(chineseMode);
+    if (FAILED(hr)) {
+        bool actualMode = false;
+        m_chineseModeCache = readChineseModeFromCompartment(&actualMode)
+            ? actualMode : currentMode;
+        return hr;
+    }
+
+    applyChineseModeTransition(chineseMode);
+    return S_OK;
+}
+
+void CPinyinTextService::applyChineseModeTransition(bool chineseMode) {
+    if (!chineseMode) {
+        // 切英文：结束当前组合，丢弃未提交拼音，隐藏候选窗。
+        if ((m_bComposing && m_pendingAction != ACT_COMMIT) ||
+            m_pendingAction == ACT_START ||
+            m_pendingAction == ACT_UPDATE) {
+            cancelComposition();
+        }
+        m_engine.clear();
+        m_pendingStripQuote = false;
+        m_candidateWin.m_hasTsfCaretPos = false;
+        m_candidateWin.m_hasPreCompCaretPos = false;
+        hideCandidateWindow();
+        return;
+    }
+
+    // 切中文：只进入中文输入状态，不创建/显示候选窗。
+    m_engine.clear();
+    m_pendingStripQuote = false;
+    m_candidateWin.m_hasTsfCaretPos = false;
+    m_candidateWin.m_hasPreCompCaretPos = false;
+    hideCandidateWindow();
+}
+
+void CPinyinTextService::initializeConversionCompartment() {
+    bool chineseMode = false;
+    if (readChineseModeFromCompartment(&chineseMode)) {
+        m_chineseModeCache = chineseMode;
+        return;
+    }
+
+    // 舱室尚未初始化时，以中文模式建立 TSF 状态。
+    m_chineseModeCache = true;
+    HRESULT hr = writeChineseModeToCompartment(true);
+    if (FAILED(hr)) {
+        OutputDebugStringA("[PinyinIME] Failed to initialize conversion compartment\n");
+    }
+}
+
 // ==================== ITfCompartmentEventSink ====================
 STDMETHODIMP CPinyinTextService::OnChange(REFGUID rguid) {
+    if (!m_pThreadMgr) return S_OK;
+
     // 键盘开关状态变化 (系统级 IME 开关)
     if (rguid == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) {
         ITfCompartmentMgr* pCompMgr = nullptr;
@@ -879,9 +1062,9 @@ STDMETHODIMP CPinyinTextService::OnChange(REFGUID rguid) {
         }
     }
 
-    // 输入模式转换变化 (例如日文输入法在全角/半角间切换)
+    // TSF -> 输入法：以 Compartment 当前值为准，并执行切换后的清理。
     if (rguid == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) {
-        // 中文拼音输入法通常不需要处理此事件, 但提供钩子供未来扩展
+        syncChineseModeFromCompartment(true);
     }
 
     return S_OK;
@@ -1012,25 +1195,61 @@ void CPinyinTextService::updateComposition(ITfContext* pContext, TfEditCookie ec
     }
 }
 
-void CPinyinTextService::commitComposition(const std::wstring& text) {
+bool CPinyinTextService::commitRawInputBuffer() {
+    if (m_engine.m_buffer.empty()) return true;
+
+    // 原样提交输入缓冲，不做拼音候选、繁简转换或标点转换。
+    const std::wstring rawText = utf8ToWide(m_engine.m_buffer);
+    // Shift 处理发生在 keystroke 阶段，允许同步 edit session，确保原始文本先于后续按键上屏。
+    const bool committed = commitComposition(rawText, true);
+    if (!committed) {
+        OutputDebugStringA("[PinyinIME] Raw input commit failed; buffer retained\n");
+        return false;
+    }
+
+    m_engine.clear();
+    m_pendingStripQuote = false;
+    m_candidateWin.m_hasTsfCaretPos = false;
+    m_candidateWin.m_hasPreCompCaretPos = false;
+    hideCandidateWindow();
+    return true;
+}
+
+bool CPinyinTextService::commitComposition(const std::wstring& text, bool synchronous) {
     m_pendingCommit = text;
     m_pendingAction = ACT_COMMIT;
     // 清除 TSF 光标位置缓存
     m_candidateWin.m_hasTsfCaretPos = false;
     m_candidateWin.m_hasPreCompCaretPos = false;
 
+    bool completed = false;
     ITfDocumentMgr* pDocMgr = nullptr;
     if (SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
         ITfContext* pContext = nullptr;
         if (SUCCEEDED(pDocMgr->GetTop(&pContext)) && pContext) {
             HRESULT hrSession = S_OK;
-            pContext->RequestEditSession(m_clientId,
-                new CPinyinEditSession(this),
-                TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+            const DWORD flags = synchronous
+                ? (TF_ES_SYNC | TF_ES_READWRITE)
+                : (TF_ES_ASYNCDONTCARE | TF_ES_READWRITE);
+            const HRESULT hrRequest = pContext->RequestEditSession(m_clientId,
+                new CPinyinEditSession(this), flags, &hrSession);
+
+            completed = SUCCEEDED(hrRequest) && SUCCEEDED(hrSession);
+            if (synchronous && hrSession == TF_S_ASYNC) {
+                completed = false;
+            }
             pContext->Release();
         }
         pDocMgr->Release();
     }
+
+    if (!completed) {
+        if (m_pendingAction == ACT_COMMIT) {
+            m_pendingAction = ACT_NONE;
+        }
+        m_pendingCommit.clear();
+    }
+    return completed;
 }
 
 void CPinyinTextService::cancelComposition() {
@@ -1140,8 +1359,8 @@ void CPinyinTextService::loadSettings() {
     }
 }
 
-bool CPinyinTextService::shouldHandleDoublePinyinSemicolon() const {
-    if (!m_chineseMode || !m_engine.m_pSettings) return false;
+bool CPinyinTextService::shouldHandleDoublePinyinSemicolon() {
+    if (!isChineseMode() || !m_engine.m_pSettings) return false;
     if (m_engine.m_pSettings->inputMode != InputMode::DoublePinyin) return false;
     if (GetAsyncKeyState(VK_SHIFT) & 0x8000) return false;
     return DoublePinyin::CanContinueWithSemicolon(

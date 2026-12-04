@@ -109,6 +109,9 @@ inline HRESULT RegisterTSFProfile(const wchar_t* dllPath) {
             // 支持无 COM 激活
             pCategoryMgr->RegisterCategory(CLSID_PinyinIME,
                 GUID_TFCAT_TIPCAP_COMLESS, CLSID_PinyinIME);
+            // 声明使用 TSF 输入模式 Compartment（中/英状态）
+            pCategoryMgr->RegisterCategory(CLSID_PinyinIME,
+                GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, CLSID_PinyinIME);
             pCategoryMgr->Release();
         }
     }
@@ -177,7 +180,8 @@ inline HRESULT UnregisterTSFProfile() {
             &GUID_TFCAT_TIPCAP_SECUREMODE,
             &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
             &GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
-            &GUID_TFCAT_TIPCAP_COMLESS
+            &GUID_TFCAT_TIPCAP_COMLESS,
+            &GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT
         };
         for (const GUID* category : categoryIds) {
             categories->UnregisterCategory(CLSID_PinyinIME, *category, CLSID_PinyinIME);
