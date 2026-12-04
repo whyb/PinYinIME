@@ -297,8 +297,7 @@ public:
         options.settings = m_pSettings;
         options.dpi = static_cast<UINT>(m_dpiScale * 96.0f + 0.5f);
         options.selectedIndex = m_selectedIndex;
-        options.composition = g_pSharedEngine ? utf8ToWide(g_pSharedEngine->displayBuffer()) : L"";
-        options.includeComposition = !options.composition.empty();
+        options.includeComposition = false;
         options.showGear = m_pSettings ? m_pSettings->showSettingsGear : true;
         options.gearHovered = m_gearHovered;
         options.candidates.reserve(candidates.size());
@@ -508,7 +507,7 @@ public:
                         CloseHandle(hMutex);
                         static UINT openSettingsMsg =
                             RegisterWindowMessageW(PinyinIME_MSG_OPEN_SETTINGS);
-                        HWND settingsWnd = FindWindowW(PinyinIME_MAIN_WINDOW_CLASS, L"PinyinIME");
+                        HWND settingsWnd = FindWindowW(PinyinIME_MAIN_WINDOW_CLASS, L"极简拼音输入法");
                         if (settingsWnd && openSettingsMsg)
                             PostMessageW(settingsWnd, openSettingsMsg, 0, 0);
                     } else {

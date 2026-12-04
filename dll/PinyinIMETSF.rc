@@ -1,0 +1,33 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "pinyin_version_numbers.h"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION PINYINIME_VERSION_QUAD
+ PRODUCTVERSION PINYINIME_VERSION_QUAD
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "PinyinIME Project"
+            VALUE "FileDescription", "极简拼音输入法 TSF 文本服务模块"
+            VALUE "FileVersion", PINYINIME_VERSION_STRING
+            VALUE "InternalName", "PinyinIMETSF"
+            VALUE "LegalCopyright", "https://github.com/whyb/PinYinIME"
+            VALUE "OriginalFilename", "PinyinIMETSF.dll"
+            VALUE "ProductName", "极简拼音输入法"
+            VALUE "ProductVersion", PINYINIME_VERSION_STRING
+            VALUE "Comments", "极简、开源、无需联网的 Windows 拼音输入法"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

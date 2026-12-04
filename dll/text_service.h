@@ -70,7 +70,7 @@ public:
     }
     STDMETHODIMP GetDescription(BSTR* pbstrDesc) override {
         if (!pbstrDesc) return E_POINTER;
-        *pbstrDesc = SysAllocString(L"PinyinIME Composition");
+        *pbstrDesc = SysAllocString(L"极简拼音输入法组合");
         return S_OK;
     }
     STDMETHODIMP GetAttributeInfo(TF_DISPLAYATTRIBUTE* pAttr) override {

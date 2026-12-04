@@ -321,10 +321,19 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         pinyin_paths::JoinPath(installDir, L"uninstaller.exe")
     };
     RestartManagerSession restartManager;
-    restartManager.Open(lockedResources);
+    if (!restartManager.Open(lockedResources)) {
+        error = L"无法检查文件占用，安装已停止";
+        return false;
+    }
     sink(9, L"正在检查文件占用...", L"调用 Restart Manager");
-    if (restartManager.Resolve(owner) == RestartManagerSession::Resolution::Cancelled) {
+    const RestartManagerSession::Resolution resolution =
+        restartManager.Resolve(owner, L"安装", false);
+    if (resolution == RestartManagerSession::Resolution::Cancelled) {
         error = L"用户取消了安装";
+        return false;
+    }
+    if (resolution == RestartManagerSession::Resolution::Failed) {
+        error = L"无法处理文件占用，安装已停止";
         return false;
     }
 
@@ -363,6 +372,20 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     if (!FileExists(appExe)) {
         error = L"安装后缺少 PinyinIME.exe";
         return false;
+    }
+
+    if (createStartMenu || createDesktop) {
+        sink(71, L"正在创建快捷方式...",
+             (createStartMenu ? L"开始菜单" : L"") +
+             std::wstring(createStartMenu && createDesktop ? L" / " : L"") +
+             (createDesktop ? L"桌面" : L""));
+        std::wstring shortcutError;
+        if (!CreateApplicationShortcuts(installDir, createStartMenu, createDesktop,
+                                        &shortcutError)) {
+            error = L"无法创建快捷方式";
+            if (!shortcutError.empty()) error += L"\r\n\r\n" + shortcutError;
+            return false;
+        }
     }
 
     sink(72, L"正在编译词库...", L"dict_compiler.exe");
@@ -488,7 +511,7 @@ DWORD WINAPI InstallThread(LPVOID parameter) {
                 L"请重启 Windows 后再次运行安装程序完成注册。";
         } else {
             state->finishMessage =
-                L"PinyinIME 已安装到本机。\r\n\r\n"
+                L"极简拼音输入法已安装到本机。\r\n\r\n"
                 L"升级安装已保留 settings.json 和 user.dict。";
         }
     }
@@ -509,20 +532,68 @@ std::wstring GetDialogText(HWND dialog, int id) {
 void CenterDialog(HWND dialog) {
     RECT window = {};
     GetWindowRect(dialog, &window);
-    int width = window.right - window.left;
-    int height = window.bottom - window.top;
-    int x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
-    int y = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
-    SetWindowPos(dialog, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    const int width = window.right - window.left;
+    const int height = window.bottom - window.top;
+
+    MONITORINFO monitor{sizeof(monitor)};
+    const HMONITOR handle = MonitorFromWindow(dialog, MONITOR_DEFAULTTONEAREST);
+    if (GetMonitorInfoW(handle, &monitor)) {
+        const RECT& work = monitor.rcWork;
+        const int x = work.left + ((work.right - work.left) - width) / 2;
+        const int y = work.top + ((work.bottom - work.top) - height) / 2;
+        SetWindowPos(dialog, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    }
+}
+
+
+void MoveItem(HWND dialog, int id, int x, int y, int width, int height) {
+    if (HWND control = GetDlgItem(dialog, id)) {
+        MoveWindow(control, installer_theme::Scale(dialog, x), installer_theme::Scale(dialog, y),
+                   installer_theme::Scale(dialog, width), installer_theme::Scale(dialog, height), TRUE);
+    }
+}
+
+void LayoutDialog(HWND dialog) {
+    constexpr int kWidth = 680;
+    constexpr int kHeight = 510;
+    SetWindowPos(dialog, nullptr, 0, 0,
+                 installer_theme::Scale(dialog, kWidth), installer_theme::Scale(dialog, kHeight),
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
+    MoveItem(dialog, IDC_HEADER_ICON, 16, 8, 28, 28);
+    MoveItem(dialog, IDC_HEADER_TITLE, 52, 7, 480, 20);
+    MoveItem(dialog, IDC_HEADER_SUBTITLE, 52, 25, 520, 16);
+    MoveItem(dialog, IDC_CLOSE_BUTTON, kWidth - 40, 8, 28, 28);
+
+    MoveItem(dialog, IDC_WELCOME_TITLE, 34, 74, 612, 30);
+    MoveItem(dialog, IDC_PATH_LABEL, 34, 110, 200, 18);
+    MoveItem(dialog, IDC_INSTALL_PATH, 34, 132, 520, 30);
+    MoveItem(dialog, IDC_BROWSE, 566, 132, 80, 30);
+    MoveItem(dialog, IDC_MODE_HINT, 34, 174, 612, 24);
+    MoveItem(dialog, IDC_CREATE_START_MENU, 34, 210, 320, 30);
+    MoveItem(dialog, IDC_CREATE_DESKTOP, 34, 244, 320, 30);
+
+    MoveItem(dialog, IDC_PROGRESS_TITLE, 34, 74, 612, 30);
+    MoveItem(dialog, IDC_PROGRESS_STATUS, 34, 108, 612, 20);
+    MoveItem(dialog, IDC_PROGRESS_BAR, 34, 134, 612, 14);
+    MoveItem(dialog, IDC_PROGRESS_LOG, 34, 160, 612, 250);
+
+    MoveItem(dialog, IDC_FINISH_TITLE, 34, 76, 612, 30);
+    MoveItem(dialog, IDC_FINISH_MESSAGE, 34, 112, 612, 62);
+    MoveItem(dialog, IDC_LAUNCH_SETTINGS, 34, 186, 320, 30);
+
+    MoveItem(dialog, IDC_CANCEL_BUTTON, 448, 456, 90, 36);
+    MoveItem(dialog, IDC_PRIMARY_BUTTON, 550, 456, 112, 36);
+    installer_theme::UpdateWindowRegion(dialog);
 }
 
 void RequestCancel(HWND dialog, UiState* state) {
     if (state->running) {
         MessageBoxW(dialog, L"安装正在进行，请等待当前步骤完成。",
-                    L"PinyinIME 安装程序", MB_OK | MB_ICONINFORMATION);
+                    L"极简拼音输入法安装程序", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    if (MessageBoxW(dialog, L"确定要退出 PinyinIME 安装程序吗？",
+    if (MessageBoxW(dialog, L"确定要退出极简拼音输入法安装程序吗？",
             L"退出安装", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
         EndDialog(dialog, 0);
     }
@@ -558,8 +629,8 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
         ShowProgress(dialog, false);
         ShowFinish(dialog, false);
         ShowWelcome(dialog, true);
-        CheckDlgButton(dialog, IDC_CREATE_START_MENU, BST_CHECKED);
-        CheckDlgButton(dialog, IDC_CREATE_DESKTOP, BST_CHECKED);
+        installer_theme::SetCheckState(dialog, IDC_CREATE_START_MENU, true);
+        installer_theme::SetCheckState(dialog, IDC_CREATE_DESKTOP, true);
 
         const std::wstring installed = InstalledLocation();
         SetDlgItemTextW(dialog, IDC_INSTALL_PATH, installed.c_str());
@@ -567,21 +638,94 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
         if (!version.empty()) {
             SetDlgItemTextW(dialog, IDC_HEADER_SUBTITLE,
                 (L"已安装版本 " + version + L"，将执行覆盖升级").c_str());
-            SetDlgItemTextW(dialog, IDC_WELCOME_TITLE, L"覆盖升级 PinyinIME");
+            SetDlgItemTextW(dialog, IDC_WELCOME_TITLE, L"覆盖升级极简拼音输入法");
         }
+        installer_theme::MakeFrameless(dialog);
+        installer_theme::Apply(dialog);
+        LayoutDialog(dialog);
         CenterDialog(dialog);
+        SetForegroundWindow(dialog);
+        SetFocus(dialog);
         return TRUE;
     }
     if (!state) return FALSE;
 
     switch (message) {
+    case WM_NCCALCSIZE:
+        if (wParam) {
+            SetWindowLongPtrW(dialog, DWLP_MSGRESULT, 0);
+            return TRUE;
+        }
+        break;
+
+    case WM_DRAWITEM:
+        if (installer_theme::HandleDrawItem(lParam)) return TRUE;
+        break;
+
+    case WM_CTLCOLORDLG:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+        return reinterpret_cast<INT_PTR>(installer_theme::ControlColor(
+            dialog, message, reinterpret_cast<HDC>(wParam), lParam));
+
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(dialog, &paint);
+        installer_theme::Paint(dialog, dc, 438);
+        EndPaint(dialog, &paint);
+        return TRUE;
+    }
+
+    case WM_ERASEBKGND:
+        return TRUE;
+
+    case WM_SIZE:
+        installer_theme::UpdateWindowRegion(dialog);
+        InvalidateRect(dialog, nullptr, FALSE);
+        return TRUE;
+
+    case WM_DPICHANGED: {
+        const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+        if (suggested) {
+            SetWindowPos(dialog, nullptr, suggested->left, suggested->top,
+                         0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        installer_theme::MakeFrameless(dialog);
+        installer_theme::Apply(dialog);
+        LayoutDialog(dialog);
+        CenterDialog(dialog);
+        InvalidateRect(dialog, nullptr, FALSE);
+        return TRUE;
+    }
+
+    case WM_NCHITTEST:
+        if (installer_theme::IsCaptionPoint(dialog, lParam)) {
+            SetWindowLongPtrW(dialog, DWLP_MSGRESULT, HTCAPTION);
+            return TRUE;
+        }
+        break;
+
+    case WM_DESTROY:
+        installer_theme::Cleanup(dialog);
+        break;
+
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
+        case IDC_CREATE_START_MENU:
+        case IDC_CREATE_DESKTOP:
+        case IDC_LAUNCH_SETTINGS:
+            installer_theme::ToggleCheck(dialog, LOWORD(wParam));
+            return TRUE;
+        case IDC_CLOSE_BUTTON:
+            RequestCancel(dialog, state);
+            return TRUE;
         case IDC_BROWSE: {
             std::wstring current = GetDialogText(dialog, IDC_INSTALL_PATH);
             BROWSEINFOW browse = {};
             browse.hwndOwner = dialog;
-            browse.lpszTitle = L"选择 PinyinIME 安装目录";
+            browse.lpszTitle = L"选择极简拼音输入法安装目录";
             browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
             PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&browse);
             if (pidl) {
@@ -591,18 +735,19 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
             }
             return TRUE;
         }
+        case IDOK:
         case IDC_PRIMARY_BUTTON:
             if (g_page == Page::Welcome) {
                 std::wstring path = NormalizeDir(GetDialogText(dialog, IDC_INSTALL_PATH));
                 if (path.empty()) {
-                    MessageBoxW(dialog, L"请选择安装目录。", L"PinyinIME", MB_OK | MB_ICONWARNING);
+                    MessageBoxW(dialog, L"请选择安装目录。", L"极简拼音输入法", MB_OK | MB_ICONWARNING);
                     return TRUE;
                 }
                 state->installDir = path;
                 state->createStartMenu =
-                    IsDlgButtonChecked(dialog, IDC_CREATE_START_MENU) == BST_CHECKED;
+                    installer_theme::GetCheckState(dialog, IDC_CREATE_START_MENU);
                 state->createDesktop =
-                    IsDlgButtonChecked(dialog, IDC_CREATE_DESKTOP) == BST_CHECKED;
+                    installer_theme::GetCheckState(dialog, IDC_CREATE_DESKTOP);
                 g_page = Page::Progress;
                 ShowWelcome(dialog, false);
                 ShowProgress(dialog, true);
@@ -622,7 +767,7 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
                     PostMessageW(dialog, WM_APP_DONE, 0, 0);
                 }
             } else if (g_page == Page::Finish) {
-                if (IsDlgButtonChecked(dialog, IDC_LAUNCH_SETTINGS) == BST_CHECKED)
+                if (installer_theme::GetCheckState(dialog, IDC_LAUNCH_SETTINGS))
                     LaunchSettings(state->installDir);
                 EndDialog(dialog, 1);
             } else if (g_page == Page::Error) {
@@ -656,8 +801,7 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
             ShowFinish(dialog, true);
             SetDlgItemTextW(dialog, IDC_FINISH_TITLE, reboot ? L"安装完成，需要重启" : L"安装完成");
             SetDlgItemTextW(dialog, IDC_FINISH_MESSAGE, finish.c_str());
-            CheckDlgButton(dialog, IDC_LAUNCH_SETTINGS,
-                reboot || warning ? BST_UNCHECKED : BST_CHECKED);
+            installer_theme::SetCheckState(dialog, IDC_LAUNCH_SETTINGS, !(reboot || warning));
             EnableWindow(GetDlgItem(dialog, IDC_LAUNCH_SETTINGS), reboot || warning ? FALSE : TRUE);
             SetDlgItemTextW(dialog, IDC_PRIMARY_BUTTON, L"完成");
             EnableWindow(GetDlgItem(dialog, IDC_PRIMARY_BUTTON), TRUE);
@@ -690,10 +834,12 @@ bool HasArgument(const wchar_t* commandLine, const wchar_t* argument) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
+#ifndef PINYINIME_UI_PREVIEW
     if (!IsUserAdmin()) {
         RelaunchElevated(instance, commandLine ? commandLine : L"");
         return 0;
     }
+#endif
 
     if (HasArgument(commandLine, L"--verify-payload")) {
         PayloadReader payload;
@@ -704,6 +850,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX controls = { sizeof(controls), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
     InitCommonControlsEx(&controls);
+    installer_theme::GdiplusSession gdiplus;
+    if (!gdiplus.ok()) {
+        CoUninitialize();
+        return 1;
+    }
 
     UiState state;
     InitializeCriticalSection(&state.lock);

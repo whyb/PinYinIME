@@ -15,48 +15,54 @@ VS_VERSION_INFO VERSIONINFO
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
-        BLOCK "040904b0"
+        BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "PinyinIME Project"
-            VALUE "FileDescription", "PinyinIME"
+            VALUE "FileDescription", "极简拼音输入法卸载程序"
             VALUE "FileVersion", PINYINIME_VERSION_STRING
-            VALUE "InternalName", "PinyinIME"
+            VALUE "InternalName", "PinyinIMEUninstaller"
             VALUE "OriginalFilename", "uninstaller.exe"
-            VALUE "ProductName", "PinyinIME"
+            VALUE "ProductName", "极简拼音输入法"
             VALUE "ProductVersion", PINYINIME_VERSION_STRING
+            VALUE "LegalCopyright", "https://github.com/whyb/PinYinIME"
+            VALUE "Comments", "极简、开源、无需联网的 Windows 拼音输入法"
         END
     END
     BLOCK "VarFileInfo"
     BEGIN
-        VALUE "Translation", 0x409, 1200
+        VALUE "Translation", 0x0804, 1200
     END
 END
 
 IDI_APP_ICON ICON "../assets/PinyinIME.ico"
+#ifdef PINYINIME_UI_PREVIEW
+1 RT_MANIFEST "installer_preview.manifest"
+#else
 1 RT_MANIFEST "installer.manifest"
+#endif
 
-IDD_UNINSTALLER DIALOGEX 0, 0, 420, 250
-STYLE DS_SETFONT | DS_FIXEDSYS | WS_POPUP | WS_SYSMENU
-CAPTION "PinyinIME 卸载程序"
+IDD_UNINSTALLER DIALOGEX 0, 0, 460, 292
+STYLE DS_SETFONT | DS_FIXEDSYS | WS_POPUP | WS_CLIPCHILDREN
+CAPTION "极简拼音输入法卸载程序"
 FONT 9, "Segoe UI", 400, 0, 0x0
 BEGIN
-    ICON            IDI_APP_ICON, IDC_HEADER_ICON, 16, 12, 24, 24
-    LTEXT           "PinyinIME", IDC_HEADER_TITLE, 52, 13, 260, 15
-    LTEXT           "卸载程序", IDC_HEADER_SUBTITLE, 52, 31, 200, 12
-    CONTROL         "×", IDC_CLOSE_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 382, 12, 20, 18
+    ICON            IDI_APP_ICON, IDC_HEADER_ICON, 16, 11, 24, 24
+    LTEXT           "极简拼音输入法", IDC_HEADER_TITLE, 50, 9, 280, 15
+    LTEXT           "卸载程序", IDC_HEADER_SUBTITLE, 50, 27, 300, 12
+    CONTROL         "×", IDC_CLOSE_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 428, 12, 18, 18
 
-    LTEXT           "是否卸载 PinyinIME", IDC_CONFIRM_TITLE, 22, 72, 340, 18
-    LTEXT           "将停止后台服务并注销 TSF 与 COM 组件。", IDC_CONFIRM_MESSAGE, 22, 98, 380, 26
-    CONTROL         "保留用户设置和词库", IDC_PRESERVE_DATA, "Button", BS_OWNERDRAW | WS_TABSTOP, 22, 140, 220, 14
+    LTEXT           "是否卸载极简拼音输入法", IDC_CONFIRM_TITLE, 28, 74, 380, 20
+    LTEXT           "将停止后台服务并注销 TSF 与 COM 组件。", IDC_CONFIRM_MESSAGE, 28, 104, 388, 48
+    CONTROL         "保留用户设置和词库", IDC_PRESERVE_DATA, "Button", BS_OWNERDRAW | WS_TABSTOP, 28, 160, 280, 18
 
-    LTEXT           "正在卸载...", IDC_PROGRESS_TITLE, 22, 72, 300, 16
-    LTEXT           "准备卸载", IDC_PROGRESS_STATUS, 22, 96, 380, 14
-    CONTROL         "", IDC_PROGRESS_BAR, "msctls_progress32", WS_BORDER, 22, 114, 380, 14
-    EDITTEXT        IDC_PROGRESS_LOG, 22, 136, 380, 72, ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL
+    LTEXT           "正在卸载...", IDC_PROGRESS_TITLE, 28, 72, 380, 20
+    LTEXT           "准备卸载", IDC_PROGRESS_STATUS, 28, 98, 388, 14
+    CONTROL         "", IDC_PROGRESS_BAR, "msctls_progress32", WS_BORDER, 28, 120, 388, 14
+    EDITTEXT        IDC_PROGRESS_LOG, 28, 144, 388, 84, ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL
 
-    LTEXT           "PinyinIME 已成功卸载", IDC_FINISH_TITLE, 22, 74, 340, 18
-    LTEXT           "所有安装文件已被删除。", IDC_FINISH_DETAIL, 22, 102, 380, 50
+    LTEXT           "极简拼音输入法已成功卸载", IDC_FINISH_TITLE, 28, 74, 380, 20
+    LTEXT           "所有安装文件已被删除。", IDC_FINISH_DETAIL, 28, 104, 388, 50
 
-    CONTROL         "下一步", IDC_PRIMARY_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 294, 226, 52, 16
-    CONTROL         "取消", IDC_CANCEL_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 352, 226, 52, 16
+    CONTROL         "立即卸载", IDC_PRIMARY_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 322, 256, 60, 24
+    CONTROL         "取消", IDC_CANCEL_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 390, 256, 54, 24
 END

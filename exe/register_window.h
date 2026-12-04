@@ -173,7 +173,7 @@ struct RegisterWindow {
                 int titleH = self->S(32);
                 SetTextColor(hdc, self->m_textColor);
                 RECT titleRc = { self->S(15), 0, rc.right - self->S(40), titleH };
-                DrawTextW(hdc, L"PinyinIME 注册进度", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(hdc, L"极简拼音输入法注册进度", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                 int btnSize = self->S(22), btnX = rc.right - self->S(30), btnY = (titleH - btnSize) / 2;
                 self->m_closeBtnRect = { btnX, btnY, btnX + btnSize, btnY + btnSize };
@@ -250,7 +250,7 @@ struct RegisterWindow {
                 std::wstring tips = L"💡 注册成功后:\n"
                     L"• 打开 设置 → 时间和语言 → 语言和区域 → 语言和区域\n"
                     L"• 语言 → 简体中文(中国大陆) 右边 ... → 语言选项\n"
-                    L"• 键盘 → 增加键盘 → 在列表中找到 \"PinyinIME\" 并添加\n"
+                    L"• 键盘 → 增加键盘 → 在列表中找到 \"极简拼音输入法\" 并添加\n"
                     L"• 使用 Win+Space 切换输入法\n"
                     L"• 后台词库服务 (PinyinIMEDictService.exe) \n"
                     L"• 词库编译/加载/共享内存 均由 Service 进程独立完成\n"
@@ -395,7 +395,7 @@ struct RegisterWindow {
             std::wstring tips = L"💡 注册成功后:\n"
                 L"• 打开 设置 → 时间和语言 → 语言和区域 → 语言和区域\n"
                 L"• 语言 → 简体中文(中国大陆) 右边 ... → 语言选项\n"
-                L"• 键盘 → 增加键盘 → 在列表中找到 \"PinyinIME\" 并添加\n"
+                L"• 键盘 → 增加键盘 → 在列表中找到 \"极简拼音输入法\" 并添加\n"
                 L"• 使用 Win+Space 切换输入法\n"
                 L"• 后台词库服务 (PinyinIMEDictService.exe) \n"
                 L"• 词库编译/加载/共享内存 均由 Service 进程独立完成\n"
@@ -755,7 +755,7 @@ struct RegisterWindow {
         RegisterClassExW(&wc);
 
         HWND hDlg = CreateWindowExW(WS_EX_TOPMOST,
-            L"PinyinIMERegister", L"PinyinIME 注册进度",
+            L"PinyinIMERegister", L"极简拼音输入法注册进度",
             WS_POPUP,
             CW_USEDEFAULT, CW_USEDEFAULT, S(530), S(280),
             hParent, nullptr, hInst, rw);

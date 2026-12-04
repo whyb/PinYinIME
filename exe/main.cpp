@@ -116,8 +116,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     HANDLE hSingleMutex = CreateMutexW(nullptr, FALSE, PinyinIME_SINGLE_INSTANCE_MUTEX);
     const DWORD mutexError = GetLastError();
     if (!hSingleMutex) {
-        MessageBoxW(nullptr, L"无法创建 PinyinIME 单实例互斥量。",
-                    L"PinyinIME", MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr, L"无法创建极简拼音输入法单实例互斥量。",
+                    L"极简拼音输入法", MB_OK | MB_ICONERROR);
         return 1;
     }
     if (mutexError == ERROR_ALREADY_EXISTS) {
@@ -168,7 +168,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     wc.lpszClassName = PinyinIME_MAIN_WINDOW_CLASS;
     RegisterClassExW(&wc);
     g_hWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        PinyinIME_MAIN_WINDOW_CLASS, L"PinyinIME",
+        PinyinIME_MAIN_WINDOW_CLASS, L"极简拼音输入法",
         WS_POPUP,
         -32000, -32000, 0, 0,
         nullptr, nullptr, hInstance, nullptr);
@@ -180,7 +180,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     g_trayIcon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_trayIcon.uCallbackMessage = WM_TRAYICON;
     g_trayIcon.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
-    wcscpy_s(g_trayIcon.szTip, L"PinyinIME 拼音输入法");
+    wcscpy_s(g_trayIcon.szTip, L"极简拼音输入法");
     ensureTrayIcon();
 
     // 启动默认打开设置窗口

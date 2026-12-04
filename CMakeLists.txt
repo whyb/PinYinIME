@@ -76,9 +76,10 @@ set(DLL_HEADERS
     dll/s2t_data.h
 )
 
-add_library(PinyinIMETSF SHARED ${DLL_SOURCES} ${DLL_HEADERS} dll/PinyinIMETSF.def)
+add_library(PinyinIMETSF SHARED ${DLL_SOURCES} ${DLL_HEADERS} dll/PinyinIMETSF.def dll/PinyinIMETSF.rc)
 
 target_include_directories(PinyinIMETSF PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_SOURCE_DIR}/dll
     ${CMAKE_SOURCE_DIR}/shared
     ${CMAKE_SOURCE_DIR}
@@ -141,24 +142,34 @@ set_target_properties(PinyinIME PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 
-# 复制词库和批处理文件到 EXE 输出目录 (设置文件需要)
+# 复制词库和可选的兼容批处理文件到 EXE 输出目录。
+set(PINYINIME_BATCH_FILES)
+set(PINYINIME_BATCH_COPY_COMMANDS)
+foreach(batch_name register.bat unregister.bat)
+    set(batch_path "${CMAKE_SOURCE_DIR}/${batch_name}")
+    if(EXISTS "${batch_path}")
+        list(APPEND PINYINIME_BATCH_FILES "${batch_path}")
+        list(APPEND PINYINIME_BATCH_COPY_COMMANDS
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${batch_path}"
+                "$<TARGET_FILE_DIR:PinyinIME>/${batch_name}"
+        )
+    endif()
+endforeach()
+
 add_custom_command(TARGET PinyinIME POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:PinyinIME>/cn_dicts"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts"
         "$<TARGET_FILE_DIR:PinyinIME>/cn_dicts"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_SOURCE_DIR}/register.bat"
-        "$<TARGET_FILE_DIR:PinyinIME>/register.bat"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_SOURCE_DIR}/unregister.bat"
-        "$<TARGET_FILE_DIR:PinyinIME>/unregister.bat"
-    COMMENT "Copying rime-ice dictionaries and batch files to EXE output..."
+    ${PINYINIME_BATCH_COPY_COMMANDS}
+    COMMENT "Copying rime-ice dictionaries and optional batch files to EXE output..."
 )
 
 # ==================== Service: PinyinIMEDictService.exe ====================
 set(SERVICE_SOURCES
     service/dict_service.cpp
+    service/PinyinIMEDictService.rc
 )
 
 set(SERVICE_HEADERS
@@ -171,6 +182,7 @@ set(SERVICE_HEADERS
 add_executable(PinyinIMEDictService ${SERVICE_SOURCES} ${SERVICE_HEADERS})
 
 target_include_directories(PinyinIMEDictService PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_SOURCE_DIR}/service
     ${CMAKE_SOURCE_DIR}/shared
     ${CMAKE_SOURCE_DIR}
@@ -189,6 +201,7 @@ set_target_properties(PinyinIMEDictService PROPERTIES
 # Not shipped to end users; only used during packaging.
 set(COMPILER_SOURCES
     service/dict_compiler.cpp
+    service/dict_compiler.rc
 )
 
 set(COMPILER_HEADERS
@@ -198,6 +211,7 @@ set(COMPILER_HEADERS
 add_executable(dict_compiler ${COMPILER_SOURCES} ${COMPILER_HEADERS})
 
 target_include_directories(dict_compiler PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_SOURCE_DIR}/service
     ${CMAKE_SOURCE_DIR}/shared
     ${CMAKE_SOURCE_DIR}
@@ -233,7 +247,7 @@ target_include_directories(PinyinIMEInstaller PRIVATE
 )
 target_link_options(PinyinIMEInstaller PRIVATE /MANIFEST:NO)
 target_link_libraries(PinyinIMEInstaller PRIVATE
-    user32 gdi32 kernel32 comctl32 shell32 comdlg32 ole32 advapi32 rstrtmgr
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 comdlg32 ole32 oleaut32 advapi32 taskschd uuid rstrtmgr
 )
 set_target_properties(PinyinIMEInstaller PROPERTIES
     OUTPUT_NAME "installer_base"
@@ -259,11 +273,69 @@ target_include_directories(PinyinIMEUninstaller PRIVATE
 )
 target_link_options(PinyinIMEUninstaller PRIVATE /MANIFEST:NO)
 target_link_libraries(PinyinIMEUninstaller PRIVATE
-    user32 gdi32 kernel32 comctl32 shell32 ole32 advapi32 rstrtmgr
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 ole32 advapi32 rstrtmgr
 )
 set_target_properties(PinyinIMEUninstaller PROPERTIES
     OUTPUT_NAME "uninstaller"
     WIN32_EXECUTABLE TRUE
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+
+# Developer-only asInvoker builds for visually checking the installer dialogs
+# without UAC. These targets are excluded from ALL and are never packaged.
+add_executable(PinyinIMEInstallerUiPreview WIN32
+    installer/installer.cpp
+    installer/installer.rc
+    installer/installer_resources.h
+    installer/installer_theme.h
+    installer/installer_preview.manifest
+    assets/PinyinIME.ico
+)
+target_compile_definitions(PinyinIMEInstallerUiPreview PRIVATE PINYINIME_UI_PREVIEW)
+target_include_directories(PinyinIMEInstallerUiPreview PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/installer
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+target_link_options(PinyinIMEInstallerUiPreview PRIVATE /MANIFEST:NO)
+target_link_libraries(PinyinIMEInstallerUiPreview PRIVATE
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 comdlg32 ole32 oleaut32 advapi32 taskschd uuid rstrtmgr
+)
+set_target_properties(PinyinIMEInstallerUiPreview PROPERTIES
+    OUTPUT_NAME "installer_ui_preview"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/ui_preview"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/ui_preview"
+    WIN32_EXECUTABLE TRUE
+    EXCLUDE_FROM_ALL TRUE
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+
+add_executable(PinyinIMEUninstallerUiPreview WIN32
+    installer/uninstaller.cpp
+    installer/uninstaller.rc
+    installer/installer_resources.h
+    installer/installer_theme.h
+    installer/installer_preview.manifest
+    assets/PinyinIME.ico
+)
+target_compile_definitions(PinyinIMEUninstallerUiPreview PRIVATE PINYINIME_UI_PREVIEW)
+target_include_directories(PinyinIMEUninstallerUiPreview PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/installer
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+target_link_options(PinyinIMEUninstallerUiPreview PRIVATE /MANIFEST:NO)
+target_link_libraries(PinyinIMEUninstallerUiPreview PRIVATE
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 ole32 advapi32 rstrtmgr
+)
+set_target_properties(PinyinIMEUninstallerUiPreview PROPERTIES
+    OUTPUT_NAME "uninstaller_ui_preview"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/ui_preview"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/ui_preview"
+    WIN32_EXECUTABLE TRUE
+    EXCLUDE_FROM_ALL TRUE
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 
@@ -463,6 +535,34 @@ add_custom_command(TARGET test_compose POST_BUILD
     COMMENT "Copying dict.bin for composition test..."
 )
 
+# Incremental partial-tail candidate stability regression
+add_executable(test_candidate_stability
+    test/test_candidate_stability.cpp
+    shared/dict_binary.h
+)
+
+target_include_directories(test_candidate_stability PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_candidate_stability PRIVATE kernel32)
+
+set_target_properties(test_candidate_stability PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_dependencies(test_candidate_stability PinyinIMEDictService)
+add_custom_command(TARGET test_candidate_stability POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE_DIR:PinyinIMEDictService>/dict.bin"
+        "$<TARGET_FILE_DIR:test_candidate_stability>/dict.bin"
+    COMMENT "Copying dict.bin for partial-tail stability test..."
+)
+
 # User dictionary normalization, ranking, and deferred persistence test
 add_executable(test_user_dict
     test/test_user_dict.cpp
@@ -521,9 +621,9 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts/
     FILES_MATCHING PATTERN "*.dict.yaml"
 )
 
-install(FILES ${CMAKE_SOURCE_DIR}/register.bat ${CMAKE_SOURCE_DIR}/unregister.bat
-    DESTINATION .
-)
+if(PINYINIME_BATCH_FILES)
+    install(FILES ${PINYINIME_BATCH_FILES} DESTINATION .)
+endif()
 
 # ==================== 输出信息 ====================
 message(STATUS "PinyinIME — 三层分立架构 (DLL + Service + EXE)")

@@ -15,53 +15,59 @@ VS_VERSION_INFO VERSIONINFO
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
-        BLOCK "040904b0"
+        BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "PinyinIME Project"
-            VALUE "FileDescription", "PinyinIME"
+            VALUE "FileDescription", "极简拼音输入法安装程序"
             VALUE "FileVersion", PINYINIME_VERSION_STRING
-            VALUE "InternalName", "PinyinIME"
+            VALUE "InternalName", "PinyinIMEInstaller"
             VALUE "OriginalFilename", "installer.exe"
-            VALUE "ProductName", "PinyinIME"
+            VALUE "ProductName", "极简拼音输入法"
             VALUE "ProductVersion", PINYINIME_VERSION_STRING
+            VALUE "LegalCopyright", "https://github.com/whyb/PinYinIME"
+            VALUE "Comments", "极简、开源、无需联网的 Windows 拼音输入法"
         END
     END
     BLOCK "VarFileInfo"
     BEGIN
-        VALUE "Translation", 0x409, 1200
+        VALUE "Translation", 0x0804, 1200
     END
 END
 
 IDI_APP_ICON ICON "../assets/PinyinIME.ico"
+#ifdef PINYINIME_UI_PREVIEW
+1 RT_MANIFEST "installer_preview.manifest"
+#else
 1 RT_MANIFEST "installer.manifest"
+#endif
 
-IDD_INSTALLER DIALOGEX 0, 0, 420, 270
-STYLE DS_SETFONT | DS_FIXEDSYS | WS_POPUP | WS_SYSMENU
-CAPTION "PinyinIME 安装程序"
+IDD_INSTALLER DIALOGEX 0, 0, 460, 310
+STYLE DS_SETFONT | DS_FIXEDSYS | WS_POPUP | WS_CLIPCHILDREN
+CAPTION "极简拼音输入法安装程序"
 FONT 9, "Segoe UI", 400, 0, 0x0
 BEGIN
-    ICON            IDI_APP_ICON, IDC_HEADER_ICON, 16, 12, 24, 24
-    LTEXT           "PinyinIME", IDC_HEADER_TITLE, 52, 13, 260, 15
-    LTEXT           "极简、开源、无需联网的 Windows 拼音输入法", IDC_HEADER_SUBTITLE, 52, 31, 340, 12
-    CONTROL         "×", IDC_CLOSE_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 382, 12, 20, 18
+    ICON            IDI_APP_ICON, IDC_HEADER_ICON, 16, 11, 24, 24
+    LTEXT           "极简拼音输入法", IDC_HEADER_TITLE, 50, 9, 280, 15
+    LTEXT           "极简、开源、无需联网的 Windows 拼音输入法", IDC_HEADER_SUBTITLE, 50, 27, 360, 12
+    CONTROL         "×", IDC_CLOSE_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 428, 12, 18, 18
 
-    LTEXT           "欢迎使用 PinyinIME 安装程序", IDC_WELCOME_TITLE, 22, 72, 320, 16
-    LTEXT           "安装路径", IDC_PATH_LABEL, 22, 103, 80, 12
-    EDITTEXT        IDC_INSTALL_PATH, 22, 118, 315, 15, ES_AUTOHSCROLL
-    CONTROL         "浏览...", IDC_BROWSE, "Button", BS_OWNERDRAW | WS_TABSTOP, 345, 118, 58, 15
-    LTEXT           "将为这台计算机上的所有用户安装，并注册到 Windows TSF 输入法框架。", IDC_MODE_HINT, 22, 149, 380, 24
-    CONTROL         "创建开始菜单快捷方式", IDC_CREATE_START_MENU, "Button", BS_OWNERDRAW | WS_TABSTOP, 22, 178, 190, 14
-    CONTROL         "创建桌面快捷方式", IDC_CREATE_DESKTOP, "Button", BS_OWNERDRAW | WS_TABSTOP, 22, 198, 190, 14
+    LTEXT           "欢迎使用极简拼音输入法安装程序", IDC_WELCOME_TITLE, 28, 72, 380, 20
+    LTEXT           "安装路径", IDC_PATH_LABEL, 28, 104, 80, 12
+    EDITTEXT        IDC_INSTALL_PATH, 28, 120, 356, 16, ES_AUTOHSCROLL
+    CONTROL         "浏览...", IDC_BROWSE, "Button", BS_OWNERDRAW | WS_TABSTOP, 394, 120, 50, 16
+    LTEXT           "将为这台计算机上的所有用户安装，并注册到 Windows TSF 输入法框架。", IDC_MODE_HINT, 28, 150, 388, 24
+    CONTROL         "创建开始菜单快捷方式", IDC_CREATE_START_MENU, "Button", BS_OWNERDRAW | WS_TABSTOP, 28, 181, 360, 18
+    CONTROL         "创建桌面快捷方式", IDC_CREATE_DESKTOP, "Button", BS_OWNERDRAW | WS_TABSTOP, 28, 205, 360, 18
 
-    LTEXT           "正在安装...", IDC_PROGRESS_TITLE, 22, 72, 300, 16
-    LTEXT           "准备安装", IDC_PROGRESS_STATUS, 22, 96, 380, 14
-    CONTROL         "", IDC_PROGRESS_BAR, "msctls_progress32", WS_BORDER, 22, 114, 380, 14
-    EDITTEXT        IDC_PROGRESS_LOG, 22, 136, 380, 92, ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL
+    LTEXT           "正在安装...", IDC_PROGRESS_TITLE, 28, 72, 380, 20
+    LTEXT           "准备安装", IDC_PROGRESS_STATUS, 28, 98, 388, 14
+    CONTROL         "", IDC_PROGRESS_BAR, "msctls_progress32", WS_BORDER, 28, 120, 388, 14
+    EDITTEXT        IDC_PROGRESS_LOG, 28, 144, 388, 96, ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL
 
-    LTEXT           "安装完成", IDC_FINISH_TITLE, 22, 74, 300, 16
-    LTEXT           "PinyinIME 已安装到本机。升级安装会保留 settings.json 与 user.dict。", IDC_FINISH_MESSAGE, 22, 100, 380, 36
-    CONTROL         "启动设置程序", IDC_LAUNCH_SETTINGS, "Button", BS_OWNERDRAW | WS_TABSTOP, 22, 148, 180, 14
+    LTEXT           "安装完成", IDC_FINISH_TITLE, 28, 74, 380, 20
+    LTEXT           "极简拼音输入法已安装到本机。升级安装会保留 settings.json 与 user.dict。", IDC_FINISH_MESSAGE, 28, 104, 388, 50
+    CONTROL         "启动设置程序", IDC_LAUNCH_SETTINGS, "Button", BS_OWNERDRAW | WS_TABSTOP, 28, 164, 270, 18
 
-    CONTROL         "安装", IDC_PRIMARY_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 294, 246, 52, 16
-    CONTROL         "取消", IDC_CANCEL_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 352, 246, 52, 16
+    CONTROL         "立即安装", IDC_PRIMARY_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 322, 276, 60, 24
+    CONTROL         "取消", IDC_CANCEL_BUTTON, "Button", BS_OWNERDRAW | WS_TABSTOP, 390, 276, 54, 24
 END

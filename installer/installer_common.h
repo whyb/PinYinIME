@@ -6,6 +6,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <knownfolders.h>
 #include <restartmanager.h>
 #include <sddl.h>
 #include <tlhelp32.h>
@@ -138,22 +139,36 @@ inline bool PrepareProgramData(std::wstring* detail = nullptr) {
     return true;
 }
 
-inline std::wstring CommonProgramsDirectory() {
-    wchar_t path[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_PROGRAMS | CSIDL_FLAG_CREATE,
-            nullptr, SHGFP_TYPE_CURRENT, path))) {
-        return path;
+inline std::wstring KnownFolderPath(REFKNOWNFOLDERID folderId) {
+    PWSTR path = nullptr;
+    if (FAILED(SHGetKnownFolderPath(folderId, KF_FLAG_CREATE, nullptr, &path)) || !path) {
+        return {};
     }
-    return {};
+    std::wstring result(path);
+    CoTaskMemFree(path);
+    return result;
+}
+
+inline std::wstring CommonProgramsDirectory() {
+    return KnownFolderPath(FOLDERID_CommonPrograms);
 }
 
 inline std::wstring PublicDesktopDirectory() {
-    wchar_t path[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_DESKTOPDIRECTORY | CSIDL_FLAG_CREATE,
-            nullptr, SHGFP_TYPE_CURRENT, path))) {
-        return path;
-    }
-    return {};
+    return KnownFolderPath(FOLDERID_PublicDesktop);
+}
+
+inline std::wstring CurrentUserProgramsDirectory() {
+    return KnownFolderPath(FOLDERID_Programs);
+}
+
+inline std::wstring CurrentUserDesktopDirectory() {
+    return KnownFolderPath(FOLDERID_Desktop);
+}
+
+inline void AppendShortcutError(std::wstring* detail, const std::wstring& message) {
+    if (!detail) return;
+    if (!detail->empty()) *detail += L"\r\n";
+    *detail += message;
 }
 
 inline bool CreateShellShortcut(const std::wstring& linkPath,
@@ -161,6 +176,26 @@ inline bool CreateShellShortcut(const std::wstring& linkPath,
                                 const std::wstring& workingDirectory,
                                 const std::wstring& description,
                                 std::wstring* detail = nullptr) {
+    if (linkPath.empty() || targetPath.empty() || workingDirectory.empty()) {
+        if (detail) *detail = L"快捷方式参数无效";
+        return false;
+    }
+    const size_t separator = linkPath.find_last_of(L"\\/");
+    const std::wstring linkDirectory = separator == std::wstring::npos
+        ? std::wstring() : linkPath.substr(0, separator);
+    if (linkDirectory.empty() || !DirectoryExists(linkDirectory)) {
+        if (detail) *detail = L"快捷方式目录不存在: " + linkDirectory;
+        return false;
+    }
+    if (!DirectoryExists(workingDirectory)) {
+        if (detail) *detail = L"快捷方式工作目录不存在: " + workingDirectory;
+        return false;
+    }
+    if (!FileExists(targetPath)) {
+        if (detail) *detail = L"快捷方式目标不存在: " + targetPath;
+        return false;
+    }
+
     IShellLinkW* shellLink = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
         IID_IShellLinkW, reinterpret_cast<void**>(&shellLink));
@@ -169,26 +204,52 @@ inline bool CreateShellShortcut(const std::wstring& linkPath,
         return false;
     }
 
-    shellLink->SetPath(targetPath.c_str());
-    shellLink->SetWorkingDirectory(workingDirectory.c_str());
-    shellLink->SetDescription(description.c_str());
-    shellLink->SetIconLocation(targetPath.c_str(), 0);
+    hr = shellLink->SetPath(targetPath.c_str());
+    if (SUCCEEDED(hr)) hr = shellLink->SetWorkingDirectory(workingDirectory.c_str());
+    if (SUCCEEDED(hr)) hr = shellLink->SetDescription(description.c_str());
+    if (SUCCEEDED(hr)) hr = shellLink->SetIconLocation(targetPath.c_str(), 0);
 
     IPersistFile* persistFile = nullptr;
-    hr = shellLink->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&persistFile));
-    if (SUCCEEDED(hr) && persistFile) {
-        DeleteFileW(linkPath.c_str());
-        hr = persistFile->Save(linkPath.c_str(), TRUE);
-        persistFile->Release();
+    if (SUCCEEDED(hr)) {
+        hr = shellLink->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&persistFile));
     }
-    shellLink->Release();
+
+    wchar_t temporaryName[96] = {};
+    swprintf_s(temporaryName, L".shortcut-%lu-%llu.tmp",
+               GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
+    const std::wstring temporaryPath = linkPath + temporaryName;
+
+    if (SUCCEEDED(hr) && persistFile) {
+        hr = persistFile->Save(temporaryPath.c_str(), TRUE);
+    } else if (SUCCEEDED(hr)) {
+        hr = E_NOINTERFACE;
+    }
+    if (persistFile) persistFile->Release();
+    if (shellLink) shellLink->Release();
+
+    if (SUCCEEDED(hr) && !FileExists(temporaryPath)) {
+        hr = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    }
+    if (SUCCEEDED(hr)) {
+        if (FileExists(linkPath)) SetFileAttributesW(linkPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (!MoveFileExW(temporaryPath.c_str(), linkPath.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        }
+    }
+    DeleteFileW(temporaryPath.c_str());
 
     if (FAILED(hr) || !FileExists(linkPath)) {
-        if (detail) *detail = L"无法创建快捷方式: " + linkPath;
+        if (detail) {
+            *detail = L"无法创建快捷方式: " + linkPath;
+            if (FAILED(hr)) *detail += L"\r\n" + FormatError(static_cast<DWORD>(hr));
+        }
         return false;
     }
     return true;
 }
+
+inline bool RemoveShortcutFile(const std::wstring& path, std::wstring* detail);
 
 inline bool CreateApplicationShortcuts(const std::wstring& installDirectory,
                                        bool createStartMenu,
@@ -198,44 +259,122 @@ inline bool CreateApplicationShortcuts(const std::wstring& installDirectory,
 
     HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool comInitialized = SUCCEEDED(comResult);
+    if (FAILED(comResult) && comResult != RPC_E_CHANGED_MODE) {
+        if (detail) *detail = L"无法初始化快捷方式 COM 环境: " +
+            FormatError(static_cast<DWORD>(comResult));
+        return false;
+    }
+
     const std::wstring installDir = NormalizeDir(installDirectory);
     const std::wstring appPath = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
     const std::wstring uninstallerPath = pinyin_paths::JoinPath(installDir, L"uninstaller.exe");
+    const std::wstring commonPrograms = CommonProgramsDirectory();
+    const std::wstring userPrograms = CurrentUserProgramsDirectory();
+    const std::wstring publicDesktop = PublicDesktopDirectory();
+    const std::wstring userDesktop = CurrentUserDesktopDirectory();
     bool ok = true;
+    std::wstring errors;
+
+    auto createWithFallback = [&](const std::wstring& commonRoot,
+                                  const std::wstring& userRoot,
+                                  const wchar_t* fileName,
+                                  const std::wstring& targetPath,
+                                  const std::wstring& description) {
+        if (commonRoot.empty() && userRoot.empty()) {
+            AppendShortcutError(&errors, L"无法定位快捷方式目录: " + std::wstring(fileName));
+            return false;
+        }
+        std::wstring attemptError;
+        if (!commonRoot.empty() && CreateShellShortcut(
+                pinyin_paths::JoinPath(commonRoot, fileName), targetPath,
+                installDir, description, &attemptError)) {
+            if (!userRoot.empty()) {
+                std::wstring cleanupError;
+                RemoveShortcutFile(pinyin_paths::JoinPath(userRoot, fileName), &cleanupError);
+            }
+            return true;
+        }
+        if (!attemptError.empty()) AppendShortcutError(&errors, attemptError);
+        attemptError.clear();
+        if (!userRoot.empty() && CreateShellShortcut(
+                pinyin_paths::JoinPath(userRoot, fileName), targetPath,
+                installDir, description, &attemptError)) {
+            if (!commonRoot.empty()) {
+                std::wstring cleanupError;
+                RemoveShortcutFile(pinyin_paths::JoinPath(commonRoot, fileName), &cleanupError);
+            }
+            return true;
+        }
+        if (!attemptError.empty()) AppendShortcutError(&errors, attemptError);
+        return false;
+    };
 
     if (createStartMenu) {
-        const std::wstring programs = CommonProgramsDirectory();
-        if (programs.empty() ||
-            !CreateShellShortcut(pinyin_paths::JoinPath(programs, L"极简拼音输入法.lnk"),
-                appPath, installDir, L"极简拼音输入法", detail) ||
-            !CreateShellShortcut(pinyin_paths::JoinPath(programs, L"卸载极简拼音输入法.lnk"),
-                uninstallerPath, installDir, L"卸载极简拼音输入法", detail)) {
-            ok = false;
-        }
+        ok = createWithFallback(commonPrograms, userPrograms,
+            L"极简拼音输入法.lnk", appPath, L"极简拼音输入法") && ok;
+        ok = createWithFallback(commonPrograms, userPrograms,
+            L"卸载极简拼音输入法.lnk", uninstallerPath, L"卸载极简拼音输入法") && ok;
     }
-    if (ok && createDesktop) {
-        const std::wstring desktop = PublicDesktopDirectory();
-        if (desktop.empty() ||
-            !CreateShellShortcut(pinyin_paths::JoinPath(desktop, L"极简拼音输入法.lnk"),
-                appPath, installDir, L"极简拼音输入法", detail)) {
-            ok = false;
-        }
+    if (createDesktop) {
+        ok = createWithFallback(publicDesktop, userDesktop,
+            L"极简拼音输入法.lnk", appPath, L"极简拼音输入法") && ok;
     }
 
     if (comInitialized) CoUninitialize();
+    if (detail && !ok) *detail = errors;
     return ok;
 }
 
-inline void RemoveApplicationShortcuts() {
-    const std::wstring programs = CommonProgramsDirectory();
-    const std::wstring desktop = PublicDesktopDirectory();
-    if (!programs.empty()) {
-        DeleteFileW(pinyin_paths::JoinPath(programs, L"极简拼音输入法.lnk").c_str());
-        DeleteFileW(pinyin_paths::JoinPath(programs, L"卸载极简拼音输入法.lnk").c_str());
+inline bool RemoveShortcutFile(const std::wstring& path, std::wstring* detail = nullptr) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return true;
+        if (detail) *detail = L"无法访问快捷方式: " + path + L"\r\n" + FormatError(error);
+        return false;
     }
-    if (!desktop.empty()) {
-        DeleteFileW(pinyin_paths::JoinPath(desktop, L"极简拼音输入法.lnk").c_str());
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+        if (detail) *detail = L"快捷方式路径不是文件: " + path;
+        return false;
     }
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    if (DeleteFileW(path.c_str())) return true;
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return true;
+    if (detail) *detail = L"无法删除快捷方式: " + path + L"\r\n" + FormatError(error);
+    return false;
+}
+
+inline bool RemoveApplicationShortcuts(std::wstring* detail = nullptr) {
+    const std::wstring roots[] = {
+        CommonProgramsDirectory(), CurrentUserProgramsDirectory(),
+        PublicDesktopDirectory(), CurrentUserDesktopDirectory()
+    };
+
+    bool ok = true;
+    std::wstring errors;
+    std::set<std::wstring> visited;
+    for (const std::wstring& root : roots) {
+        if (root.empty() || !visited.insert(Lower(root)).second) continue;
+        std::wstring attemptError;
+        if (!RemoveShortcutFile(pinyin_paths::JoinPath(root, L"极简拼音输入法.lnk"),
+                                &attemptError)) {
+            ok = false;
+            AppendShortcutError(&errors, attemptError);
+        }
+        attemptError.clear();
+        if (!RemoveShortcutFile(pinyin_paths::JoinPath(root, L"卸载极简拼音输入法.lnk"),
+                                &attemptError)) {
+            ok = false;
+            AppendShortcutError(&errors, attemptError);
+        }
+    }
+    if (visited.empty()) {
+        if (detail) *detail = L"无法定位开始菜单或桌面目录，快捷方式未清理";
+        return false;
+    }
+    if (detail && !ok) *detail = errors;
+    return ok;
 }
 
 inline bool CopyFileIfMissing(const std::wstring& source, const std::wstring& target) {
@@ -348,7 +487,7 @@ inline bool WriteUninstallEntry(const std::wstring& installDirectory,
     const std::wstring appExe = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
     const std::wstring quotedUninstaller = L"\"" + uninstallerPath + L"\"";
     bool ok = true;
-    ok &= WriteRegistryString(key, L"DisplayName", L"PinyinIME");
+    ok &= WriteRegistryString(key, L"DisplayName", L"极简拼音输入法");
     ok &= WriteRegistryString(key, L"Publisher", L"PinyinIME Project");
     ok &= WriteRegistryString(key, L"DisplayVersion", VersionString());
     ok &= WriteRegistryString(key, L"InstallLocation", installDir);
@@ -463,8 +602,9 @@ public:
         std::vector<std::wstring> existing;
         for (const auto& file : files) if (FileExists(file)) existing.push_back(file);
         if (existing.empty()) return true;
+        registeredFiles_ = existing;
         wchar_t key[CCH_RM_SESSION_KEY + 1] = {};
-        if (RmStartSession(&session_, 0, key) != ERROR_SUCCESS) return true;
+        if (RmStartSession(&session_, 0, key) != ERROR_SUCCESS) return false;
         active_ = true;
         std::vector<LPCWSTR> paths;
         paths.reserve(existing.size());
@@ -472,75 +612,158 @@ public:
         if (RmRegisterResources(session_, (UINT)paths.size(), paths.data(),
                 0, nullptr, 0, nullptr) != ERROR_SUCCESS) {
             End();
+            return false;
         }
         return true;
     }
 
-    enum class Resolution { Proceed, Cancelled };
+    enum class Resolution { Proceed, RebootCleanup, Cancelled, Failed };
 
-    Resolution Resolve(HWND owner) {
+    Resolution Resolve(HWND owner, const wchar_t* actionName = L"安装",
+                       bool uninstallMode = false) {
         if (!active_) return Resolution::Proceed;
-        for (int attempt = 0; attempt < 3; ++attempt) {
+        for (;;) {
             UINT needed = 0, count = 0;
             DWORD reason = 0;
             DWORD result = RmGetList(session_, &needed, &count, nullptr, &reason);
             if (result == ERROR_SUCCESS && needed == 0) return Resolution::Proceed;
-            if (result != ERROR_MORE_DATA && result != ERROR_SUCCESS) return Resolution::Proceed;
+            if (result != ERROR_MORE_DATA && result != ERROR_SUCCESS) return Resolution::Failed;
             if (needed == 0) return Resolution::Proceed;
             std::vector<RM_PROCESS_INFO> processes(needed);
             count = needed;
             result = RmGetList(session_, &needed, &count, processes.data(), &reason);
-            if (result != ERROR_SUCCESS || count == 0) return Resolution::Proceed;
+            if (result != ERROR_SUCCESS) return Resolution::Failed;
+            if (count == 0) return Resolution::Proceed;
+
+            std::vector<RM_PROCESS_INFO> relevant;
+            for (UINT i = 0; i < count; ++i) {
+                // The running uninstaller always owns its own executable. It must
+                // never block the UI; its file is scheduled for reboot cleanup by
+                // the normal delete fallback after this process exits.
+                if (uninstallMode &&
+                    processes[i].Process.dwProcessId == GetCurrentProcessId()) {
+                    continue;
+                }
+                relevant.push_back(processes[i]);
+            }
+            if (relevant.empty()) return Resolution::Proceed;
 
             std::wstring list;
             std::set<std::wstring> unique;
-            for (UINT i = 0; i < count; ++i) {
-                std::wstring name = processes[i].strAppName;
+            for (const auto& process : relevant) {
+                std::wstring name = process.strAppName;
                 if (name.empty()) name = L"未知程序";
-                if (processes[i].strServiceShortName[0]) {
+                if (process.strServiceShortName[0]) {
                     name += L" (服务: ";
-                    name += processes[i].strServiceShortName;
+                    name += process.strServiceShortName;
                     name += L")";
                 }
                 if (unique.insert(Lower(name)).second) list += L"• " + name + L"\n";
             }
 
-            TASKDIALOG_BUTTON buttons[] = {
+            TASKDIALOG_BUTTON installButtons[] = {
                 { 1001, L"重试" },
-                { 1002, L"忽略" }
+                { 1002, L"强制结束" }
+            };
+            TASKDIALOG_BUTTON uninstallButtons[] = {
+                { 1001, L"重试" },
+                { 1003, L"忽略" },
+                { 1002, L"强制结束" }
             };
             std::wstring content =
-                L"以下程序正在使用 PinyinIME：\n\n" + list +
-                L"\n重试：由 Restart Manager 温和关闭这些程序，安装后自动重启。\n"
-                L"忽略：继续安装，被占用文件将在下次重启时替换。\n"
-                L"取消：退出安装。";
+                L"以下程序正在使用极简拼音输入法：\n\n" + list;
+            if (uninstallMode) {
+                content +=
+                    L"\n重试：不关闭进程、不删除任何文件，只重新检查占用。\n"
+                    L"忽略：继续卸载，占用文件将在下次重启 Windows 时自动删除。\n"
+                    L"强制结束：立即强制终止这些程序，未保存的数据可能丢失。\n"
+                    L"取消：取消卸载，卸载不会完成。";
+            } else {
+                content +=
+                    L"\n重试：由 Restart Manager 温和关闭这些程序，安装后自动重启。\n"
+                    L"强制结束：立即强制终止这些程序，未保存的数据可能丢失。\n"
+                    L"取消：退出安装。";
+            }
+            const std::wstring windowTitle = std::wstring(L"极简拼音输入法") + actionName + L"程序";
             TASKDIALOGCONFIG config = {};
             config.cbSize = sizeof(config);
             config.hwndParent = owner;
             config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
-            config.pszWindowTitle = L"PinyinIME 安装程序";
+            config.pszWindowTitle = windowTitle.c_str();
             config.pszMainIcon = TD_WARNING_ICON;
             config.pszMainInstruction = L"部分文件正在被使用";
             config.pszContent = content.c_str();
-            config.pButtons = buttons;
-            config.cButtons = ARRAYSIZE(buttons);
+            config.pButtons = uninstallMode ? uninstallButtons : installButtons;
+            config.cButtons = uninstallMode ? ARRAYSIZE(uninstallButtons)
+                                            : ARRAYSIZE(installButtons);
             config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+            config.nDefaultButton = 1001;
             int selected = IDCANCEL;
-            if (FAILED(TaskDialogIndirect(&config, &selected, nullptr, nullptr)))
-                selected = IDYES;
+            if (FAILED(TaskDialogIndirect(&config, &selected, nullptr, nullptr))) {
+                MessageBoxW(owner, L"无法显示文件占用提示。请取消本次操作后重试。",
+                            L"极简拼音输入法", MB_OK | MB_ICONERROR);
+                return Resolution::Failed;
+            }
             if (selected == IDCANCEL) return Resolution::Cancelled;
-            if (selected == 1002) return Resolution::Proceed;
+            if (selected == 1003 && uninstallMode) {
+                return Resolution::RebootCleanup;
+            }
+            if (selected == 1001) {
+                if (!uninstallMode && RmShutdown(session_, 0, nullptr) == ERROR_SUCCESS) {
+                    restartApplications_ = true;
+                    Sleep(1000);
+                }
+                continue;
+            }
 
-            if (RmShutdown(session_, 0, nullptr) == ERROR_SUCCESS) {
-                restartApplications_ = true;
-                Sleep(1000);
+            if (selected == 1002) {
+                bool terminatedAny = false;
+                bool failedAny = false;
+                for (const auto& processInfo : relevant) {
+                    const DWORD processId = processInfo.Process.dwProcessId;
+                    if (processId == 0 || processId == GetCurrentProcessId()) continue;
+                    HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE,
+                                                 FALSE, processId);
+                    if (!process) {
+                        failedAny = true;
+                        continue;
+                    }
+                    if (TerminateProcess(process, 1)) {
+                        terminatedAny = true;
+                        WaitForSingleObject(process, 5000);
+                    } else {
+                        failedAny = true;
+                    }
+                    CloseHandle(process);
+                }
+                if (terminatedAny || failedAny) Sleep(700);
+                if (!terminatedAny && failedAny) {
+                    MessageBoxW(owner,
+                        L"无法强制结束占用文件的程序。\r\n\r\n"
+                        L"请在任务管理器中手动结束后重试。",
+                        L"极简拼音输入法强制结束失败", MB_OK | MB_ICONWARNING);
+                }
+                continue;
             }
         }
-        return Resolution::Proceed;
     }
 
     void RestartApplications() {
-        if (active_ && restartApplications_ && !restarted_) { RmRestart(session_, 0, nullptr); restarted_ = true; }
+        if (active_ && restartApplications_ && !restarted_) {
+            RmRestart(session_, 0, nullptr);
+            restarted_ = true;
+        }
+    }
+
+    bool ScheduleRegisteredResourcesForReboot() {
+        for (const auto& path : registeredFiles_) {
+            if (!FileExists(path)) continue;
+            SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (!MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void End() {
@@ -555,6 +778,7 @@ private:
     bool active_ = false;
     bool restartApplications_ = false;
     bool restarted_ = false;
+    std::vector<std::wstring> registeredFiles_;
 };
 
 inline bool ScheduleDeleteOnReboot(const std::wstring& path) {
@@ -587,8 +811,10 @@ inline bool CopyFileWithRebootFallback(const std::wstring& source,
 }
 
 inline size_t DeleteTreeWithRebootFallback(const std::wstring& directory,
-                                           bool& rebootRequired) {
+                                           bool& rebootRequired,
+                                           size_t* failed = nullptr) {
     size_t pending = 0;
+    if (!DirectoryExists(directory)) return pending;
     WIN32_FIND_DATAW data = {};
     HANDLE find = FindFirstFileW(pinyin_paths::JoinPath(directory, L"*").c_str(), &data);
     if (find != INVALID_HANDLE_VALUE) {
@@ -596,13 +822,26 @@ inline size_t DeleteTreeWithRebootFallback(const std::wstring& directory,
             if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
             const std::wstring child = pinyin_paths::JoinPath(directory, data.cFileName);
             if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                pending += DeleteTreeWithRebootFallback(child, rebootRequired);
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                    if (!RemoveDirectoryW(child.c_str())) {
+                        if (ScheduleDeleteOnReboot(child)) {
+                            ++pending;
+                            rebootRequired = true;
+                        } else if (failed) {
+                            ++*failed;
+                        }
+                    }
+                } else {
+                    pending += DeleteTreeWithRebootFallback(child, rebootRequired, failed);
+                }
             } else {
                 SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
                 if (!DeleteFileW(child.c_str())) {
                     if (ScheduleDeleteOnReboot(child)) {
                         ++pending;
                         rebootRequired = true;
+                    } else if (failed) {
+                        ++*failed;
                     }
                 }
             }
@@ -613,6 +852,8 @@ inline size_t DeleteTreeWithRebootFallback(const std::wstring& directory,
         if (ScheduleDeleteOnReboot(directory)) {
             ++pending;
             rebootRequired = true;
+        } else if (failed) {
+            ++*failed;
         }
     }
     return pending;

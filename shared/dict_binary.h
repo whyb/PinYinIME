@@ -453,6 +453,59 @@ public:
 
         pruneBeam(states[key.size()]);
         std::vector<Path> completed = std::move(states[key.size()]);
+
+        // Incremental typing often leaves the final syllable unfinished. The
+        // exact-token lattice cannot cover that tail, so a complete-only
+        // composer would return no candidates until the next letter completes
+        // the syllable. Fall back to the longest fully parseable prefix plus
+        // prefix-matched completions for the unfinished tail. This is a general
+        // property of the dictionary, not a list of accepted input strings.
+        if (completed.empty()) {
+            size_t prefixEnd = key.size() - 1;
+            while (prefixEnd > 0 && states[prefixEnd].empty()) --prefixEnd;
+
+            const std::string unfinishedTail = key.substr(prefixEnd);
+            std::unordered_map<std::string, int> tailMatches;
+            const int maxPerKey = unfinishedTail.size() <= 2 ? 4 : 8;
+            prefixSearch(unfinishedTail, tailMatches, maxPerKey, 6);
+
+            if (!tailMatches.empty()) {
+                std::vector<std::pair<std::string, int>> tailCandidates(
+                    tailMatches.begin(), tailMatches.end());
+                std::sort(tailCandidates.begin(), tailCandidates.end(),
+                          [](const auto& a, const auto& b) {
+                              if (a.second != b.second) return a.second > b.second;
+                              return a.first < b.first;
+                          });
+                if (tailCandidates.size() > 64) tailCandidates.resize(64);
+
+                pruneBeam(states[prefixEnd]);
+                const size_t baseLimit = (std::min)(states[prefixEnd].size(),
+                                                     static_cast<size_t>(12));
+                constexpr double kFrequencyDenominator = 1.0e7;
+                constexpr double kTokenPenalty = 8.0;
+                constexpr double kCharReward = 1.0;
+                constexpr double kPartialTailPenalty = 1.0;
+
+                for (size_t baseIndex = 0; baseIndex < baseLimit; ++baseIndex) {
+                    const Path& base = states[prefixEnd][baseIndex];
+                    for (const auto& match : tailCandidates) {
+                        Path candidate = base;
+                        candidate.text += match.first;
+                        candidate.score +=
+                            std::log((static_cast<double>(match.second) + 1.0) /
+                                     kFrequencyDenominator) -
+                            kTokenPenalty +
+                            kCharReward * static_cast<double>(utf8CharLength(match.first)) -
+                            kPartialTailPenalty;
+                        candidate.tokenCount++;
+                        candidate.lastKeyLength = unfinishedTail.size();
+                        completed.push_back(std::move(candidate));
+                    }
+                }
+            }
+        }
+
         if (completed.empty()) return out;
         std::sort(completed.begin(), completed.end(), [](const Path& a, const Path& b) {
             return a.score > b.score;

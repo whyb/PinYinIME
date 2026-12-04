@@ -38,7 +38,7 @@ STDAPI DllRegisterServer() {
         0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKeyClsid, nullptr);
     if (res != ERROR_SUCCESS) return E_FAIL;
     RegSetValueExW(hKeyClsid, nullptr, 0, REG_SZ,
-        (const BYTE*)L"PinyinIME TSF Text Service", 56);
+        (const BYTE*)L"极简拼音输入法 TSF 文本服务", 56);
 
     // InprocServer32 子键
     HKEY hKeyInproc = nullptr;

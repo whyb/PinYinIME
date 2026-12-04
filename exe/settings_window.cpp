@@ -36,7 +36,7 @@ namespace {
 using namespace Gdiplus;
 
 constexpr wchar_t kSettingsClass[] = L"PinyinIMESettingsRedesign";
-constexpr wchar_t kSettingsTitle[] = L"PinyinIME 设置";
+constexpr wchar_t kSettingsTitle[] = L"极简拼音输入法";
 
 enum UiId : int {
     NavGeneral = 100,
@@ -1035,8 +1035,7 @@ struct SettingsWindow::Impl {
         options.maxWidth = boardWidth - S(24, dpi);
         options.maxHeight = boardHeight - S(settings.verticalLayout ? 2 : 31, dpi);
         options.selectedIndex = 0;
-        options.composition = L"nihao";
-        options.includeComposition = true;
+        options.includeComposition = false;
         options.candidates = std::move(samples);
         options.showGear = settings.showSettingsGear;
 
@@ -1186,7 +1185,7 @@ struct SettingsWindow::Impl {
         FillCircle(graphics, MakeRect(18, 455, 26, 463, dpi), statusColor);
         DrawTextLine(hdc, statusText, MakeRect(33, 444, 540, 478, dpi),
                      fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        DrawTextLine(hdc, std::wstring(L"PinyinIME ") + PINYINIME_VERSION, MakeRect(472, 444, 570, 478, dpi),
+        DrawTextLine(hdc, std::wstring(L"极简拼音输入法 ") + PINYINIME_VERSION, MakeRect(472, 444, 570, 478, dpi),
                      fontTiny, RGB(144, 157, 145), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -1211,7 +1210,7 @@ struct SettingsWindow::Impl {
             DrawTextLine(hdc, L"拼", MakeRect(16, 9, 42, 35, dpi), fontBold,
                          RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
-        DrawTextLine(hdc, L"PinyinIME", MakeRect(52, 7, 220, 27, dpi),
+        DrawTextLine(hdc, L"极简拼音输入法", MakeRect(52, 7, 220, 27, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"设置", MakeRect(52, 24, 220, 39, dpi),
                      fontTiny, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -2027,7 +2026,7 @@ void SettingsWindow::show(HINSTANCE instance, HWND parent, SettingsWindowCallbac
 
     const int width = S(720, dpi);
     const int height = S(480, dpi);
-    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_APPWINDOW,
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW,
         kSettingsClass, kSettingsTitle, WS_POPUP | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, width, height,
         parent, nullptr, instance, self);
@@ -2042,7 +2041,7 @@ void SettingsWindow::show(HINSTANCE instance, HWND parent, SettingsWindowCallbac
         const RECT& work = monitorInfo.rcWork;
         const int x = work.left + ((work.right - work.left) - width) / 2;
         const int y = work.top + ((work.bottom - work.top) - height) / 2;
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, nullptr, x, y, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
     } else {
         ShowWindow(hwnd, SW_SHOWNORMAL);
     }

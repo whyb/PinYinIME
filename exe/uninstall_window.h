@@ -175,7 +175,7 @@ struct UninstallWindow {
                 int titleH = self->S(32);
                 SetTextColor(hdc, self->m_textColor);
                 RECT titleRc = { self->S(15), 0, rc.right - self->S(40), titleH };
-                DrawTextW(hdc, L"PinyinIME 卸载进度", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(hdc, L"极简拼音输入法卸载进度", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                 // 关闭按钮 ✕
                 int btnSize = self->S(22), btnX = rc.right - self->S(30), btnY = (titleH - btnSize) / 2;
@@ -278,7 +278,7 @@ struct UninstallWindow {
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, self->m_textColor);
                 std::wstring tips = L"💡 提示:\n"
-                    L"• 卸载后 \"PinyinIME\" 将从系统键盘列表中移除\n"
+                    L"• 卸载后 \"极简拼音输入法\" 将从系统键盘列表中移除\n"
                     L"• 后台词库服务 (PinyinIMEDictService.exe) \n"
                     L"• 如 DLL 仍被占用, 请关闭所有使用该输入法的程序\n"
                     L"• 或注销/重启 Windows 后即可替换 DLL 文件\n"
@@ -448,7 +448,7 @@ struct UninstallWindow {
             HFONT hOld = (HFONT)SelectObject(hdc, m_hFont);
 
             std::wstring tips = L"💡 提示:\n"
-                L"• 卸载后 \"PinyinIME\" 将从系统键盘列表中移除\n"
+                L"• 卸载后 \"极简拼音输入法\" 将从系统键盘列表中移除\n"
                 L"• 如 DLL 仍被占用, 请关闭所有使用该输入法的程序\n"
                 L"• 或注销/重启 Windows 后即可替换 DLL 文件\n"
                 L"• PinyinIME.exe 配置工具可手动打开, 不会开机自动运行";
@@ -926,7 +926,7 @@ struct UninstallWindow {
         RegisterClassExW(&wc);
 
         HWND hDlg = CreateWindowExW(WS_EX_TOPMOST,
-            L"PinyinIMEUninstall", L"PinyinIME 卸载进度",
+            L"PinyinIMEUninstall", L"极简拼音输入法卸载进度",
             WS_POPUP,
             CW_USEDEFAULT, CW_USEDEFAULT, S(530), S(300),
             hParent, nullptr, hInst, uw);

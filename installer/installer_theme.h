@@ -5,15 +5,18 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <windowsx.h>
+#include <gdiplus.h>
 #include "installer_resources.h"
-#include <string>
 #include <algorithm>
+#include <string>
 
 namespace installer_theme {
+
 struct Palette {
     COLORREF window = RGB(244, 247, 243);
     COLORREF title = RGB(251, 252, 250);
     COLORREF card = RGB(255, 255, 255);
+    COLORREF group = RGB(249, 251, 248);
     COLORREF border = RGB(224, 232, 223);
     COLORREF borderStrong = RGB(207, 220, 206);
     COLORREF text = RGB(35, 52, 39);
@@ -25,69 +28,455 @@ struct Palette {
     COLORREF dangerSoft = RGB(253, 237, 237);
     COLORREF success = RGB(47, 132, 78);
 };
-inline Palette& Colors() { static Palette p; return p; }
-inline int Dpi(HWND hwnd) { HDC dc=GetDC(hwnd); int d=dc?GetDeviceCaps(dc,LOGPIXELSY):96; if(dc)ReleaseDC(hwnd,dc); return d?d:96; }
-inline int Scale(HWND hwnd,int v){return MulDiv(v,Dpi(hwnd),96);}
-inline RECT DluRect(HWND hwnd,int l,int t,int r,int b){RECT x{l,t,r,b};MapDialogRect(hwnd,&x);return x;}
-inline void FillRectColor(HDC dc,const RECT& r,COLORREF c){HBRUSH b=CreateSolidBrush(c);FillRect(dc,&r,b);DeleteObject(b);}
-inline void FillRoundRect(HDC dc,const RECT& r,int radius,COLORREF fill,COLORREF border=CLR_INVALID){
- HBRUSH b=CreateSolidBrush(fill);HPEN p=CreatePen(PS_SOLID,1,border==CLR_INVALID?fill:border);
- HGDIOBJ ob=SelectObject(dc,b);HGDIOBJ op=SelectObject(dc,p);RoundRect(dc,r.left,r.top,r.right,r.bottom,radius,radius);
- SelectObject(dc,op);SelectObject(dc,ob);DeleteObject(p);DeleteObject(b);}
-inline void DrawTextLine(HDC dc,const std::wstring& s,const RECT& r,HFONT f,COLORREF c,UINT flags){
- HGDIOBJ old=SelectObject(dc,f);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,c);RECT x=r;
- DrawTextW(dc,s.c_str(),(int)s.size(),&x,flags);SelectObject(dc,old);}
-inline HBRUSH WindowBrush(){static HBRUSH b=CreateSolidBrush(Colors().window);return b;}
-inline HFONT CreateUiFont(HWND hwnd,int px,int weight){return CreateFontW(-Scale(hwnd,px),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");}
 
-struct FontSet { HFONT body=nullptr; HFONT bold=nullptr; HFONT smallFont=nullptr; HFONT title=nullptr; };
-inline FontSet* GetFonts(HWND hwnd){return reinterpret_cast<FontSet*>(GetPropW(hwnd,L"PinyinThemeFonts"));}
-inline void SetChildFont(HWND child,HFONT font){SendMessageW(child,WM_SETFONT,(WPARAM)font,TRUE);}
-inline void Apply(HWND hwnd){
- FontSet* f=new FontSet();f->body=CreateUiFont(hwnd,13,FW_NORMAL);f->bold=CreateUiFont(hwnd,13,FW_BOLD);
- f->smallFont=CreateUiFont(hwnd,12,FW_NORMAL);f->title=CreateUiFont(hwnd,18,FW_BOLD);
- SetPropW(hwnd,L"PinyinThemeFonts",(HANDLE)f);
- EnumChildWindows(hwnd,[](HWND child,LPARAM p)->BOOL{FontSet* set=(FontSet*)p;wchar_t cls[64]={};GetClassNameW(child,cls,64);
-  HFONT font=_wcsicmp(cls,L"Button")==0?set->bold:set->body;SetChildFont(child,font);return TRUE;},(LPARAM)f);
- SetChildFont(GetDlgItem(hwnd,IDC_HEADER_TITLE),f->bold);SetChildFont(GetDlgItem(hwnd,IDC_HEADER_SUBTITLE),f->smallFont);
- SetChildFont(GetDlgItem(hwnd,IDC_WELCOME_TITLE),f->title);SetChildFont(GetDlgItem(hwnd,IDC_PROGRESS_TITLE),f->title);
- SetChildFont(GetDlgItem(hwnd,IDC_FINISH_TITLE),f->title);SetChildFont(GetDlgItem(hwnd,IDC_CONFIRM_TITLE),f->title);
- RECT wr;GetWindowRect(hwnd,&wr);int w=wr.right-wr.left,h=wr.bottom-wr.top;
- HRGN region=CreateRoundRectRgn(0,0,w+1,h+1,Scale(hwnd,28),Scale(hwnd,28));if(region)SetWindowRgn(hwnd,region,TRUE);
- SendDlgItemMessageW(hwnd,IDC_PROGRESS_BAR,PBM_SETBARCOLOR,0,Colors().accent);
- SendDlgItemMessageW(hwnd,IDC_PROGRESS_BAR,PBM_SETBKCOLOR,0,Colors().card);
-}
-inline void Cleanup(HWND hwnd){FontSet* f=GetFonts(hwnd);if(!f)return;DeleteObject(f->body);DeleteObject(f->bold);DeleteObject(f->smallFont);DeleteObject(f->title);delete f;RemovePropW(hwnd,L"PinyinThemeFonts");}
+inline Palette& Colors() { static Palette value; return value; }
 
-inline void PaintShell(HWND hwnd,HDC dc,bool compact){
- RECT client;GetClientRect(hwnd,&client);FillRectColor(dc,client,Colors().window);
- RECT header=DluRect(hwnd,0,0,420,54);FillRectColor(dc,header,Colors().title);
- RECT line=DluRect(hwnd,0,53,420,54);FillRectColor(dc,line,Colors().border);
- RECT card=DluRect(hwnd,16,64,404,compact?216:232);FillRoundRect(dc,card,Scale(hwnd,10),Colors().card,Colors().border);
- HPEN pen=CreatePen(PS_SOLID,1,Colors().borderStrong);HGDIOBJ oldPen=SelectObject(dc,pen);HGDIOBJ oldBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
- RoundRect(dc,client.left,client.top,client.right,client.bottom,Scale(hwnd,28),Scale(hwnd,28));SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);
+inline UINT Dpi(HWND hwnd) {
+    HDC dc = GetDC(hwnd);
+    UINT value = dc ? static_cast<UINT>(GetDeviceCaps(dc, LOGPIXELSY)) : 96;
+    if (dc) ReleaseDC(hwnd, dc);
+    return value ? value : 96;
 }
 
-inline void DrawOwnerButton(const DRAWITEMSTRUCT& item){
- FontSet* fonts=GetFonts(item.hwndItem); if(!fonts)return;
- const bool primary=item.CtlID==IDC_PRIMARY_BUTTON, close=item.CtlID==IDC_CLOSE_BUTTON;
- const bool checked=SendMessageW(item.hwndItem,BM_GETCHECK,0,0)==BST_CHECKED;
- wchar_t text[256]={}; GetWindowTextW(item.hwndItem,text,256);
- if(close){ FillRoundRect(item.hDC,item.rcItem,Scale(item.hwndItem,8),Colors().card); HPEN pen=CreatePen(PS_SOLID,1,Colors().muted); HGDIOBJ op=SelectObject(item.hDC,pen); int cx=(item.rcItem.left+item.rcItem.right)/2,cy=(item.rcItem.top+item.rcItem.bottom)/2,r=Scale(item.hwndItem,5); MoveToEx(item.hDC,cx-r,cy-r,nullptr);LineTo(item.hDC,cx+r,cy+r);MoveToEx(item.hDC,cx+r,cy-r,nullptr);LineTo(item.hDC,cx-r,cy+r);SelectObject(item.hDC,op);DeleteObject(pen);return; }
- if(item.CtlID==IDC_CREATE_START_MENU||item.CtlID==IDC_CREATE_DESKTOP||item.CtlID==IDC_LAUNCH_SETTINGS||item.CtlID==IDC_PRESERVE_DATA){
-  int box=Scale(item.hwndItem,15),x=item.rcItem.left,y=(item.rcItem.top+item.rcItem.bottom-box)/2; RECT br{x,y,x+box,y+box};
-  FillRoundRect(item.hDC,br,Scale(item.hwndItem,4),checked?Colors().accent:Colors().card,checked?Colors().accent:Colors().borderStrong);
-  if(checked){HPEN p=CreatePen(PS_SOLID,2,RGB(255,255,255));HGDIOBJ op=SelectObject(item.hDC,p);MoveToEx(item.hDC,x+3,y+8,nullptr);LineTo(item.hDC,x+6,y+11);LineTo(item.hDC,x+12,y+4);SelectObject(item.hDC,op);DeleteObject(p);}
-  RECT tr{x+box+Scale(item.hwndItem,8),item.rcItem.top,item.rcItem.right,item.rcItem.bottom}; DrawTextLine(item.hDC,text,tr,fonts->body,Colors().text,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS); return; }
- COLORREF fill=primary?Colors().accent:Colors().card, border=primary?Colors().accent:Colors().borderStrong; COLORREF tc=primary?RGB(255,255,255):Colors().text;
- if(item.itemState&ODS_SELECTED){fill=primary?Colors().accentHover:Colors().accentSoft;} if(item.itemState&ODS_DISABLED){fill=Colors().border;border=Colors().border;tc=Colors().muted;}
- FillRoundRect(item.hDC,item.rcItem,Scale(item.hwndItem,7),fill,border); RECT tr=item.rcItem; DrawTextLine(item.hDC,text,tr,fonts->bold,tc,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+inline int Scale(HWND hwnd, int value) {
+    return std::max(1, MulDiv(value, static_cast<int>(Dpi(hwnd)), 96));
 }
 
-inline HBRUSH ControlColor(HWND hwnd,UINT msg,HDC dc,LPARAM child){ Palette& c=Colors(); int id=GetDlgCtrlID((HWND)child); if(msg==WM_CTLCOLORDLG)return WindowBrush(); if(msg==WM_CTLCOLORSTATIC||msg==WM_CTLCOLORBTN){SetBkMode(dc,TRANSPARENT);SetTextColor(dc,(id==IDC_HEADER_SUBTITLE||id==IDC_MODE_HINT||id==IDC_PROGRESS_STATUS||id==IDC_FINISH_MESSAGE||id==IDC_CONFIRM_MESSAGE||id==IDC_FINISH_DETAIL)?c.muted:c.text);return (HBRUSH)GetStockObject(HOLLOW_BRUSH);} if(msg==WM_CTLCOLOREDIT||msg==WM_CTLCOLORLISTBOX){SetBkColor(dc,c.card);SetTextColor(dc,c.text);static HBRUSH edit=CreateSolidBrush(c.card);return edit;} return WindowBrush(); }
-inline bool HandleDrawItem(const DRAWITEMSTRUCT& item){ if(item.CtlType!=ODT_BUTTON)return false; DrawOwnerButton(item); return true; }
-inline void ToggleCheck(HWND dialog,int id){ int now=IsDlgButtonChecked(dialog,id); CheckDlgButton(dialog,id,now==BST_CHECKED?BST_UNCHECKED:BST_CHECKED); InvalidateRect(GetDlgItem(dialog,id),nullptr,TRUE); }
-inline bool IsCaptionPoint(HWND hwnd,LPARAM lp){ POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}; ScreenToClient(hwnd,&pt); return pt.y>=0&&pt.y<Scale(hwnd,54); }
-inline void Paint(HWND hwnd,bool compact){ PAINTSTRUCT ps{}; HDC dc=BeginPaint(hwnd,&ps); PaintShell(hwnd,dc,compact); EndPaint(hwnd,&ps); }
+inline RECT DluRect(HWND hwnd, int left, int top, int right, int bottom) {
+    RECT rect{left, top, right, bottom};
+    MapDialogRect(hwnd, &rect);
+    return rect;
+}
+
+inline Gdiplus::Color ToColor(COLORREF color, BYTE alpha = 255) {
+    return Gdiplus::Color(alpha, GetRValue(color), GetGValue(color), GetBValue(color));
+}
+
+inline COLORREF MixColor(COLORREF a, COLORREF b, int percentB) {
+    percentB = std::clamp(percentB, 0, 100);
+    const int percentA = 100 - percentB;
+    return RGB((GetRValue(a) * percentA + GetRValue(b) * percentB) / 100,
+               (GetGValue(a) * percentA + GetGValue(b) * percentB) / 100,
+               (GetBValue(a) * percentA + GetBValue(b) * percentB) / 100);
+}
+
+inline void AddRoundRect(Gdiplus::GraphicsPath& path, const RECT& rect, int radius) {
+    const int width = rect.right - rect.left;
+    const int height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0) return;
+    path.Reset();
+    path.StartFigure();
+    if (radius <= 0) {
+        path.AddRectangle(Gdiplus::Rect(rect.left, rect.top, width, height));
+        path.CloseFigure();
+        return;
+    }
+    const int diameter = std::max(2, std::min({radius * 2, width, height}));
+    path.AddArc(rect.left, rect.top, diameter, diameter, 180.0f, 90.0f);
+    path.AddArc(rect.right - diameter, rect.top, diameter, diameter, 270.0f, 90.0f);
+    path.AddArc(rect.right - diameter, rect.bottom - diameter, diameter, diameter, 0.0f, 90.0f);
+    path.AddArc(rect.left, rect.bottom - diameter, diameter, diameter, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+inline void FillRoundRect(HDC dc, const RECT& rect, int radius, COLORREF color,
+                          BYTE alpha = 255) {
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::GraphicsPath path;
+    AddRoundRect(path, rect, radius);
+    Gdiplus::SolidBrush brush(ToColor(color, alpha));
+    graphics.FillPath(&brush, &path);
+}
+
+inline void StrokeRoundRect(HDC dc, const RECT& rect, int radius, COLORREF color,
+                            int width = 1, BYTE alpha = 255) {
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::GraphicsPath path;
+    AddRoundRect(path, rect, radius);
+    Gdiplus::Pen pen(ToColor(color, alpha), static_cast<Gdiplus::REAL>(std::max(1, width)));
+    graphics.DrawPath(&pen, &path);
+}
+
+inline void FillRectColor(HDC dc, const RECT& rect, COLORREF color) {
+    HBRUSH brush = CreateSolidBrush(color);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+
+inline HFONT CreateUiFont(HWND hwnd, int logicalPx, int weight) {
+    return CreateFontW(-Scale(hwnd, logicalPx), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+}
+
+struct FontSet {
+    HFONT body = nullptr;
+    HFONT bold = nullptr;
+    HFONT smallFont = nullptr;
+    HFONT title = nullptr;
+};
+
+inline FontSet* GetFonts(HWND hwnd) {
+    return reinterpret_cast<FontSet*>(GetPropW(hwnd, L"PinyinInstallerThemeFonts"));
+}
+
+inline void SetChildFont(HWND child, HFONT font) {
+    if (child && font) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+}
+
+inline void DrawTextLine(HDC dc, const std::wstring& text, RECT rect, HFONT font,
+                         COLORREF color, UINT flags) {
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rect, flags);
+    SelectObject(dc, oldFont);
+}
+
+inline HBRUSH WindowBrush() {
+    static HBRUSH brush = CreateSolidBrush(Colors().window);
+    return brush;
+}
+
+inline HBRUSH TitleBrush() {
+    static HBRUSH brush = CreateSolidBrush(Colors().title);
+    return brush;
+}
+
+inline HBRUSH CardBrush() {
+    static HBRUSH brush = CreateSolidBrush(Colors().card);
+    return brush;
+}
+
+inline bool IsCheckboxControl(int id) {
+    return id == IDC_CREATE_START_MENU || id == IDC_CREATE_DESKTOP ||
+           id == IDC_LAUNCH_SETTINGS || id == IDC_PRESERVE_DATA;
+}
+
+inline bool IsCheckStateChecked(HWND button) {
+    return GetPropW(button, L"PinyinInstallerButtonChecked") != nullptr;
+}
+
+inline bool GetCheckState(HWND dialog, int id) {
+    HWND button = GetDlgItem(dialog, id);
+    return button && IsCheckStateChecked(button);
+}
+
+inline void SetCheckState(HWND dialog, int id, bool checked) {
+    HWND button = GetDlgItem(dialog, id);
+    if (!button) return;
+    if (checked) SetPropW(button, L"PinyinInstallerButtonChecked", reinterpret_cast<HANDLE>(1));
+    else RemovePropW(button, L"PinyinInstallerButtonChecked");
+    InvalidateRect(button, nullptr, FALSE);
+}
+
+inline void TrackOwnerButton(HWND button) {
+    TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, button, 0};
+    TrackMouseEvent(&tracking);
+}
+
+inline LRESULT CALLBACK HeaderHitTestSubclass(HWND hwnd, UINT message, WPARAM wParam,
+                                                 LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    if (message == WM_NCHITTEST) return HTTRANSPARENT;
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+inline LRESULT CALLBACK OwnerButtonSubclass(HWND hwnd, UINT message, WPARAM wParam,
+                                             LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    switch (message) {
+    case WM_MOUSEMOVE:
+        if (!GetPropW(hwnd, L"PinyinInstallerButtonHot")) {
+            SetPropW(hwnd, L"PinyinInstallerButtonHot", reinterpret_cast<HANDLE>(1));
+            TrackOwnerButton(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        RemovePropW(hwnd, L"PinyinInstallerButtonHot");
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && IsWindowEnabled(hwnd)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_ENABLE:
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS: {
+        LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return result;
+    }
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+inline void DestroyFonts(HWND hwnd) {
+    FontSet* fonts = GetFonts(hwnd);
+    if (!fonts) return;
+    DeleteObject(fonts->body);
+    DeleteObject(fonts->bold);
+    DeleteObject(fonts->smallFont);
+    DeleteObject(fonts->title);
+    delete fonts;
+    RemovePropW(hwnd, L"PinyinInstallerThemeFonts");
+}
+
+inline void MakeFrameless(HWND hwnd) {
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    style &= ~(WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    exStyle &= ~WS_EX_DLGMODALFRAME;
+    exStyle |= WS_EX_APPWINDOW | WS_EX_TOPMOST;
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+inline void UpdateWindowRegion(HWND hwnd) {
+    RECT window{};
+    GetWindowRect(hwnd, &window);
+    const int width = window.right - window.left;
+    const int height = window.bottom - window.top;
+    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1,
+                                     Scale(hwnd, 14), Scale(hwnd, 14));
+    if (region) SetWindowRgn(hwnd, region, TRUE);
+}
+
+inline void Apply(HWND hwnd) {
+    DestroyFonts(hwnd);
+    FontSet* fonts = new FontSet();
+    fonts->body = CreateUiFont(hwnd, 13, FW_NORMAL);
+    fonts->bold = CreateUiFont(hwnd, 13, FW_SEMIBOLD);
+    fonts->smallFont = CreateUiFont(hwnd, 11, FW_NORMAL);
+    fonts->title = CreateUiFont(hwnd, 21, FW_SEMIBOLD);
+    SetPropW(hwnd, L"PinyinInstallerThemeFonts", reinterpret_cast<HANDLE>(fonts));
+
+    EnumChildWindows(hwnd, [](HWND child, LPARAM parameter) -> BOOL {
+        FontSet* set = reinterpret_cast<FontSet*>(parameter);
+        wchar_t className[64]{};
+        GetClassNameW(child, className, 64);
+        SetChildFont(child, _wcsicmp(className, L"Button") == 0 ? set->bold : set->body);
+        if ((GetWindowLongPtrW(child, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW) {
+            SetWindowSubclass(child, OwnerButtonSubclass,
+                              static_cast<UINT_PTR>(GetDlgCtrlID(child)), 0);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(fonts));
+
+    SetChildFont(GetDlgItem(hwnd, IDC_HEADER_TITLE), fonts->bold);
+    SetChildFont(GetDlgItem(hwnd, IDC_HEADER_SUBTITLE), fonts->smallFont);
+    SetChildFont(GetDlgItem(hwnd, IDC_WELCOME_TITLE), fonts->title);
+    SetChildFont(GetDlgItem(hwnd, IDC_PROGRESS_TITLE), fonts->title);
+    SetChildFont(GetDlgItem(hwnd, IDC_FINISH_TITLE), fonts->title);
+    SetChildFont(GetDlgItem(hwnd, IDC_CONFIRM_TITLE), fonts->title);
+
+    const int headerIds[] = {IDC_HEADER_ICON, IDC_HEADER_TITLE, IDC_HEADER_SUBTITLE};
+    for (int id : headerIds) {
+        if (HWND child = GetDlgItem(hwnd, id)) {
+            SetWindowSubclass(child, HeaderHitTestSubclass, static_cast<UINT_PTR>(id), 0);
+        }
+    }
+
+    SendDlgItemMessageW(hwnd, IDC_PROGRESS_BAR, PBM_SETBARCOLOR, 0, Colors().accent);
+    SendDlgItemMessageW(hwnd, IDC_PROGRESS_BAR, PBM_SETBKCOLOR, 0, Colors().card);
+    SendMessageW(hwnd, DM_SETDEFID, IDC_PRIMARY_BUTTON, 0);
+    UpdateWindowRegion(hwnd);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+inline void Cleanup(HWND hwnd) {
+    DestroyFonts(hwnd);
+}
+
+inline void Paint(HWND hwnd, HDC dc, int cardBottom) {
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    FillRectColor(dc, client, Colors().window);
+
+    RECT header{0, 0, client.right, Scale(hwnd, 44)};
+    FillRectColor(dc, header, Colors().title);
+    RECT line{0, Scale(hwnd, 44) - Scale(hwnd, 1),
+              client.right, Scale(hwnd, 44)};
+    FillRectColor(dc, line, Colors().border);
+
+    RECT card{Scale(hwnd, 18), Scale(hwnd, 56),
+              client.right - Scale(hwnd, 18), Scale(hwnd, cardBottom)};
+    FillRoundRect(dc, card, Scale(hwnd, 12), Colors().card);
+    StrokeRoundRect(dc, card, Scale(hwnd, 12), Colors().border);
+
+    RECT border{client.left, client.top, client.right - 1, client.bottom - 1};
+    StrokeRoundRect(dc, border, Scale(hwnd, 14), Colors().borderStrong);
+}
+
+inline void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
+    HWND parent = GetParent(item.hwndItem);
+    FontSet* fonts = GetFonts(parent);
+    if (!fonts || item.CtlType != ODT_BUTTON) return;
+
+    const bool primary = item.CtlID == IDC_PRIMARY_BUTTON;
+    const bool close = item.CtlID == IDC_CLOSE_BUTTON;
+    const bool checkbox = IsCheckboxControl(item.CtlID);
+    const bool hot = GetPropW(item.hwndItem, L"PinyinInstallerButtonHot") != nullptr;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const bool focused = (item.itemState & ODS_FOCUS) != 0;
+    const bool checked = IsCheckStateChecked(item.hwndItem);
+
+    wchar_t textBuffer[256]{};
+    GetWindowTextW(item.hwndItem, textBuffer, 256);
+    const std::wstring text(textBuffer);
+    HDC dc = item.hDC;
+    const bool cardSurface = checkbox || item.CtlID == IDC_BROWSE;
+    FillRectColor(dc, item.rcItem,
+                  close ? Colors().title : (cardSurface ? Colors().card : Colors().window));
+
+    if (close) {
+        if (hot || pressed) {
+            FillRoundRect(dc, item.rcItem, Scale(item.hwndItem, 7),
+                          pressed ? RGB(248, 221, 221) : Colors().dangerSoft);
+        }
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::Pen pen(ToColor(hot ? Colors().danger : Colors().muted),
+                         static_cast<Gdiplus::REAL>(Scale(item.hwndItem, 1)));
+        const int cx = (item.rcItem.left + item.rcItem.right) / 2;
+        const int cy = (item.rcItem.top + item.rcItem.bottom) / 2;
+        const int radius = Scale(item.hwndItem, 5);
+        graphics.DrawLine(&pen, cx - radius, cy - radius, cx + radius, cy + radius);
+        graphics.DrawLine(&pen, cx + radius, cy - radius, cx - radius, cy + radius);
+        return;
+    }
+
+    if (checkbox) {
+        if (hot) {
+            RECT hotRect = item.rcItem;
+            InflateRect(&hotRect, Scale(item.hwndItem, 3), Scale(item.hwndItem, 1));
+            FillRoundRect(dc, hotRect, Scale(item.hwndItem, 6), Colors().accentSoft);
+        }
+        const int box = Scale(item.hwndItem, 16);
+        const int x = item.rcItem.left + Scale(item.hwndItem, 1);
+        const int y = (item.rcItem.top + item.rcItem.bottom - box) / 2;
+        RECT boxRect{x, y, x + box, y + box};
+        FillRoundRect(dc, boxRect, Scale(item.hwndItem, 4),
+                      checked ? Colors().accentSoft : RGB(255, 255, 255),
+                      checked ? Colors().accent : Colors().borderStrong);
+        StrokeRoundRect(dc, boxRect, Scale(item.hwndItem, 4),
+                        checked ? Colors().accent : Colors().borderStrong,
+                        checked ? Scale(item.hwndItem, 2) : 1);
+        if (checked) {
+            Gdiplus::Graphics graphics(dc);
+            graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            Gdiplus::Pen pen(ToColor(Colors().accent),
+                             static_cast<Gdiplus::REAL>(Scale(item.hwndItem, 3)));
+            pen.SetStartCap(Gdiplus::LineCapRound);
+            pen.SetEndCap(Gdiplus::LineCapRound);
+            graphics.DrawLine(&pen, x + Scale(item.hwndItem, 3), y + Scale(item.hwndItem, 8),
+                              x + Scale(item.hwndItem, 7), y + Scale(item.hwndItem, 12));
+            graphics.DrawLine(&pen, x + Scale(item.hwndItem, 7), y + Scale(item.hwndItem, 12),
+                              x + box - Scale(item.hwndItem, 3), y + Scale(item.hwndItem, 4));
+        }
+        RECT textRect = item.rcItem;
+        textRect.left = boxRect.right + Scale(item.hwndItem, 9);
+        DrawTextLine(dc, text, textRect, fonts->body,
+                     disabled ? Colors().muted : Colors().text,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (focused) {
+            RECT focus = textRect;
+            InflateRect(&focus, -Scale(item.hwndItem, 2), -Scale(item.hwndItem, 2));
+            DrawFocusRect(dc, &focus);
+        }
+        return;
+    }
+
+    RECT rect = item.rcItem;
+    COLORREF fill = primary ? Colors().accent : RGB(255, 255, 255);
+    COLORREF border = primary ? Colors().accent : RGB(211, 214, 211);
+    COLORREF textColor = primary ? RGB(255, 255, 255) : Colors().text;
+    if (hot) {
+        fill = primary ? Colors().accentHover : RGB(247, 249, 247);
+        border = primary ? Colors().accentHover : RGB(199, 203, 199);
+    }
+    if (pressed) {
+        fill = MixColor(fill, RGB(0, 0, 0), 10);
+        OffsetRect(&rect, 0, Scale(item.hwndItem, 1));
+    }
+    if (disabled) {
+        fill = RGB(235, 240, 234);
+        border = Colors().border;
+        textColor = Colors().muted;
+    }
+    FillRoundRect(dc, rect, Scale(item.hwndItem, 7), fill);
+    StrokeRoundRect(dc, rect, Scale(item.hwndItem, 7), border);
+    DrawTextLine(dc, text, rect, fonts->bold, textColor,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (focused) {
+        RECT focus = rect;
+        InflateRect(&focus, -Scale(item.hwndItem, 3), -Scale(item.hwndItem, 3));
+        DrawFocusRect(dc, &focus);
+    }
+}
+
+inline bool HandleDrawItem(LPARAM lParam) {
+    const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+    if (!item || item->CtlType != ODT_BUTTON) return false;
+    DrawOwnerButton(*item);
+    return true;
+}
+
+inline HBRUSH ControlColor(HWND hwnd, UINT message, HDC dc, LPARAM child) {
+    Palette& colors = Colors();
+    const int id = GetDlgCtrlID(reinterpret_cast<HWND>(child));
+    if (message == WM_CTLCOLORDLG) return WindowBrush();
+    if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORBTN) {
+        SetBkMode(dc, TRANSPARENT);
+        const bool headerText = id == IDC_HEADER_ICON || id == IDC_HEADER_TITLE ||
+                                id == IDC_HEADER_SUBTITLE;
+        const bool muted = id == IDC_HEADER_SUBTITLE || id == IDC_MODE_HINT ||
+                           id == IDC_PROGRESS_STATUS || id == IDC_FINISH_MESSAGE ||
+                           id == IDC_CONFIRM_MESSAGE || id == IDC_FINISH_DETAIL;
+        SetTextColor(dc, muted ? colors.muted : colors.text);
+        return headerText ? TitleBrush() : CardBrush();
+    }
+    if (message == WM_CTLCOLOREDIT || message == WM_CTLCOLORLISTBOX) {
+        SetBkColor(dc, colors.card);
+        SetTextColor(dc, colors.text);
+        return CardBrush();
+    }
+    (void)hwnd;
+    return WindowBrush();
+}
+
+inline void ToggleCheck(HWND dialog, int id) {
+    SetCheckState(dialog, id, !GetCheckState(dialog, id));
+}
+
+inline bool IsCaptionPoint(HWND hwnd, LPARAM lParam) {
+    POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    ScreenToClient(hwnd, &point);
+    return point.x >= 0 && point.y >= 0 && point.y < Scale(hwnd, 44);
+}
+
+class GdiplusSession {
+public:
+    GdiplusSession() {
+        Gdiplus::GdiplusStartupInput input;
+        status_ = Gdiplus::GdiplusStartup(&token_, &input, nullptr);
+    }
+    ~GdiplusSession() {
+        if (status_ == Gdiplus::Ok) Gdiplus::GdiplusShutdown(token_);
+    }
+    bool ok() const { return status_ == Gdiplus::Ok; }
+
+private:
+    ULONG_PTR token_ = 0;
+    Gdiplus::Status status_ = Gdiplus::GenericError;
+};
 
 } // namespace installer_theme

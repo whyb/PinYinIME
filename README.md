@@ -78,8 +78,6 @@
 
 ### 构建
 
-仓库根目录的 `VERSION` 是唯一版本源，当前内容为：`v0.0.8`。CMake、EXE 文件版本、安装器文件名和 CI 发布名都会读取该文件；Git tag 必须与它一致。
-
 ```cmd
 cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
@@ -115,83 +113,23 @@ cmake --build build --config Release --target package_installer
 - 程序：`%ProgramFiles%\PinyinIME`
 - 运行时数据：`%ProgramData%\PinyinIME`
 
-运行时数据目录由安装器创建并设置 ACL（Authenticated Users: Modify；Administrators: Full Control），包含：
-
-- `settings.json`
-- `user.dict`
-- `dict.bin`
-- `dict_hotwords.bin`
-- `logs/`
-- `cache/`
-
-覆盖升级不会清空 `settings.json` 或 `user.dict`。旧版安装目录中的 `pinyin_config.ini` 会迁移为 `settings.json`。
-
-### 测试
-
-项目附带一个轻量级词库查询测试工具，可直接验证拼音候选词，无需注册 IME 或启动 IPC 服务：
-
-```cmd
-# 构建
-cmake --build build --config Release --target test_partial
-
-# 查询任意拼音的候选词
-build\Release\test\Release\test_partial.exe nihao
-build\Release\test\Release\test_partial.exe zhongg
-build\Release\test\Release\test_partial.exe xianz
-```
-
-工具直接读取 `dict.bin` 进行精确匹配 + 前缀搜索，输出 Top 20 候选词及频率。支持未输完的拼音，例如：
-
-```
-> test_partial.exe xianz
-══ "xianz" ══
-  Exact: none
-  Prefix: 294 results: 现在(503182) 限制(500607) 现状(500251) 闲置(89840)...
-```
-
-双拼映射、配置兼容和端到端词库查询测试：
-
-```cmd
-cmake --build build --config Release --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_compose
-build\Release\test\Release\test_double_pinyin.exe
-build\Release\test\Release\test_double_pinyin_dict.exe
-build\Release\test\Release\test_pinyin_settings.exe
-```
-
-`test_double_pinyin` 验证 7 套映射和全部有效音节；`test_double_pinyin_dict` 验证双拼输入经转换后能命中真实 `dict.bin`；`test_pinyin_settings` 验证旧配置兼容、输入模式/方案持久化和原子保存；`test_compose` 验证长词缩写、整句命中和多词条连续拼接。
-还有完整的 IPC 集成测试（需要两个终端）：
-
-```cmd
-cmake --build build --config Release --target test_service --target test_client
-:: 终端 1: build\Release\test\Release\test_service.exe
-:: 终端 2: build\Release\test\Release\test_client.exe -v
-```
-
-测试客户端模拟逐字母打字，逐击键显示候选词，最后以退出码报告通过/失败。
-
 ---
 
 ## 使用方法
 
-### 正式安装
+### 安装
 1. 运行 `PinyinIME-Setup-vX.Y.Z.exe`，安装器会自动请求 UAC 管理员权限
 2. 检查或自定义安装目录；已有安装会自动进入覆盖升级流程
 3. 安装器会显示真实复制进度，并自动编译词库、注册 COM/TSF、创建全用户启动任务、启动后台服务
 4. 完成后可勾选“启动设置程序”
 5. 使用 **Win+Space** 切换到 PinyinIME
 
-卸载入口位于 **Windows 设置 → 应用 → 已安装的应用 → PinyinIME**，或运行安装目录中的 `uninstaller.exe`。卸载确认页默认不勾选“保留用户设置和词库”；勾选后只删除程序文件，未勾选则同时删除 `%ProgramData%\PinyinIME`。
-
-升级和文件占用处理：
-- 优先使用 Restart Manager 温和关闭占用文件的程序，并在安装后重启这些程序
-- 用户可选择重试或忽略
-- 无法立即替换/删除的文件使用 `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)`，重启 Windows 后自动完成
-
-### 注册与卸载入口
-- 系统注册只由正式安装器执行；`PinyinIME.exe` 设置页不再提供 TSF 注册或内部卸载流程。
-- 设置页“教程”可直接打开 `ms-settings:keyboard-advanced`，引导用户切换当前输入法。
+### 卸载
 - 设置页底部的“卸载此输入法”会先二次确认，再启动安装目录中的 `uninstaller.exe`。
 - 也可以从 Windows“应用和功能”或开始菜单中的卸载快捷方式运行卸载程序。
+- 卸载确认页默认不勾选“保留用户设置和词库”；勾选后只删除程序文件，未勾选则同时删除 `%ProgramData%\PinyinIME`。
+
+---
 
 ## 简繁转换
 

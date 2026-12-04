@@ -56,8 +56,8 @@ inline HRESULT RegisterTSFProfile(const wchar_t* dllPath) {
             CLSID_PinyinIME,            // 文本服务 CLSID
             0x0804,                     // zh-CN
             GUID_PinyinProfile,         // Profile GUID
-            L"PinyinIME",               // 显示名称
-            (ULONG)wcslen(L"PinyinIME"),
+            L"极简拼音输入法",           // 显示名称
+            (ULONG)wcslen(L"极简拼音输入法"),
             dllPath,                    // DLL 路径 (图标来源)
             (ULONG)wcslen(dllPath),
             0,                          // 图标索引
@@ -83,7 +83,7 @@ inline HRESULT RegisterTSFProfile(const wchar_t* dllPath) {
             hr = pProfiles->Register(CLSID_PinyinIME);
             if (SUCCEEDED(hr)) {
                 hr = pProfiles->AddLanguageProfile(CLSID_PinyinIME, 0x0804, GUID_PinyinProfile,
-                    L"PinyinIME", (ULONG)wcslen(L"PinyinIME"),
+                    L"极简拼音输入法", (ULONG)wcslen(L"极简拼音输入法"),
                     dllPath, (ULONG)wcslen(dllPath), 0);
             }
             pProfiles->Release();
