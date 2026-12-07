@@ -8,6 +8,7 @@
 #include <gdiplus.h>
 #include <oleacc.h>
 #include <UIAutomationClient.h>
+#include <functional>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -33,6 +34,9 @@ public:
     RECT m_settingsBtnRect = {};
     bool m_trackingMouse = false;
     bool m_gearHovered = false;
+    int m_hoverIndex = -1;
+    int m_surfacePadding = 0;
+    std::function<void(int)> m_onCandidateClick;
     int m_selectedIndex = 0;  // 当前选中的候选词索引 (相对当前页)
     int m_surfaceWidth = 0;
     int m_surfaceHeight = 0;
@@ -102,9 +106,12 @@ public:
     void destroy() {
         releaseSurface();
         if (m_hwnd) { DestroyWindow(m_hwnd); m_hwnd = nullptr; }
+        m_onCandidateClick = nullptr;
         m_visible = false;
         m_settingsBtnRect = {};
         m_gearHovered = false;
+        m_hoverIndex = -1;
+        m_surfacePadding = 0;
     }
 
     bool ensureSurface(int width, int height) {
@@ -301,6 +308,7 @@ public:
         options.includeComposition = false;
         options.showGear = m_pSettings ? m_pSettings->showSettingsGear : true;
         options.gearHovered = m_gearHovered;
+        options.hoveredIndex = m_hoverIndex;
         options.candidates.reserve(candidates.size());
         for (const auto& entry : candidates) {
             std::wstring text = utf8ToWide(entry.first);
@@ -323,6 +331,7 @@ public:
         if (!m_hwnd) return false;
         m_renderOptions.dpi = static_cast<UINT>(m_dpiScale * 96.0f + 0.5f);
         m_renderOptions.gearHovered = m_gearHovered;
+        m_renderOptions.hoveredIndex = m_hoverIndex;
 
         HDC measureDc = GetDC(m_hwnd);
         if (!measureDc) return false;
@@ -372,6 +381,7 @@ public:
 
         m_frameOrigin = frameOrigin;
         m_renderLayout = layout;
+        m_surfacePadding = padding;
         m_settingsBtnRect = layout.gear;
         if (m_settingsBtnRect.right || m_settingsBtnRect.bottom)
             OffsetRect(&m_settingsBtnRect, padding, padding);
@@ -424,6 +434,7 @@ public:
         if (!m_hwnd) return;
         m_selectedIndex = 0;
         m_gearHovered = false;
+        m_hoverIndex = -1;
         updateMonitorBounds(getCaretPosition());
 
         m_renderOptions = makeRenderOptions(candidates);
@@ -443,8 +454,25 @@ public:
             m_visible = false;
             m_trackingMouse = false;
             m_gearHovered = false;
+            m_hoverIndex = -1;
             m_settingsBtnRect = {};
         }
+    }
+
+    int candidateIndexAtPoint(POINT pt) const {
+        // layout.items uses frame-relative draw coordinates. The layered window
+        // client area includes shadow padding, so apply the same offset used to draw.
+        for (const auto& item : m_renderLayout.items) {
+            RECT hit = item.rect;
+            OffsetRect(&hit, m_surfacePadding, m_surfacePadding);
+            if (PtInRect(&hit, pt)) return item.index;
+        }
+        return -1;
+    }
+
+    bool isCandidateOrGearHit(POINT pt) const {
+        return candidateIndexAtPoint(pt) >= 0 ||
+               PtInRect(&m_settingsBtnRect, pt) != FALSE;
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -478,14 +506,14 @@ public:
             if (!self) return HTTRANSPARENT;
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(hwnd, &pt);
-            return PtInRect(&self->m_settingsBtnRect, pt) ? HTCLIENT : HTTRANSPARENT;
+            return self->isCandidateOrGearHit(pt) ? HTCLIENT : HTTRANSPARENT;
         }
         if (msg == WM_SETCURSOR) {
             if (self) {
                 POINT pt{};
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
-                if (PtInRect(&self->m_settingsBtnRect, pt)) {
+                if (self->isCandidateOrGearHit(pt)) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
                 }
@@ -527,6 +555,12 @@ public:
                     std::wstring settingsExe = dir + L"PinyinIME.exe";
                     ShellExecuteW(nullptr, L"open", settingsExe.c_str(),
                                   nullptr, dir.c_str(), SW_SHOWNORMAL);
+                    return 0;
+                }
+
+                const int candidateIndex = self->candidateIndexAtPoint(pt);
+                if (candidateIndex >= 0 && self->m_onCandidateClick) {
+                    self->m_onCandidateClick(candidateIndex);
                 }
             }
             return 0;
@@ -539,23 +573,43 @@ public:
                     self->m_trackingMouse = true;
                 }
                 POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-                const bool hovering = PtInRect(&self->m_settingsBtnRect, pt) != FALSE;
-                if (hovering != self->m_gearHovered) {
-                    self->m_gearHovered = hovering;
-                    self->refresh();
+                const int hoverIndex = self->candidateIndexAtPoint(pt);
+                const bool hoveringGear = PtInRect(&self->m_settingsBtnRect, pt) != FALSE;
+                bool changed = false;
+                if (hoverIndex != self->m_hoverIndex) {
+                    self->m_hoverIndex = hoverIndex;
+                    changed = true;
                 }
+                if (hoveringGear != self->m_gearHovered) {
+                    self->m_gearHovered = hoveringGear;
+                    changed = true;
+                }
+                if (changed) self->refresh();
             }
             return 0;
         }
         if (msg == WM_MOUSELEAVE) {
             if (self) {
                 self->m_trackingMouse = false;
+                bool changed = false;
                 if (self->m_gearHovered) {
                     self->m_gearHovered = false;
-                    self->refresh();
+                    changed = true;
                 }
+                if (self->m_hoverIndex != -1) {
+                    self->m_hoverIndex = -1;
+                    changed = true;
+                }
+                if (changed) self->refresh();
             }
             return 0;
+        }
+        if (msg == WM_NCDESTROY) {
+            if (self) {
+                self->m_trackingMouse = false;
+                self->m_gearHovered = false;
+                self->m_hoverIndex = -1;
+            }
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }

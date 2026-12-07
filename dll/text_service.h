@@ -223,6 +223,9 @@ private:
     bool m_bComposing;
     std::wstring m_pendingCommit;
     bool m_pendingStripQuote;
+    // 中文单/双引号按按键次数交替输出开引号与闭引号。
+    bool m_nextDoubleQuoteOpen;
+    bool m_nextSingleQuoteOpen;
 
     // 候选窗口 (在 TSF 激活线程上创建, 由应用程序消息泵驱动)
 
@@ -283,6 +286,7 @@ public:
     void updateComposition(ITfContext* pContext, TfEditCookie ec);
     bool commitComposition(const std::wstring& text, bool synchronous = false);
     bool commitRawInputBuffer();
+    bool commitChinesePunctuation(DWORD vk, bool shift);
     void handleShiftKeyDown(DWORD vk, LPARAM lParam);
     void handleShiftKeyUp();
     void cancelComposition();

@@ -53,6 +53,7 @@ set(SHARED_HEADERS
     shared/ime_ipc.h
     shared/dpi_helper.h
     shared/candidate_renderer.h
+    shared/chinese_punctuation.h
 )
 
 # ==================== DLL: PinyinIMETSF.dll ====================
@@ -610,6 +611,24 @@ set_target_properties(test_pinyin_settings PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
+# Chinese punctuation key mapping and quote-pair state regression
+add_executable(test_chinese_punctuation
+    test/test_chinese_punctuation.cpp
+    shared/chinese_punctuation.h
+)
+
+target_include_directories(test_chinese_punctuation PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+set_target_properties(test_chinese_punctuation PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 # ==================== 安装 ====================
 install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler PinyinIMEUninstaller
     RUNTIME DESTINATION .

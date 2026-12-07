@@ -360,6 +360,7 @@ void DrawCandidateWindow(Graphics& graphics,
     const COLORREF selectionBg = settings.inputColor;
     const COLORREF selectionText = ContrastText(selectionBg);
     const int selectionRadius = settings.roundedCorner ? S(5, dpi) : 0;
+    const BYTE candidateHoverAlpha = 28;  // ~11% inputColor over bgColor
 
     Font font(settings.fontName.c_str(), static_cast<REAL>(S(settings.fontSize, dpi)),
               FontStyleRegular, UnitPixel);
@@ -380,6 +381,9 @@ void DrawCandidateWindow(Graphics& graphics,
         OffsetRectTo(itemRect, item.rect, origin);
         if (item.selected) {
             FillRoundedRect(graphics, itemRect, selectionRadius, selectionBg);
+        } else if (item.index == options.hoveredIndex) {
+            FillRoundedRect(graphics, itemRect, selectionRadius, settings.inputColor,
+                            candidateHoverAlpha);
         }
 
         const std::wstring index = std::to_wstring(item.index + 1) + L".";

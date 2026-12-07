@@ -4,55 +4,15 @@
 #include "class_factory.h"
 #include "../shared/utf_utils.h"
 #include "../shared/runtime_paths.h"
+#include "../shared/chinese_punctuation.h"
 
-// ==================== 中文标点映射表 ====================
-// VK + Shift → 全角标点 (U+FF00 系列 + 中文特有符号)
-static const wchar_t* getFullWidthPunct(DWORD vk, bool shift) {
-    struct Map { DWORD vk; bool shift; const wchar_t* full; };
-    static const Map table[] = {
-        {VK_OEM_1,     false, L"\xFF1B"}, // ; → ；
-        {VK_OEM_1,     true,  L"\xFF1A"}, // : → ：
-        {VK_OEM_2,     false, L"\x3001"}, // / → 、
-        {VK_OEM_2,     true,  L"\xFF1F"}, // ? → ？
-        {VK_OEM_3,     false, L"\xFF40"}, // ` → ｀
-        {VK_OEM_3,     true,  L"\xFF5E"}, // ~ → ～
-        {VK_OEM_4,     false, L"\x3010"}, // [ → 【
-        {VK_OEM_4,     true,  L"\xFF5B"}, // { → ｛
-        {VK_OEM_5,     false, L"\x3001"}, // \ → 、
-        {VK_OEM_5,     true,  L"\xFF5C"}, // | → ｜
-        {VK_OEM_6,     false, L"\x3011"}, // ] → 】
-        {VK_OEM_6,     true,  L"\xFF5D"}, // } → ｝
-        {VK_OEM_7,     false, L"\x2018"}, // ' → '
-        {VK_OEM_7,     true,  L"\x201C"}, // " → "
-        {VK_OEM_COMMA, false, L"\xFF0C"}, // , → ，
-        {VK_OEM_COMMA, true,  L"\x300A"}, // < → 《
-        {VK_OEM_PERIOD, false,L"\x3002"}, // . → 。
-        {VK_OEM_PERIOD, true,  L"\x300B"}, // > → 》
-        {VK_OEM_MINUS, false, L"\xFF0D"}, // - → －
-        {VK_OEM_MINUS, true,  L"\xFF3F"}, // _ → ＿
-        {VK_OEM_PLUS,  false, L"\xFF1D"}, // = → ＝
-        {VK_OEM_PLUS,  true,  L"\xFF0B"}, // + → ＋
-        {'0', true, L"\xFF09"},          // ) → ）
-        {'1', true, L"\xFF01"},          // ! → ！
-        {'2', true, L"\xFF20"},          // @ → ＠
-        {'3', true, L"\xFF03"},          // # → ＃
-        {'4', true, L"\xFFE5"},          // $ → ￥
-        {'5', true, L"\xFF05"},          // % → ％
-        {'6', true, L"\x2026\x2026"},    // ^ → ……
-        {'7', true, L"\xFF06"},          // & → ＆
-        {'8', true, L"\xFF0A"},          // * → ＊
-        {'9', true, L"\xFF08"},          // ( → （
-    };
-    for (auto& m : table) if (m.vk == vk && m.shift == shift) return m.full;
-    return nullptr;
-}
+// 中文标点映射与引号开闭状态由 shared/chinese_punctuation.h 统一维护。
 
 static bool isChinesePunctVK(DWORD vk) {
     return vk == VK_OEM_1 || vk == VK_OEM_2 || vk == VK_OEM_3 ||
            vk == VK_OEM_4 || vk == VK_OEM_5 || vk == VK_OEM_6 ||
            vk == VK_OEM_7 || vk == VK_OEM_COMMA || vk == VK_OEM_PERIOD ||
-           vk == VK_OEM_MINUS || vk == VK_OEM_PLUS || vk == VK_OEM_102 ||
-           vk == VK_DECIMAL || vk == VK_DIVIDE;
+           vk == VK_OEM_MINUS || vk == VK_OEM_PLUS || vk == VK_OEM_102;
 }
 
 // ==================== CPinyinTextService 构造 / 析构 ====================
@@ -63,7 +23,8 @@ CPinyinTextService::CPinyinTextService()
       m_dwLangBarSinkCookie(0), m_langBarItemAdded(false),
       m_chineseModeCache(true), m_shiftToggle(),
       m_pendingAction(ACT_NONE), m_pComposition(nullptr), m_bComposing(false),
-      m_pendingStripQuote(false)
+      m_pendingStripQuote(false), m_nextDoubleQuoteOpen(true),
+      m_nextSingleQuoteOpen(true)
 {
 }
 
@@ -369,6 +330,9 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     // 设置指针以便候选窗口使用
     m_candidateWin.m_pSettings = &m_settings;
     m_candidateWin.create(g_hDllInst);
+    m_candidateWin.m_onCandidateClick = [this](int index) {
+        handleKeyCommit(index);
+    };
     OutputDebugStringA("[PinyinIME] Candidate window created\n");
 
     // ── 1. 注册 KeyEventSink ──
@@ -411,6 +375,8 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
 
     // 以 TSF Compartment 为唯一真实状态源，初始化本地缓存。
     initializeConversionCompartment();
+    m_nextDoubleQuoteOpen = true;
+    m_nextSingleQuoteOpen = true;
 
     // 向 Windows 8+ Input Indicator 注册 GUID_LBI_INPUTMODE 模式按钮。
     addLangBarItem();
@@ -486,6 +452,7 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
 
 
     // 销毁候选窗口
+    m_candidateWin.m_onCandidateClick = nullptr;
     m_candidateWin.hide();
     m_candidateWin.destroy();
     OutputDebugStringA("[PinyinIME] Deactivate complete\n");
@@ -556,16 +523,32 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
         return S_OK;
     }
 
-    const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-    if (shiftDown || m_shiftToggle.shiftDown) {
-        if (!m_shiftToggle.shiftDown) {
-            m_shiftToggle.shiftDown = true;
-            m_shiftToggle.modifierUsed = false;
-            m_shiftToggle.shiftDownTick = GetTickCount();
-            m_shiftToggle.firstModifiedKey = 0;
-            m_shiftToggle.shiftKey = 0;
-        }
+    const bool asyncShiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    if (!m_shiftToggle.shiftDown && asyncShiftDown) {
+        m_shiftToggle.shiftDown = true;
+        m_shiftToggle.modifierUsed = false;
+        m_shiftToggle.shiftDownTick = GetTickCount();
+        m_shiftToggle.firstModifiedKey = 0;
+        m_shiftToggle.shiftKey = 0;
+    }
+    const bool shiftDown = asyncShiftDown || m_shiftToggle.shiftDown;
+
+    bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool altDown  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
+    bool winDown  = (GetAsyncKeyState(VK_LWIN)    & 0x8000) != 0
+                 || (GetAsyncKeyState(VK_RWIN)    & 0x8000) != 0;
+
+    if (shiftDown) {
         m_shiftToggle.modifierUsed = true;
+
+        // Shift 标点必须在这里吃掉，不能先走“Shift+任意键”的透传分支。
+        if (!ctrlDown && !altDown && !winDown &&
+            isChineseMode() && m_settings.chinesePunctuation &&
+            HasChinesePunctuation(vk, true)) {
+            *pfEaten = TRUE;
+            return S_OK;
+        }
+
         if (m_shiftToggle.firstModifiedKey == 0) {
             if (commitRawInputBuffer()) {
                 m_shiftToggle.firstModifiedKey = vk;
@@ -574,14 +557,9 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
                 *pfEaten = TRUE;
             }
         }
-        // 提交成功后当前按键继续交给系统。
+        // 非标点的 Shift 组合继续交给系统。
         return S_OK;
     }
-
-    bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-    bool altDown  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
-    bool winDown  = (GetAsyncKeyState(VK_LWIN)    & 0x8000) != 0
-                 || (GetAsyncKeyState(VK_RWIN)    & 0x8000) != 0;
 
     // 中文模式下, 以下按键需要 IME 处理:
     if (isChineseMode() && !ctrlDown && !altDown && !winDown) {
@@ -719,17 +697,35 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         return S_OK;
     }
 
-    if (!m_shiftToggle.shiftDown &&
-        (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) {
+    const bool asyncShiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    if (!m_shiftToggle.shiftDown && asyncShiftDown) {
         m_shiftToggle.shiftDown = true;
         m_shiftToggle.modifierUsed = false;
         m_shiftToggle.shiftDownTick = GetTickCount();
         m_shiftToggle.firstModifiedKey = 0;
         m_shiftToggle.shiftKey = 0;
     }
+    const bool shiftDown = asyncShiftDown || m_shiftToggle.shiftDown;
 
-    // Shift+任意非 Shift 键：先提交原始输入，再把该键完整交给系统。
-    if (m_shiftToggle.shiftDown) {
+    // 读取修饰键状态
+    bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool altDown  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
+    bool winDown  = (GetAsyncKeyState(VK_LWIN)    & 0x8000) != 0
+                 || (GetAsyncKeyState(VK_RWIN)    & 0x8000) != 0;
+
+    // Shift 标点优先于“提交原始输入后透传”的通用 Shift 分支。
+    // OnTestKeyDown 已吃掉该键，因此这里只提交一次中文标点。
+    if (shiftDown && !ctrlDown && !altDown && !winDown &&
+        isChineseMode() && m_settings.chinesePunctuation &&
+        HasChinesePunctuation(vk, true)) {
+        m_shiftToggle.modifierUsed = true;
+        commitChinesePunctuation(vk, true);
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
+    // Shift+其他非 Shift 键：先提交原始输入，再把该键完整交给系统。
+    if (shiftDown) {
         m_shiftToggle.modifierUsed = true;
         if (m_shiftToggle.firstModifiedKey == 0) {
             if (commitRawInputBuffer()) {
@@ -741,12 +737,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         }
         return S_OK;
     }
-
-    // 读取修饰键状态
-    bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-    bool altDown  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
-    bool winDown  = (GetAsyncKeyState(VK_LWIN)    & 0x8000) != 0
-                 || (GetAsyncKeyState(VK_RWIN)    & 0x8000) != 0;
 
     // 透传含 Ctrl/Win/Alt 的组合键
     if (ctrlDown || winDown || altDown) {
@@ -858,7 +848,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
                 pDocMgr->Release();
             }
         }
-        *pfEaten = FALSE;  // 放行到应用显示
+        *pfEaten = TRUE;  // 分词符只进入拼音组合，不再同时插入应用文本。
         return S_OK;
     }
 
@@ -1002,19 +992,9 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     // If the candidate window is open, commit the selected candidate first,
     // then append the punctuation (e.g. "nihao" + ";" → "你好；").
     if (isChineseMode() && m_settings.chinesePunctuation) {
-        bool shiftDown2 = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-        const wchar_t* full = getFullWidthPunct(vk, shiftDown2);
-        if (full) {
-            if (!m_engine.m_buffer.empty() && !m_engine.m_candidates.empty()) {
-                int selIdx = m_candidateWin.m_selectedIndex;
-                int pageCount = (int)m_engine.getPageCandidates().size();
-                if (selIdx < 0 || selIdx >= pageCount) selIdx = 0;
-                std::string word = m_engine.selectCandidate(selIdx);
-                hideCandidateWindow();
-                commitComposition(utf8ToWide(word) + full);
-            } else {
-                commitComposition(full);
-            }
+        bool shiftDown2 = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
+                          m_shiftToggle.shiftDown;
+        if (commitChinesePunctuation(vk, shiftDown2)) {
             *pfEaten = TRUE;
             return S_OK;
         }
@@ -1450,6 +1430,43 @@ void CPinyinTextService::updateComposition(ITfContext* pContext, TfEditCookie ec
 
         pRange->Release();
     }
+}
+
+bool CPinyinTextService::commitChinesePunctuation(DWORD vk, bool shift) {
+    const ChinesePunctuationChoice choice = ResolveChinesePunctuation(
+        vk, shift, m_nextDoubleQuoteOpen, m_nextSingleQuoteOpen);
+    if (!choice) return false;
+
+    std::wstring punctuation(choice.text);
+
+    bool committed = false;
+    if (!m_engine.m_buffer.empty()) {
+        if (!m_engine.m_candidates.empty()) {
+            int selIdx = m_candidateWin.m_selectedIndex;
+            const int pageCount = (int)m_engine.getPageCandidates().size();
+            if (selIdx < 0 || selIdx >= pageCount) selIdx = 0;
+            const std::string word = m_engine.selectCandidate(selIdx);
+            hideCandidateWindow();
+            committed = commitComposition(utf8ToWide(word) + punctuation);
+        } else {
+            // Invalid/partial pinyin can have a buffer without candidates. Commit the
+            // raw buffer together with the punctuation and clear it so the next key
+            // cannot mutate an already-ended composition.
+            const std::wstring raw = utf8ToWide(m_engine.m_buffer);
+            m_engine.clear();
+            m_pendingStripQuote = false;
+            hideCandidateWindow();
+            committed = commitComposition(raw + punctuation);
+        }
+    } else {
+        committed = commitComposition(punctuation);
+    }
+
+    if (committed) {
+        if (choice.toggleDoubleQuote) m_nextDoubleQuoteOpen = !m_nextDoubleQuoteOpen;
+        if (choice.toggleSingleQuote) m_nextSingleQuoteOpen = !m_nextSingleQuoteOpen;
+    }
+    return true;
 }
 
 bool CPinyinTextService::commitRawInputBuffer() {

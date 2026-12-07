@@ -36,6 +36,7 @@ struct CandidateRenderOptions {
     int maxWidth = 0;
     int maxHeight = 0;
     int selectedIndex = 0;
+    int hoveredIndex = -1;
     std::wstring composition;
     std::vector<std::wstring> candidates;
     bool includeComposition = true;
