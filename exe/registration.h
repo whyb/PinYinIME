@@ -103,6 +103,9 @@ inline HRESULT RegisterTSFProfile(const wchar_t* dllPath) {
             // Windows 8+: 声明对 Windows Store 应用 (沉浸模式) 的兼容性
             pCategoryMgr->RegisterCategory(CLSID_PinyinIME,
                 GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, CLSID_PinyinIME);
+            // Windows 8+ Input Indicator / 系统托盘 IME 兼容声明。
+            pCategoryMgr->RegisterCategory(CLSID_PinyinIME,
+                GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT, CLSID_PinyinIME);
             // 支持 UIElement 模式
             pCategoryMgr->RegisterCategory(CLSID_PinyinIME,
                 GUID_TFCAT_TIPCAP_UIELEMENTENABLED, CLSID_PinyinIME);
@@ -179,6 +182,7 @@ inline HRESULT UnregisterTSFProfile() {
             &GUID_TFCAT_TIP_KEYBOARD,
             &GUID_TFCAT_TIPCAP_SECUREMODE,
             &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+            &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
             &GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
             &GUID_TFCAT_TIPCAP_COMLESS,
             &GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT

@@ -59,18 +59,250 @@ static bool isChinesePunctVK(DWORD vk) {
 CPinyinTextService::CPinyinTextService()
     : m_cRef(1), m_pThreadMgr(nullptr), m_clientId(0), m_activateFlags(0),
       m_dwKeyEventCookie(0), m_dwCompositionCookie(0), m_dwDisplayAttrCookie(0),
-      m_dwCompartmentKeyboardCookie(0), m_dwCompartmentConversionCookie(0),
-      m_gdiplusToken(0), m_chineseModeCache(true), m_shiftToggle(),
+      m_dwCompartmentKeyboardCookie(0), m_dwCompartmentConversionCookie(0), m_gdiplusToken(0), m_pLangBarItemSink(nullptr),
+      m_dwLangBarSinkCookie(0), m_langBarItemAdded(false),
+      m_chineseModeCache(true), m_shiftToggle(),
       m_pendingAction(ACT_NONE), m_pComposition(nullptr), m_bComposing(false),
       m_pendingStripQuote(false)
 {
 }
 
 CPinyinTextService::~CPinyinTextService() {
+    removeLangBarItem();
     if (m_pThreadMgr) {
         m_pThreadMgr->Release();
         m_pThreadMgr = nullptr;
     }
+}
+
+// ==================== Language Bar / Input Indicator ====================
+bool CPinyinTextService::addLangBarItem() {
+    if (m_langBarItemAdded || !m_pThreadMgr) return m_langBarItemAdded;
+    ITfLangBarItemMgr* manager = nullptr;
+    if (FAILED(m_pThreadMgr->QueryInterface(IID_ITfLangBarItemMgr, (void**)&manager)) ||
+        !manager) {
+        return false;
+    }
+    const HRESULT hr = manager->AddItem(static_cast<ITfLangBarItemButton*>(this));
+    manager->Release();
+    m_langBarItemAdded = SUCCEEDED(hr);
+    return m_langBarItemAdded;
+}
+
+void CPinyinTextService::removeLangBarItem() {
+    if (m_pThreadMgr && m_langBarItemAdded) {
+        ITfLangBarItemMgr* manager = nullptr;
+        if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfLangBarItemMgr, (void**)&manager)) &&
+            manager) {
+            manager->RemoveItem(static_cast<ITfLangBarItemButton*>(this));
+            manager->Release();
+        }
+    }
+    m_langBarItemAdded = false;
+    if (m_pLangBarItemSink) {
+        m_pLangBarItemSink->Release();
+        m_pLangBarItemSink = nullptr;
+    }
+    m_dwLangBarSinkCookie = 0;
+}
+
+void CPinyinTextService::updateLangBarIcon() {
+    if (m_pLangBarItemSink) {
+        m_pLangBarItemSink->OnUpdate(TF_LBI_ICON | TF_LBI_TOOLTIP);
+    }
+}
+
+bool CPinyinTextService::openHelper(bool feedback) {
+    HWND helper = FindWindowW(PinyinIME_MAIN_WINDOW_CLASS, nullptr);
+    const UINT message = RegisterWindowMessageW(
+        feedback ? PinyinIME_MSG_OPEN_FEEDBACK : PinyinIME_MSG_OPEN_SETTINGS);
+    if (helper && message) {
+        DWORD processId = 0;
+        GetWindowThreadProcessId(helper, &processId);
+        if (processId) AllowSetForegroundWindow(processId);
+        if (PostMessageW(helper, message, 0, 0)) return true;
+    }
+
+    wchar_t dllPath[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameW(g_hDllInst, dllPath, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return false;
+    std::wstring directory(dllPath);
+    const size_t slash = directory.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return false;
+    directory.resize(slash + 1);
+    const std::wstring host = directory + L"PinyinIME.exe";
+
+    SHELLEXECUTEINFOW execute = { sizeof(execute) };
+    execute.fMask = SEE_MASK_NOCLOSEPROCESS;
+    execute.lpVerb = L"open";
+    execute.lpFile = host.c_str();
+    execute.lpParameters = feedback ? L"--feedback" : nullptr;
+    execute.lpDirectory = directory.c_str();
+    execute.nShow = SW_SHOWNORMAL;
+    const bool started = ShellExecuteExW(&execute) != FALSE;
+    if (execute.hProcess) CloseHandle(execute.hProcess);
+    return started;
+}
+
+HICON CPinyinTextService::createModeIcon() {
+    syncChineseModeFromCompartment(false);
+    const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    const wchar_t* glyph = capsLock ? L"A" : (m_chineseModeCache ? L"中" : L"英");
+
+    DWORD lightValue = 1;
+    DWORD lightSize = sizeof(lightValue);
+    const LSTATUS themeStatus = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &lightValue, &lightSize);
+    const bool lightTheme = themeStatus != ERROR_SUCCESS || lightValue != 0;
+
+    constexpr int kSize = 32;
+    Gdiplus::Bitmap bitmap(kSize, kSize, PixelFormat32bppARGB);
+    if (bitmap.GetLastStatus() != Gdiplus::Ok) return nullptr;
+    Gdiplus::Graphics graphics(&bitmap);
+    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+    graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
+
+    const Gdiplus::Color color = lightTheme
+        ? Gdiplus::Color(255, 24, 24, 24)
+        : Gdiplus::Color(255, 245, 245, 245);
+    Gdiplus::FontFamily family(L"Microsoft YaHei UI");
+    Gdiplus::Font font(&family, 23.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::SolidBrush brush(color);
+    Gdiplus::StringFormat format;
+    format.SetAlignment(Gdiplus::StringAlignmentCenter);
+    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    graphics.DrawString(glyph, -1, &font, Gdiplus::RectF(0.0f, -1.0f, kSize, kSize),
+                        &format, &brush);
+    graphics.Flush();
+
+    HICON icon = nullptr;
+    return bitmap.GetHICON(&icon) == Gdiplus::Ok ? icon : nullptr;
+}
+
+STDMETHODIMP CPinyinTextService::GetInfo(TF_LANGBARITEMINFO* pInfo) {
+    if (!pInfo) return E_POINTER;
+    *pInfo = {};
+    pInfo->clsidService = CLSID_PinyinIME;
+    pInfo->guidItem = GUID_LBI_INPUTMODE;
+    pInfo->dwStyle = TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY;
+    pInfo->ulSort = 0;
+    wcscpy_s(pInfo->szDescription, L"极简拼音输入法");
+    return S_OK;
+}
+
+STDMETHODIMP CPinyinTextService::GetStatus(DWORD* pdwStatus) {
+    if (!pdwStatus) return E_POINTER;
+    *pdwStatus = 0;
+    return S_OK;
+}
+
+STDMETHODIMP CPinyinTextService::Show(BOOL) {
+    return S_OK;
+}
+
+STDMETHODIMP CPinyinTextService::GetTooltipString(BSTR* pbstrToolTip) {
+    if (!pbstrToolTip) return E_POINTER;
+    *pbstrToolTip = nullptr;
+    const wchar_t* text = m_chineseModeCache
+        ? L"极简拼音输入法：中文模式"
+        : L"极简拼音输入法：英文模式";
+    if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
+        text = L"极简拼音输入法：Caps Lock 开启";
+    }
+    *pbstrToolTip = SysAllocString(text);
+    return *pbstrToolTip ? S_OK : E_OUTOFMEMORY;
+}
+
+STDMETHODIMP CPinyinTextService::OnClick(TfLBIClick click, POINT pt, const RECT*) {
+    if (click == TF_LBI_CLK_LEFT) {
+        if ((GetKeyState(VK_CAPITAL) & 1) != 0) return S_OK;
+        if (!commitRawInputBuffer()) return S_OK;
+        setChineseMode(!isChineseMode());
+        updateLangBarIcon();
+        return S_OK;
+    }
+
+    if (click != TF_LBI_CLK_RIGHT) return S_OK;
+    syncChineseModeFromCompartment(false);
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return E_FAIL;
+    const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    const bool chinese = m_chineseModeCache;
+    AppendMenuW(menu, MF_STRING | (chinese ? MF_CHECKED : MF_UNCHECKED),
+                1, L"中文模式");
+    AppendMenuW(menu, MF_STRING | (!chinese ? MF_CHECKED : MF_UNCHECKED),
+                2, L"英文模式");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 3, L"设置");
+    AppendMenuW(menu, MF_STRING, 4, L"反馈");
+    if (capsLock) {
+        EnableMenuItem(menu, 1, MF_BYCOMMAND | MF_GRAYED);
+        EnableMenuItem(menu, 2, MF_BYCOMMAND | MF_GRAYED);
+    }
+
+    HWND owner = GetForegroundWindow();
+    if (owner) SetForegroundWindow(owner);
+    const UINT command = TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
+        pt.x, pt.y, owner, nullptr);
+    if (owner) PostMessageW(owner, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    if (command == 1 || command == 2) {
+        if (!capsLock && commitRawInputBuffer()) {
+            setChineseMode(command == 1);
+            updateLangBarIcon();
+        }
+    } else if (command == 3) {
+        openHelper(false);
+    } else if (command == 4) {
+        openHelper(true);
+    }
+    return S_OK;
+}
+
+STDMETHODIMP CPinyinTextService::InitMenu(ITfMenu*) {
+    return S_OK;
+}
+
+STDMETHODIMP CPinyinTextService::OnMenuSelect(UINT) {
+    return S_OK;
+}
+
+STDMETHODIMP CPinyinTextService::GetIcon(HICON* phIcon) {
+    if (!phIcon) return E_POINTER;
+    *phIcon = createModeIcon();
+    return *phIcon ? S_OK : E_FAIL;
+}
+
+STDMETHODIMP CPinyinTextService::GetText(BSTR* pbstrText) {
+    if (!pbstrText) return E_POINTER;
+    *pbstrText = SysAllocString(L"");
+    return *pbstrText ? S_OK : E_OUTOFMEMORY;
+}
+
+STDMETHODIMP CPinyinTextService::AdviseSink(REFIID riid, IUnknown* punk, DWORD* pdwCookie) {
+    if (riid != IID_ITfLangBarItemSink) return E_NOINTERFACE;
+    if (!punk || !pdwCookie) return E_INVALIDARG;
+    if (m_pLangBarItemSink) return E_UNEXPECTED;
+    if (FAILED(punk->QueryInterface(IID_ITfLangBarItemSink,
+            (void**)&m_pLangBarItemSink)) || !m_pLangBarItemSink) {
+        return E_NOINTERFACE;
+    }
+    m_dwLangBarSinkCookie = 1;
+    *pdwCookie = m_dwLangBarSinkCookie;
+    return S_OK;
+}
+
+STDMETHODIMP CPinyinTextService::UnadviseSink(DWORD dwCookie) {
+    if (!m_pLangBarItemSink || dwCookie != m_dwLangBarSinkCookie) return E_INVALIDARG;
+    m_pLangBarItemSink->Release();
+    m_pLangBarItemSink = nullptr;
+    m_dwLangBarSinkCookie = 0;
+    return S_OK;
 }
 
 // ==================== IUnknown ====================
@@ -90,6 +322,12 @@ STDMETHODIMP CPinyinTextService::QueryInterface(REFIID riid, void** ppv) {
         *ppv = static_cast<ITfDisplayAttributeProvider*>(this);
     } else if (riid == IID_ITfCompartmentEventSink) {
         *ppv = static_cast<ITfCompartmentEventSink*>(this);
+    } else if (riid == IID_ITfLangBarItemButton) {
+        *ppv = static_cast<ITfLangBarItemButton*>(this);
+    } else if (riid == IID_ITfLangBarItem) {
+        *ppv = static_cast<ITfLangBarItem*>(static_cast<ITfLangBarItemButton*>(this));
+    } else if (riid == IID_ITfSource) {
+        *ppv = static_cast<ITfSource*>(this);
     } else {
         return E_NOINTERFACE;
     }
@@ -174,6 +412,10 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     // 以 TSF Compartment 为唯一真实状态源，初始化本地缓存。
     initializeConversionCompartment();
 
+    // 向 Windows 8+ Input Indicator 注册 GUID_LBI_INPUTMODE 模式按钮。
+    addLangBarItem();
+    updateLangBarIcon();
+
     // ── 3. 注册 DisplayAttributeProvider (组合文本显示属性) ──
     ITfSourceSingle* pSourceSingle = nullptr;
     if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfSourceSingle, (void**)&pSourceSingle))) {
@@ -191,6 +433,9 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
     if (m_bComposing) {
         cancelComposition();
     }
+
+        // Windows 在 profile 失活后自动隐藏 GUID_LBI_INPUTMODE 项。
+    removeLangBarItem();
 
     // ── 1. 注销 KeyEventSink ──
     ITfKeystrokeMgr* pKeystrokeMgr = nullptr;
@@ -238,6 +483,7 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
         }
         m_dwDisplayAttrCookie = 0;
     }
+
 
     // 销毁候选窗口
     m_candidateWin.hide();
@@ -287,10 +533,17 @@ void CPinyinTextService::handleShiftKeyUp() {
     m_shiftToggle = ShiftToggleState{};
     if (!shouldToggle) return;
 
+    // Caps Lock 优先级高于 Shift 中英文切换；此时 Input Indicator 显示 A。
+    if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
+        updateLangBarIcon();
+        return;
+    }
+
     const bool chineseMode = isChineseMode();
     if (commitRawInputBuffer()) {
         setChineseMode(!chineseMode);
     }
+    updateLangBarIcon();
 }
 
 STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
@@ -450,6 +703,8 @@ STDMETHODIMP CPinyinTextService::OnKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOO
     const DWORD vk = (DWORD)wParam;
     if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
         handleShiftKeyUp();
+    } else if (vk == VK_CAPITAL) {
+        updateLangBarIcon();
     }
     return S_OK;
 }
@@ -823,6 +1078,7 @@ STDMETHODIMP CPinyinTextService::OnSetFocus(BOOL fForeground) {
     if (fForeground) {
         // 焦点恢复时从 TSF 重新同步，避免使用陈旧的本地缓存。
         syncChineseModeFromCompartment(true);
+        updateLangBarIcon();
     } else {
         // 失去焦点: 取消组合 + 隐藏候选窗口 + 清除位置缓存
         m_shiftToggle = ShiftToggleState{};
@@ -1065,6 +1321,7 @@ STDMETHODIMP CPinyinTextService::OnChange(REFGUID rguid) {
     // TSF -> 输入法：以 Compartment 当前值为准，并执行切换后的清理。
     if (rguid == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) {
         syncChineseModeFromCompartment(true);
+        updateLangBarIcon();
     }
 
     return S_OK;

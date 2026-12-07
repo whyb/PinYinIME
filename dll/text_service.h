@@ -16,6 +16,8 @@
 #endif
 #include <windows.h>
 #include <msctf.h>
+#include <ctfutb.h>
+#include <ctffunc.h>
 #include <gdiplus.h>
 #include <string>
 #include <vector>
@@ -186,7 +188,9 @@ class CPinyinTextService : public ITfTextInputProcessorEx,
                            public ITfKeyEventSink,
                            public ITfCompositionSink,
                            public ITfDisplayAttributeProvider,
-                           public ITfCompartmentEventSink {
+                           public ITfCompartmentEventSink,
+                           public ITfLangBarItemButton,
+                           public ITfSource {
     friend class CPinyinEditSession;
 
 private:
@@ -205,6 +209,9 @@ private:
     CandidateWindow m_candidateWin;
     PinyinSettings m_settings;
     ULONG_PTR m_gdiplusToken;
+    ITfLangBarItemSink* m_pLangBarItemSink;
+    DWORD m_dwLangBarSinkCookie;
+    bool m_langBarItemAdded;
     // TSF Compartment 是唯一真实状态源；此字段只保存同步后的本地缓存。
     bool m_chineseModeCache;
     ShiftToggleState m_shiftToggle;
@@ -255,6 +262,22 @@ public:
     // ITfCompartmentEventSink — 监听键盘开关/转换模式变化
     STDMETHODIMP OnChange(REFGUID rguid) override;
 
+    // ITfLangBarItem / ITfLangBarItemButton — Windows 8+ Input Indicator 的
+    // GUID_LBI_INPUTMODE 模式按钮（中/英/A）。
+    STDMETHODIMP GetInfo(TF_LANGBARITEMINFO* pInfo) override;
+    STDMETHODIMP GetStatus(DWORD* pdwStatus) override;
+    STDMETHODIMP Show(BOOL fShow) override;
+    STDMETHODIMP GetTooltipString(BSTR* pbstrToolTip) override;
+    STDMETHODIMP OnClick(TfLBIClick click, POINT pt, const RECT* prcArea) override;
+    STDMETHODIMP InitMenu(ITfMenu* pMenu) override;
+    STDMETHODIMP OnMenuSelect(UINT wID) override;
+    STDMETHODIMP GetIcon(HICON* phIcon) override;
+    STDMETHODIMP GetText(BSTR* pbstrText) override;
+
+    // ITfSource — 语言栏通过它注册 ITfLangBarItemSink。
+    STDMETHODIMP AdviseSink(REFIID riid, IUnknown* punk, DWORD* pdwCookie) override;
+    STDMETHODIMP UnadviseSink(DWORD dwCookie) override;
+
     // 组合管理
     void startComposition(ITfContext* pContext, TfEditCookie ec);
     void updateComposition(ITfContext* pContext, TfEditCookie ec);
@@ -270,6 +293,12 @@ public:
     void hideCandidateWindow();
     void handleKeyCommit(int candidateIndex);
     bool shouldHandleDoublePinyinSemicolon();
+
+    bool addLangBarItem();
+    void removeLangBarItem();
+    void updateLangBarIcon();
+    bool openHelper(bool feedback);
+    HICON createModeIcon();
 
     // TSF 中英文状态: GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION
     bool isChineseMode();

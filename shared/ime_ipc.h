@@ -1,4 +1,4 @@
-// shared/ime_ipc.h — IPC constants shared between DLL (TSF text service) and EXE (tray/settings)
+// shared/ime_ipc.h — IPC constants shared between DLL (TSF text service) and EXE (settings/feedback helper)
 // Both projects include this header to agree on named kernel object names and window messages.
 #pragma once
 #include <windows.h>
@@ -14,10 +14,11 @@
 // cross-process. Uses WS_EX_TOOLWINDOW so it stays off the taskbar.
 #define PinyinIME_MAIN_WINDOW_CLASS      L"PinyinIMEMain"
 
-// ── Registered window message for "open settings" ──────────────────────
-// Both DLL and EXE call RegisterWindowMessageW with this string to get a
-// consistent message ID across process boundaries.
+// ── Registered window messages ──────────────────────────────────────────
+// The TSF DLL posts these user-session requests to PinyinIME.exe. Both sides
+// call RegisterWindowMessageW with the same string to obtain one message ID.
 #define PinyinIME_MSG_OPEN_SETTINGS      L"PinyinIME_OpenSettings"
+#define PinyinIME_MSG_OPEN_FEEDBACK      L"PinyinIME_OpenFeedback"
 #define PinyinIME_MSG_SETTINGS_CHANGED   L"PinyinIME_SettingsChanged"
 
 // ── Shared dictionary file mapping ─────────────────────────────────────

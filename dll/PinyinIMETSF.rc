@@ -2,6 +2,13 @@
 #include <windows.h>
 #include "pinyin_version_numbers.h"
 
+#define IDI_PINYINIME_APP_ICON 102
+
+// ITfInputProcessorProfileMgr::RegisterProfile uses the text-service DLL as
+// the profile icon source. Keep the project icon as the first icon resource
+// so registration can continue to use icon index 0.
+IDI_PINYINIME_APP_ICON ICON "../assets/PinyinIME.ico"
+
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION PINYINIME_VERSION_QUAD
  PRODUCTVERSION PINYINIME_VERSION_QUAD
