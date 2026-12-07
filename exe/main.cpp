@@ -173,6 +173,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         -32000, -32000, 0, 0,
         nullptr, nullptr, hInstance, nullptr);
 
+    // The DLL normally runs inside a medium-integrity application while this process may
+    // inherit High integrity from the elevated installer. UIPI blocks user/registered
+    // messages by default, so explicitly allow only this narrow settings-open request.
+    if (g_hWnd && g_uMsgOpenSettings) {
+        if (!ChangeWindowMessageFilterEx(g_hWnd, g_uMsgOpenSettings, MSGFLT_ALLOW, nullptr)) {
+            OutputDebugStringW(L"[PinyinIME] Failed to allow cross-integrity open-settings message\n");
+        }
+    }
+
     // 托盘图标
     g_trayIcon.cbSize = sizeof(NOTIFYICONDATAW);
     g_trayIcon.hWnd = g_hWnd;

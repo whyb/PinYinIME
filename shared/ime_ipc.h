@@ -4,8 +4,9 @@
 #include <windows.h>
 
 // ── Single-instance EXE mutex ──────────────────────────────────────────
-// Created by PinyinIME.exe at startup. DLL checks it to decide whether to
-// PostMessage (EXE already running) or ShellExecute (launch new instance).
+// Created by PinyinIME.exe at startup for single-instance launch handling. The
+// DLL locates the hidden main window below instead of depending on this mutex,
+// because an elevated settings process may not expose it to normal applications.
 #define PinyinIME_SINGLE_INSTANCE_MUTEX  L"Local\\PinyinIME_SingleInstance"
 
 // ── Window class for EXE's hidden main window ──────────────────────────

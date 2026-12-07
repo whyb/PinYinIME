@@ -3,6 +3,7 @@
 #pragma once
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <windowsx.h>
 #include <gdiplus.h>
 #include <oleacc.h>
@@ -496,25 +497,36 @@ public:
                 POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
                 if (PtInRect(&self->m_settingsBtnRect, pt)) {
                     wchar_t exePath[MAX_PATH];
-                    GetModuleFileNameW(g_hDllInst, exePath, MAX_PATH);
+                    const DWORD exePathLength = GetModuleFileNameW(g_hDllInst, exePath, MAX_PATH);
+                    if (exePathLength == 0 || exePathLength >= MAX_PATH) return 0;
                     std::wstring dir(exePath);
                     size_t pos = dir.find_last_of(L"\\/");
                     if (pos == std::wstring::npos) return 0;
                     dir = dir.substr(0, pos + 1);
 
-                    HANDLE hMutex = OpenMutexW(SYNCHRONIZE, FALSE, PinyinIME_SINGLE_INSTANCE_MUTEX);
-                    if (hMutex) {
-                        CloseHandle(hMutex);
+                    // The hidden main window is the actual request target. Do not gate this on
+                    // the single-instance mutex: the settings process may run elevated and the
+                    // calling application may not be allowed to open its mutex.
+                    HWND settingsWnd = FindWindowW(PinyinIME_MAIN_WINDOW_CLASS, nullptr);
+                    if (settingsWnd) {
                         static UINT openSettingsMsg =
                             RegisterWindowMessageW(PinyinIME_MSG_OPEN_SETTINGS);
-                        HWND settingsWnd = FindWindowW(PinyinIME_MAIN_WINDOW_CLASS, L"极简拼音输入法");
-                        if (settingsWnd && openSettingsMsg)
-                            PostMessageW(settingsWnd, openSettingsMsg, 0, 0);
-                    } else {
-                        std::wstring settingsExe = dir + L"PinyinIME.exe";
-                        ShellExecuteW(nullptr, L"open", settingsExe.c_str(),
-                                      nullptr, dir.c_str(), SW_SHOWNORMAL);
+                        if (openSettingsMsg) {
+                            DWORD settingsPid = 0;
+                            GetWindowThreadProcessId(settingsWnd, &settingsPid);
+                            if (settingsPid) AllowSetForegroundWindow(settingsPid);
+                            if (PostMessageW(settingsWnd, openSettingsMsg, 0, 0)) {
+                                return 0;
+                            }
+                            OutputDebugStringA("[PinyinIME] Failed to post open-settings message\n");
+                        }
                     }
+
+                    // Fall back to launching the settings process if there is no existing
+                    // message target or the cross-integrity request was rejected.
+                    std::wstring settingsExe = dir + L"PinyinIME.exe";
+                    ShellExecuteW(nullptr, L"open", settingsExe.c_str(),
+                                  nullptr, dir.c_str(), SW_SHOWNORMAL);
                 }
             }
             return 0;
