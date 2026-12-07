@@ -538,13 +538,17 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
     bool winDown  = (GetAsyncKeyState(VK_LWIN)    & 0x8000) != 0
                  || (GetAsyncKeyState(VK_RWIN)    & 0x8000) != 0;
 
+    const bool chineseMode = isChineseMode();
+    const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    const bool useChinesePunctuation = ShouldUseChinesePunctuation(
+        chineseMode, capsLock, m_settings.chinesePunctuation);
+
     if (shiftDown) {
         m_shiftToggle.modifierUsed = true;
 
         // Shift 标点必须在这里吃掉，不能先走“Shift+任意键”的透传分支。
         if (!ctrlDown && !altDown && !winDown &&
-            isChineseMode() && m_settings.chinesePunctuation &&
-            HasChinesePunctuation(vk, true)) {
+            useChinesePunctuation && HasChinesePunctuation(vk, true)) {
             *pfEaten = TRUE;
             return S_OK;
         }
@@ -562,10 +566,9 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
     }
 
     // 中文模式下, 以下按键需要 IME 处理:
-    if (isChineseMode() && !ctrlDown && !altDown && !winDown) {
+    if (chineseMode && !ctrlDown && !altDown && !winDown) {
         // 字母键 A-Z (拼音输入)
         if (vk >= 'A' && vk <= 'Z') {
-            bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
             if (!capsLock && !shiftDown) {
                 *pfEaten = TRUE;
                 return S_OK;
@@ -602,22 +605,22 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
             return S_OK;
         }
         // - (上一页) — 受 enableMinusEqualsPage 控制
-        if (m_settings.enableMinusEqualsPage && vk == VK_OEM_MINUS && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableMinusEqualsPage && vk == VK_OEM_MINUS && !m_engine.m_candidates.empty()) {
             *pfEaten = TRUE;
             return S_OK;
         }
         // = (下一页) — 受 enableMinusEqualsPage 控制
-        if (m_settings.enableMinusEqualsPage && vk == VK_OEM_PLUS && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableMinusEqualsPage && vk == VK_OEM_PLUS && !m_engine.m_candidates.empty()) {
             *pfEaten = TRUE;
             return S_OK;
         }
         // , (上一页) — 受 enableCommaPeriodPage 控制
-        if (m_settings.enableCommaPeriodPage && vk == VK_OEM_COMMA && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableCommaPeriodPage && vk == VK_OEM_COMMA && !m_engine.m_candidates.empty()) {
             *pfEaten = TRUE;
             return S_OK;
         }
         // . (下一页) — 受 enableCommaPeriodPage 控制
-        if (m_settings.enableCommaPeriodPage && vk == VK_OEM_PERIOD && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableCommaPeriodPage && vk == VK_OEM_PERIOD && !m_engine.m_candidates.empty()) {
             *pfEaten = TRUE;
             return S_OK;
         }
@@ -627,12 +630,12 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
             return S_OK;
         }
         // [ (上一页) — 受 enableBracketPage 控制
-        if (m_settings.enableBracketPage && vk == VK_OEM_4 && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableBracketPage && vk == VK_OEM_4 && !m_engine.m_candidates.empty()) {
             *pfEaten = TRUE;
             return S_OK;
         }
         // ] (下一页) — 受 enableBracketPage 控制
-        if (m_settings.enableBracketPage && vk == VK_OEM_6 && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableBracketPage && vk == VK_OEM_6 && !m_engine.m_candidates.empty()) {
             *pfEaten = TRUE;
             return S_OK;
         }
@@ -642,7 +645,7 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
             return S_OK;
         }
         // 撇号 (分词符, 优先于中文标点: 缓冲非空时用于分词, 否则转全角)
-        if (vk == VK_OEM_7 && !m_engine.m_buffer.empty()) {
+        if (!capsLock && vk == VK_OEM_7 && !m_engine.m_buffer.empty()) {
             *pfEaten = TRUE;
             return S_OK;
         }
@@ -652,7 +655,7 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
             return S_OK;
         }
         // ── 中文标点符号: 吃掉所有标点键 ──
-        if (m_settings.chinesePunctuation) {
+        if (useChinesePunctuation) {
             // OEM 标点键 (VK_OEM_1~7, COMMA, PERIOD, MINUS, PLUS)
             if (isChinesePunctVK(vk)) {
                 *pfEaten = TRUE;
@@ -713,11 +716,15 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     bool winDown  = (GetAsyncKeyState(VK_LWIN)    & 0x8000) != 0
                  || (GetAsyncKeyState(VK_RWIN)    & 0x8000) != 0;
 
+    const bool chineseMode = isChineseMode();
+    const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    const bool useChinesePunctuation = ShouldUseChinesePunctuation(
+        chineseMode, capsLock, m_settings.chinesePunctuation);
+
     // Shift 标点优先于“提交原始输入后透传”的通用 Shift 分支。
     // OnTestKeyDown 已吃掉该键，因此这里只提交一次中文标点。
     if (shiftDown && !ctrlDown && !altDown && !winDown &&
-        isChineseMode() && m_settings.chinesePunctuation &&
-        HasChinesePunctuation(vk, true)) {
+        useChinesePunctuation && HasChinesePunctuation(vk, true)) {
         m_shiftToggle.modifierUsed = true;
         commitChinesePunctuation(vk, true);
         *pfEaten = TRUE;
@@ -743,7 +750,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         return S_OK;
     }
 
-    if (!isChineseMode()) {
+    if (!chineseMode) {
         return S_OK;  // 英文模式: 全部放行
     }
     // ── Enter: 剥离 ' 后提交拼音 ──
@@ -885,7 +892,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
 
     // ── -: 上一页 (受 enableMinusEqualsPage 控制) ──
     if (vk == VK_OEM_MINUS) {
-        if (m_settings.enableMinusEqualsPage && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableMinusEqualsPage && !m_engine.m_candidates.empty()) {
             m_engine.prevPage();
             m_candidateWin.m_selectedIndex = 0;
             showCandidateWindow();
@@ -896,7 +903,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
 
     // ── =: 下一页 (受 enableMinusEqualsPage 控制) ──
     if (vk == VK_OEM_PLUS) {
-        if (m_settings.enableMinusEqualsPage && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableMinusEqualsPage && !m_engine.m_candidates.empty()) {
             m_engine.nextPage();
             m_candidateWin.m_selectedIndex = 0;
             showCandidateWindow();
@@ -907,7 +914,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
 
     // ── ,: 上一页 (受 enableCommaPeriodPage 控制) ──
     if (vk == VK_OEM_COMMA) {
-        if (m_settings.enableCommaPeriodPage && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableCommaPeriodPage && !m_engine.m_candidates.empty()) {
             m_engine.prevPage();
             m_candidateWin.m_selectedIndex = 0;
             showCandidateWindow();
@@ -918,7 +925,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
 
     // ── .: 下一页 (受 enableCommaPeriodPage 控制) ──
     if (vk == VK_OEM_PERIOD) {
-        if (m_settings.enableCommaPeriodPage && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableCommaPeriodPage && !m_engine.m_candidates.empty()) {
             m_engine.nextPage();
             m_candidateWin.m_selectedIndex = 0;
             showCandidateWindow();
@@ -942,7 +949,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
 
     // ── [: 上一页 (受 enableBracketPage 控制) ──
     if (vk == VK_OEM_4) {
-        if (m_settings.enableBracketPage && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableBracketPage && !m_engine.m_candidates.empty()) {
             m_engine.prevPage();
             m_candidateWin.m_selectedIndex = 0;
             showCandidateWindow();
@@ -953,7 +960,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
 
     // ── ]: 下一页 (受 enableBracketPage 控制) ──
     if (vk == VK_OEM_6) {
-        if (m_settings.enableBracketPage && !m_engine.m_candidates.empty()) {
+        if (!capsLock && m_settings.enableBracketPage && !m_engine.m_candidates.empty()) {
             m_engine.nextPage();
             m_candidateWin.m_selectedIndex = 0;
             showCandidateWindow();
@@ -987,11 +994,10 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         return S_OK;
     }
 
-    // ── 中文标点符号: 仅在中文模式下生效 ──
-    // 中文状态与 chinesePunctuation 同时为 true 才转换全角标点
+    // ── 中文标点符号: 仅中文字符模式且非 Caps Lock/A 模式生效 ──
     // If the candidate window is open, commit the selected candidate first,
     // then append the punctuation (e.g. "nihao" + ";" → "你好；").
-    if (isChineseMode() && m_settings.chinesePunctuation) {
+    if (useChinesePunctuation) {
         bool shiftDown2 = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
                           m_shiftToggle.shiftDown;
         if (commitChinesePunctuation(vk, shiftDown2)) {
@@ -1002,7 +1008,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
 
     // ── 字母键 A-Z: 加入拼音缓冲 ──
     if (vk >= 'A' && vk <= 'Z') {
-        bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
         bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
 
         if (capsLock) return S_OK;  // Caps Lock: 放行英文
@@ -1635,6 +1640,7 @@ void CPinyinTextService::loadSettings() {
 
 bool CPinyinTextService::shouldHandleDoublePinyinSemicolon() {
     if (!isChineseMode() || !m_engine.m_pSettings) return false;
+    if ((GetKeyState(VK_CAPITAL) & 1) != 0) return false;
     if (m_engine.m_pSettings->inputMode != InputMode::DoublePinyin) return false;
     if (GetAsyncKeyState(VK_SHIFT) & 0x8000) return false;
     return DoublePinyin::CanContinueWithSemicolon(

@@ -69,6 +69,23 @@ int main() {
         ++failures;
     }
 
+    if (!ShouldUseChinesePunctuation(true, false, true)) {
+        std::puts("FAIL: Chinese mode should use full-width punctuation");
+        ++failures;
+    }
+    if (ShouldUseChinesePunctuation(false, false, true)) {
+        std::puts("FAIL: English mode must keep ASCII punctuation");
+        ++failures;
+    }
+    if (ShouldUseChinesePunctuation(true, true, true)) {
+        std::puts("FAIL: Caps Lock A mode must keep ASCII punctuation");
+        ++failures;
+    }
+    if (ShouldUseChinesePunctuation(true, false, false)) {
+        std::puts("FAIL: disabled setting must keep ASCII punctuation");
+        ++failures;
+    }
+
     if (failures == 0) std::puts("Chinese punctuation mapping tests passed");
     return failures == 0 ? 0 : 1;
 }

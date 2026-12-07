@@ -79,6 +79,13 @@ inline ChinesePunctuationChoice ResolveChinesePunctuation(
     return choice;
 }
 
+inline bool ShouldUseChinesePunctuation(
+    bool chineseMode, bool capsLock, bool settingEnabled) {
+    // Caps Lock is the visual/logical "A" mode even if the TSF conversion
+    // compartment still remembers the previous Chinese state.
+    return chineseMode && !capsLock && settingEnabled;
+}
+
 inline bool HasChinesePunctuation(DWORD vk, bool shift) {
     return ResolveChinesePunctuation(vk, shift, true, true).text != nullptr;
 }
