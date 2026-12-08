@@ -30,6 +30,10 @@ std::string ReadFile(const std::string& path) {
                        std::istreambuf_iterator<char>());
 }
 
+CandidateMeta Candidate(const char* text, int frequency) {
+    return CandidateAssembler::MakeFallback(text, frequency, 6);
+}
+
 }  // namespace
 
 int main() {
@@ -74,7 +78,10 @@ int main() {
 
     for (int i = 0; i < 40; ++i) {
         engine.m_lookupKey = "nihao";
-        engine.m_candidates = {{"你好", 200}, {"拟好", 75}};
+        engine.m_candidates = {
+            Candidate("你好", 200),
+            Candidate("拟好", 75),
+        };
         if (engine.selectCandidate(i % 2).empty())
             return Fail("selection failed");
     }
@@ -136,7 +143,11 @@ int main() {
     first.loadUserDict();
     second.loadUserDict();
     first.m_lookupKey = second.m_lookupKey = "nihao";
-    first.m_candidates = second.m_candidates = {{"你好", 200}, {"拟好", 75}};
+    first.m_candidates = {
+        Candidate("你好", 200),
+        Candidate("拟好", 75),
+    };
+    second.m_candidates = first.m_candidates;
     first.selectCandidate(0);
     second.selectCandidate(0);
     first.saveUserDict();
@@ -147,7 +158,10 @@ int main() {
     const int repeatBaseline = weightOf(repeated, "你好");
     for (int i = 0; i < 3; ++i) {
         repeated.m_lookupKey = "nihao";
-        repeated.m_candidates = {{"你好", 200}, {"拟好", 75}};
+        repeated.m_candidates = {
+            Candidate("你好", 200),
+            Candidate("拟好", 75),
+        };
         repeated.selectCandidate(0);
     }
     if (weightOf(repeated, "你好") != repeatBaseline + 3000)
@@ -160,6 +174,45 @@ int main() {
         std::fprintf(stderr, "baseline=%d merged=%d expected=%d\n",
                      baselineWeight, mergedWeight, baselineWeight + 2000);
         return Fail("concurrent learned weights were not merged");
+    }
+
+    PinyinEngine partial;
+    partial.m_lookupKey = "nijintian";
+    partial.session().replaceRawInputForTest("nijintian", 9);
+    CandidateMeta selected;
+    selected.text = "你进";
+    selected.type = CandidateType::Prefix;
+    selected.consumed_raw = {0, 5, true};
+    selected.consumed_syllable = {0, 2, true};
+    selected.score.path_score = 20.0;
+    selected.score.total_score = 20.0;
+    selected.score.token_count = 1;
+    selected.stable_id = MakeStableCandidateId(
+        selected.type, selected.text, selected.consumed_raw, selected.consumed_syllable);
+    partial.m_candidates = {selected};
+    const auto plan = partial.prepareCandidateCommit(0);
+    if (!plan || !plan->partial || plan->learning_key != "nijin") {
+        return Fail("partial commit plan did not use consumed raw span for learning key");
+    }
+    if (!partial.applyCandidateCommit(*plan)) {
+        return Fail("partial candidate commit failed");
+    }
+    auto partialLearned = partial.m_userDict.find("nijin");
+    if (partialLearned == partial.m_userDict.end() ||
+        partialLearned->second.empty() ||
+        partialLearned->second[0].first != "你进") {
+        return Fail("partial commit did not learn nijin -> 你进");
+    }
+    auto wrongLearning = partial.m_userDict.find("nijintian");
+    if (wrongLearning != partial.m_userDict.end()) {
+        for (const auto& entry : wrongLearning->second) {
+            if (entry.first == "你进") {
+                return Fail("partial commit incorrectly learned full composition key");
+            }
+        }
+    }
+    if (partial.rawInput() != "tian") {
+        return Fail("partial commit did not preserve pending suffix");
     }
 
     DeleteFileA(dictPath.c_str());

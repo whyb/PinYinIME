@@ -24,6 +24,8 @@
 #include "../shared/hot_dict.h"
 #include "../shared/ipc_protocol.h"
 #include "../shared/ime_ipc.h"
+#include "../shared/install_state.h"
+#include "pinyin_version.h"
 #include "../shared/runtime_paths.h"
 
 // ── Logging helper ──────────────────────────────────────────────────────
@@ -56,6 +58,194 @@ inline void ServiceLog(const char* fmt, ...) {
 #define LOG(...) ServiceLog(__VA_ARGS__)
 
 namespace {
+
+bool ReadSmallUtf8File(const std::wstring& path, std::string* text, DWORD* error) {
+    if (text) text->clear();
+    if (error) *error = ERROR_SUCCESS;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (error) *error = GetLastError();
+        return false;
+    }
+
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 64 * 1024) {
+        const DWORD readError = GetLastError();
+        CloseHandle(file);
+        if (error) *error = readError == ERROR_SUCCESS ? ERROR_FILE_INVALID : readError;
+        return false;
+    }
+
+    std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
+    size_t total = 0;
+    while (total < bytes.size()) {
+        DWORD read = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(
+            bytes.size() - total, 64 * 1024));
+        if (!ReadFile(file, bytes.data() + total, chunk, &read, nullptr) || read == 0) {
+            const DWORD readError = GetLastError();
+            CloseHandle(file);
+            if (error) *error = readError == ERROR_SUCCESS ? ERROR_READ_FAULT : readError;
+            return false;
+        }
+        total += read;
+    }
+    CloseHandle(file);
+
+    size_t first = 0;
+    while (first < bytes.size() &&
+           (bytes[first] == ' ' || bytes[first] == '\t' ||
+            bytes[first] == '\r' || bytes[first] == '\n')) {
+        ++first;
+    }
+    size_t last = bytes.size();
+    while (last > first &&
+           (bytes[last - 1] == ' ' || bytes[last - 1] == '\t' ||
+            bytes[last - 1] == '\r' || bytes[last - 1] == '\n')) {
+        --last;
+    }
+    if (text) *text = bytes.substr(first, last - first);
+    return true;
+}
+
+bool HasPendingRebootInstallState() {
+    const std::wstring statePath = install_state::DefaultPath();
+    const DWORD attributes = GetFileAttributesW(statePath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            LOG("WARN: could not inspect install state (err=%lu)", error);
+        }
+        return false;
+    }
+
+    install_state::Record record;
+    std::wstring error;
+    if (!install_state::Load(&record, statePath, &error)) {
+        LOG("WARN: could not load install state: %ls", error.c_str());
+        return false;
+    }
+    return record.state == install_state::State::PendingReboot;
+}
+
+bool DictionaryVersionMatchesCurrentBuild() {
+    const std::string expected = pinyin_paths::Utf8FromWide(PINYINIME_VERSION);
+    std::string stored;
+    DWORD error = ERROR_SUCCESS;
+    if (!ReadSmallUtf8File(pinyin_paths::GetPinyinDictVersionPathW(), &stored, &error)) {
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            LOG("dict version marker NOT FOUND; rebuild required");
+        } else {
+            LOG("WARN: could not read dict version marker (err=%lu); rebuild required", error);
+        }
+        return false;
+    }
+    if (stored != expected) {
+        LOG("dict version marker mismatch: found='%s', expected='%s'; rebuild required",
+            stored.c_str(), expected.c_str());
+        return false;
+    }
+    LOG("dict version marker matches %s", expected.c_str());
+    return true;
+}
+
+bool WriteDictionaryVersionMarker() {
+    const std::wstring path = pinyin_paths::GetPinyinDictVersionPathW();
+    const std::string value = pinyin_paths::Utf8FromWide(PINYINIME_VERSION);
+    const std::wstring temporary = path + L".tmp-" +
+        std::to_wstring(GetCurrentProcessId());
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        LOG("WARN: could not create dict version temp file (err=%lu)", GetLastError());
+        return false;
+    }
+
+    DWORD written = 0;
+    BOOL writeOk = WriteFile(file, value.data(), static_cast<DWORD>(value.size()),
+                             &written, nullptr);
+    DWORD writeError = writeOk && written == value.size() ? ERROR_SUCCESS : GetLastError();
+    if (writeOk && written == value.size() && !FlushFileBuffers(file)) {
+        writeOk = FALSE;
+        writeError = GetLastError();
+    }
+    CloseHandle(file);
+    if (!writeOk || written != value.size()) {
+        DeleteFileW(temporary.c_str());
+        LOG("WARN: could not write dict version marker (err=%lu)", writeError);
+        return false;
+    }
+    if (!MoveFileExW(temporary.c_str(), path.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD moveError = GetLastError();
+        DeleteFileW(temporary.c_str());
+        LOG("WARN: could not publish dict version marker (err=%lu)", moveError);
+        return false;
+    }
+    LOG("OK: dict version marker updated to %s", value.c_str());
+    return true;
+}
+
+void VerifyPendingInstallAfterServiceReady(bool dictionaryVersionVerified) {
+    const std::wstring statePath = install_state::DefaultPath();
+    const DWORD attributes = GetFileAttributesW(statePath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            LOG("WARN: could not inspect install state (err=%lu)", error);
+        }
+        return;
+    }
+
+    install_state::Record record;
+    std::wstring error;
+    if (!install_state::Load(&record, statePath, &error)) {
+        LOG("WARN: could not load install state: %ls", error.c_str());
+        return;
+    }
+
+    if (record.state == install_state::State::RepairRequired) {
+        LOG("WARN: install state requires repair: %s",
+            record.detail.empty() ? "(no detail)" : record.detail.c_str());
+        return;
+    }
+    if (record.state != install_state::State::PendingReboot) return;
+
+    if (record.pending_files.empty()) {
+        LOG("WARN: PendingReboot install state contains no pending files; leaving state unchanged");
+        return;
+    }
+
+    if (!dictionaryVersionVerified) {
+        LOG("WARN: dictionary version is not verified; leaving PendingReboot state unchanged");
+        return;
+    }
+
+    if (!install_state::VerifyFiles(record, &error)) {
+        LOG("NOTE: pending install files are not verified yet; waiting for reboot: %ls",
+            error.c_str());
+        return;
+    }
+
+    record.state = install_state::State::RebootCompleted;
+    record.detail = pinyin_paths::Utf8FromWide(
+        L"待替换文件、词库版本与正在运行的服务均已验证");
+    if (!install_state::Save(record, statePath, &error)) {
+        LOG("WARN: could not record RebootCompleted install state: %ls", error.c_str());
+        return;
+    }
+    if (!install_state::Remove(statePath, &error)) {
+        LOG("WARN: post-reboot install verification passed, but state cleanup failed; "
+            "RebootCompleted retained: %ls", error.c_str());
+        return;
+    }
+
+    LOG("OK: post-reboot install verification passed for %zu pending files; "
+        "dictionary version verified; RebootCompleted recorded and state cleared",
+        record.pending_files.size());
+}
 
 struct IpcCreationResult {
     unique_handle   handle;
@@ -408,6 +598,25 @@ private:
             // Dictionary-driven sentence composition. Hot-cache entries are
             // lookup-only and are intentionally not mixed into this path.
             sorted = m_dictReader.compose(query, IPC_MAX_CANDIDATES);
+        } else if (queryMode == IPC_QUERY_MODE_EXACT) {
+            // Exact key lookup only. Lattice decoding must not treat prefix
+            // completions as words that consume the current syllable span.
+            uint32_t exactCount = 0;
+            const DictFileEntry* exact = m_dictReader.find(query, exactCount);
+            if (exact && exactCount > 0) {
+                std::unordered_map<std::string, int> exactMap;
+                for (uint32_t i = 0; i < exactCount; ++i) {
+                    const char* word = m_dictReader.getWord(exact[i].word_offset);
+                    if (!word || word[0] == '\0') continue;
+                    auto& frequency = exactMap[std::string(word)];
+                    frequency = (std::max)(frequency, exact[i].frequency);
+                }
+                sorted.assign(exactMap.begin(), exactMap.end());
+                std::sort(sorted.begin(), sorted.end(),
+                    [](const auto& left, const auto& right) {
+                        return left.second > right.second;
+                    });
+            }
         } else {
             // Combined exact + prefix lookup (shared logic in BinaryDictReader::query)
             sorted = m_dictReader.query(query, IPC_MAX_CANDIDATES);
@@ -532,7 +741,7 @@ int wmain(int argc, wchar_t* argv[])
         }
     }
 
-    // ── Auto-compile dict.bin / hotword cache if missing ─────────────────
+    // ── Auto-compile dict.bin / hotword cache if missing or stale ────────
     std::wstring hotwordsPath = dictPath;
     const size_t dictSlash = hotwordsPath.find_last_of(L"\\/");
     const size_t dictDot = hotwordsPath.rfind(L'.');
@@ -541,13 +750,24 @@ int wmain(int argc, wchar_t* argv[])
         hotwordsPath.resize(dictDot);
     }
     hotwordsPath += L"_hotwords.bin";
+
     const bool dictMissing = GetFileAttributesW(dictPath.c_str()) == INVALID_FILE_ATTRIBUTES;
     const bool hotwordsMissing = GetFileAttributesW(hotwordsPath.c_str()) == INVALID_FILE_ATTRIBUTES;
-    if (dictMissing || hotwordsMissing) {
+    const bool versionMatches = DictionaryVersionMatchesCurrentBuild();
+    const bool pendingReboot = HasPendingRebootInstallState();
+    const bool rebuildRequired = dictMissing || hotwordsMissing || !versionMatches || pendingReboot;
+    bool dictionaryVersionVerified = !rebuildRequired;
+
+    if (pendingReboot) {
+        LOG("PendingReboot install state found; forcing dictionary rebuild once");
+    }
+    if (rebuildRequired) {
         if (dictMissing) {
             LOG("dict.bin NOT FOUND, attempting auto-compile...");
-        } else {
+        } else if (hotwordsMissing) {
             LOG("dict_hotwords.bin NOT FOUND, rebuilding dictionary and hotword cache...");
+        } else if (!versionMatches) {
+            LOG("Dictionary version marker does not match %ls, rebuilding...", PINYINIME_VERSION);
         }
         std::wstring compilerPath = dir + L"dict_compiler.exe";
         std::wstring cnDictsPath  = dir + L"cn_dicts";
@@ -567,22 +787,43 @@ int wmain(int argc, wchar_t* argv[])
                                FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
                 CloseHandle(pi.hThread);
                 LOG("Waiting for dict_compiler (up to 120s)...");
-                WaitForSingleObject(pi.hProcess, 120000);
+                const DWORD waitResult = WaitForSingleObject(pi.hProcess, 120000);
+                DWORD exitCode = 1;
+                if (waitResult == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &exitCode);
                 CloseHandle(pi.hProcess);
-                if (GetFileAttributesW(dictPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+
+                const bool dictReady =
+                    GetFileAttributesW(dictPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+                const bool hotwordsReady =
+                    GetFileAttributesW(hotwordsPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+                const bool compileSucceeded =
+                    waitResult == WAIT_OBJECT_0 && exitCode == 0 && dictReady && hotwordsReady;
+                if (compileSucceeded) {
                     LOG("dict.bin compiled successfully");
-                    if (GetFileAttributesW(hotwordsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                        LOG("dict_hotwords.bin compiled successfully");
-                    } else {
-                        LOG("WARNING: dict_hotwords.bin was not generated");
+                    LOG("dict_hotwords.bin compiled successfully");
+                    dictionaryVersionVerified = WriteDictionaryVersionMarker();
+                    if (!dictionaryVersionVerified) {
+                        LOG("WARN: dictionary compile succeeded but version marker write failed; "
+                            "pending install state will be retained");
                     }
                 } else {
-                    LOG("dict.bin compilation FAILED");
+                    dictionaryVersionVerified = false;
+                    if (waitResult != WAIT_OBJECT_0) {
+                        LOG("dict_compiler did not exit within 120s");
+                    } else if (exitCode != 0) {
+                        LOG("dict_compiler failed with exit code %lu", exitCode);
+                    } else if (!dictReady) {
+                        LOG("dict.bin compilation FAILED");
+                    } else if (!hotwordsReady) {
+                        LOG("WARNING: dict_hotwords.bin was not generated");
+                    }
                 }
             } else {
+                dictionaryVersionVerified = false;
                 LOG("FAILED to launch dict_compiler (err=%lu)", GetLastError());
             }
         } else {
+            dictionaryVersionVerified = false;
             LOG("dict_compiler.exe or cn_dicts not found — cannot compile");
         }
     } else {
@@ -590,6 +831,13 @@ int wmain(int argc, wchar_t* argv[])
             (long long)GetFileSizeEx_impl(dictPath.c_str()));
     }
 
+    LOG("dictionary version verified: %s", dictionaryVersionVerified ? "yes" : "no");
+    if (pendingReboot && !dictionaryVersionVerified) {
+        // Do not expose a freshly-updated runtime group backed by an old or
+        // incompatible dictionary. Leave install-state pending for retry/repair.
+        LOG("FAIL: pending install requires a verified dictionary; service will not start");
+        return 1;
+    }
     // ── Single instance check ───────────────────────────────────────────
     unique_handle hSingleInstance(CreateMutexW(nullptr, TRUE, PinyinIME_DICT_SERVICE_MUTEX));
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -619,6 +867,8 @@ int wmain(int argc, wchar_t* argv[])
         g_pService = nullptr;
         return 1;
     }
+
+    VerifyPendingInstallAfterServiceReady(dictionaryVersionVerified);
 
     // ── If --test flag: run a few test lookups then exit ────────────────
     if (runTest) {

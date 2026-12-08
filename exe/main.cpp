@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <gdiplus.h>
 #include <shellapi.h>
 #include <string>
 #include "../shared/pinyin_settings.h"
@@ -20,8 +21,27 @@
 namespace {
 static HINSTANCE g_hInst = nullptr;
 static HWND g_hWnd = nullptr;
+static ULONG_PTR g_gdiplusToken = 0;
 static UINT g_uMsgOpenSettings = 0;
 static UINT g_uMsgOpenFeedback = 0;
+
+void EnsureHelperAutostart() {
+    wchar_t exePath[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameW(g_hInst, exePath, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return;
+
+    const std::wstring command = L"\"" + std::wstring(exePath) + L"\" --tray";
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    RegSetValueExW(key, L"PinyinIMEHelper", 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(command.c_str()),
+        static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+}
 
 void OpenFeedback(HWND owner) {
     ShellExecuteW(owner, L"open", L"https://github.com/whyb/PinYinIME/issues/",
@@ -106,8 +126,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
 
     g_hInst = hInstance;
+    EnsureHelperAutostart();
     DpiHelper::EnablePerMonitorV2();
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    // The settings window uses GDI+ for avatar loading and custom drawing. GDI+ must
+    // be initialized before any Gdiplus object is constructed, or LoadAvatar can
+    // crash while constructing its image wrapper.
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+    const Gdiplus::Status gdiplusStatus =
+        Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdiplusStartupInput, nullptr);
+    if (gdiplusStatus != Gdiplus::Ok) {
+        if (SUCCEEDED(comResult)) CoUninitialize();
+        CloseHandle(singleMutex);
+        MessageBoxW(nullptr, L"无法初始化设置窗口绘图组件 GDI+。",
+                    L"极简拼音输入法", MB_OK | MB_ICONERROR);
+        return 1;
+    }
 
     INITCOMMONCONTROLSEX controls = {};
     controls.dwSize = sizeof(controls);
@@ -137,6 +172,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         WS_POPUP, -32000, -32000, 0, 0,
         nullptr, nullptr, hInstance, nullptr);
     if (!g_hWnd) {
+        Gdiplus::GdiplusShutdown(g_gdiplusToken);
         if (SUCCEEDED(comResult)) CoUninitialize();
         CloseHandle(singleMutex);
         return 1;
@@ -156,6 +192,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         DispatchMessageW(&message);
     }
 
+    if (g_gdiplusToken) {
+        Gdiplus::GdiplusShutdown(g_gdiplusToken);
+        g_gdiplusToken = 0;
+    }
     if (SUCCEEDED(comResult)) CoUninitialize();
     CloseHandle(singleMutex);
     return 0;

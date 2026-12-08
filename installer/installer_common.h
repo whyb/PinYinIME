@@ -20,6 +20,7 @@
 
 #include "../shared/runtime_paths.h"
 #include "../shared/pinyin_settings.h"
+#include "../shared/install_state.h"
 #include "pinyin_version.h"
 
 #pragma comment(lib, "Rstrtmgr.lib")
@@ -907,7 +908,13 @@ public:
         return true;
     }
 
-    enum class Resolution { Proceed, RebootCleanup, Cancelled, Failed };
+    enum class Resolution {
+        Proceed,
+        ContinueWithPendingReboot,
+        RebootCleanup,
+        Cancelled,
+        Failed
+    };
 
     Resolution Resolve(HWND owner, const wchar_t* actionName = L"安装",
                        bool uninstallMode = false) {
@@ -949,8 +956,8 @@ public:
 
             const std::wstring list = BuildOccupiedProcessList(relevant);
             TASKDIALOG_BUTTON installButtons[] = {
-                { 1001, L"重试" },
-                { 1002, L"强制结束" }
+                { 1004, L"继续安装，重启后生效" },
+                { 1001, L"关闭程序并重试" }
             };
             TASKDIALOG_BUTTON uninstallButtons[] = {
                 { 1001, L"重试" },
@@ -971,9 +978,11 @@ public:
                     L"取消：取消卸载，卸载不会完成。";
             } else {
                 content +=
-                    L"\n重试：由 Restart Manager 温和关闭这些程序，安装后自动重启。\n"
-                    L"强制结束：立即强制终止这些程序，未保存的数据可能丢失。\n"
-                    L"取消：退出安装。";
+                    L"\n继续安装，重启后生效：不会强制关闭正在运行的程序；"
+                    L"相关组件将在重启 Windows 后完成更新。\n"
+                    L"关闭程序并重试：由 Restart Manager 温和关闭上述程序，"
+                    L"安装完成后会自动重新打开它们。\n"
+                    L"取消：退出安装，不更改系统。";
             }
             const std::wstring windowTitle =
                 std::wstring(L"极简拼音输入法") + actionName + L"程序";
@@ -989,7 +998,7 @@ public:
             config.cButtons = uninstallMode ? ARRAYSIZE(uninstallButtons)
                                             : ARRAYSIZE(installButtons);
             config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-            config.nDefaultButton = 1001;
+            config.nDefaultButton = uninstallMode ? 1001 : 1004;
             int selected = IDCANCEL;
             if (FAILED(TaskDialogIndirect(&config, &selected, nullptr, nullptr))) {
                 CloseRestartManagerSession(session);
@@ -1000,6 +1009,10 @@ public:
             if (selected == IDCANCEL) {
                 CloseRestartManagerSession(session);
                 return Resolution::Cancelled;
+            }
+            if (selected == 1004 && !uninstallMode) {
+                CloseRestartManagerSession(session);
+                return Resolution::ContinueWithPendingReboot;
             }
             if (selected == 1003 && uninstallMode) {
                 CloseRestartManagerSession(session);
@@ -1022,7 +1035,7 @@ public:
                 continue;
             }
 
-            if (selected == 1002) {
+            if (selected == 1002 && uninstallMode) {
                 CloseRestartManagerSession(session);
                 const ProcessTerminationResult termination =
                     ForceTerminateOccupiedProcesses(relevant);
@@ -1074,29 +1087,76 @@ inline bool ScheduleDeleteOnReboot(const std::wstring& path) {
     return MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT) != FALSE;
 }
 
-inline bool CopyFileWithRebootFallback(const std::wstring& source,
-                                       const std::wstring& target,
-                                       const std::wstring& pendingRoot,
-                                       const std::wstring& relativePath,
-                                       bool& rebootRequired) {
+inline bool IsCoreRuntimeFile(const std::wstring& relativePath) {
+    const std::wstring name = FileName(relativePath);
+    return _wcsicmp(name.c_str(), L"PinyinIME.exe") == 0 ||
+           _wcsicmp(name.c_str(), L"PinyinIMETSF.dll") == 0 ||
+           _wcsicmp(name.c_str(), L"PinyinIMEDictService.exe") == 0 ||
+           _wcsicmp(name.c_str(), L"dict_compiler.exe") == 0 ||
+           _wcsicmp(name.c_str(), L"uninstaller.exe") == 0;
+}
+
+// Stages one replacement in the same volume and asks Windows to apply it before
+// the next boot. The caller records every staged file so a later boot can prove
+// that the complete core component group was updated.
+inline bool StageFileForReboot(const std::wstring& source,
+                               const std::wstring& target,
+                               const std::wstring& pendingRoot,
+                               const std::wstring& relativePath,
+                               bool renameAlreadyRegistered,
+                               bool& rebootRequired,
+                               std::vector<install_state::PendingFile>* pendingFiles) {
     EnsureDirectory(target.substr(0, target.find_last_of(L"\\/")));
     SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_NORMAL);
-    if (CopyFileW(source.c_str(), target.c_str(), FALSE)) return true;
-
-    const DWORD copyError = GetLastError();
-    if (copyError != ERROR_SHARING_VIOLATION && copyError != ERROR_LOCK_VIOLATION &&
-        copyError != ERROR_ACCESS_DENIED) return false;
-
     const std::wstring pending = pinyin_paths::JoinPath(pendingRoot, relativePath);
     EnsureDirectory(pending.substr(0, pending.find_last_of(L"\\/")));
+    SetFileAttributesW(pending.c_str(), FILE_ATTRIBUTE_NORMAL);
     if (!CopyFileW(source.c_str(), pending.c_str(), FALSE)) return false;
-    if (!MoveFileExW(pending.c_str(), target.c_str(),
+
+    install_state::PendingFile fingerprint;
+    std::wstring fingerprintError;
+    if (!install_state::ComputeFileFingerprint(pending, &fingerprint, &fingerprintError)) {
+        DeleteFileW(pending.c_str());
+        return false;
+    }
+    fingerprint.relative_path = pinyin_paths::Utf8FromWide(relativePath);
+    if (fingerprint.relative_path.empty()) {
+        DeleteFileW(pending.c_str());
+        return false;
+    }
+    if (!renameAlreadyRegistered &&
+        !MoveFileExW(pending.c_str(), target.c_str(),
             MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(pending.c_str());
         return false;
     }
+
     rebootRequired = true;
+    if (pendingFiles) pendingFiles->push_back(std::move(fingerprint));
     return true;
+}
+
+inline bool CopyFileWithRebootFallback(
+        const std::wstring& source,
+        const std::wstring& target,
+        const std::wstring& pendingRoot,
+        const std::wstring& relativePath,
+        bool deferForReboot,
+        bool renameAlreadyRegistered,
+        bool& rebootRequired,
+        std::vector<install_state::PendingFile>* pendingFiles) {
+    if (!deferForReboot) {
+        EnsureDirectory(target.substr(0, target.find_last_of(L"\\/")));
+        SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (CopyFileW(source.c_str(), target.c_str(), FALSE)) return true;
+
+        const DWORD copyError = GetLastError();
+        if (copyError != ERROR_SHARING_VIOLATION && copyError != ERROR_LOCK_VIOLATION &&
+            copyError != ERROR_ACCESS_DENIED) return false;
+    }
+
+    return StageFileForReboot(source, target, pendingRoot, relativePath,
+                              renameAlreadyRegistered, rebootRequired, pendingFiles);
 }
 
 inline bool DirectoryScheduleFailureIsFatal(bool hasPendingDescendant) {

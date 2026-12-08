@@ -45,11 +45,13 @@ endif()
 
 # ==================== Shared Headers ====================
 set(SHARED_HEADERS
+    shared/install_state.h
     shared/pinyin_settings.h
     shared/tsf_guids.h
     shared/utf_utils.h
     shared/double_pinyin.h
     shared/double_pinyin_tables_generated.h
+    shared/pinyin_syllables.h
     shared/ime_ipc.h
     shared/dpi_helper.h
     shared/candidate_renderer.h
@@ -60,6 +62,12 @@ set(SHARED_HEADERS
 set(DLL_SOURCES
     dll/dll_main.cpp
     dll/text_service.cpp
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
     dll/trie_dict.cpp
     dll/shm_dict.cpp
     shared/candidate_renderer.cpp
@@ -69,6 +77,13 @@ set(DLL_HEADERS
     ${SHARED_HEADERS}
     dll/class_factory.h
     dll/text_service.h
+    dll/input_session.h
+    dll/candidate_meta.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
     dll/pinyin_engine.h
     dll/candidate_window.h
     dll/dictionary.h
@@ -464,8 +479,21 @@ set_target_properties(test_partial PROPERTIES
 # Double-pinyin mapping and decoder tests
 add_executable(test_double_pinyin
     test/test_double_pinyin.cpp
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/candidate_meta.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
     shared/double_pinyin.h
     shared/double_pinyin_tables_generated.h
+    shared/pinyin_syllables.h
 )
 
 target_include_directories(test_double_pinyin PRIVATE
@@ -479,6 +507,157 @@ set_target_properties(test_double_pinyin PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
+
+# InputSession raw/cursor/explicit-boundary/display-projection tests
+add_executable(test_input_session
+    test/test_input_session.cpp
+    dll/input_session.cpp
+    dll/input_session.h
+    shared/pinyin_syllables.h
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
+)
+
+target_include_directories(test_input_session PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+set_target_properties(test_input_session PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Syllable graph, lattice decoder and prefix candidate assembly tests
+add_executable(test_lattice_decoder
+    test/test_lattice_decoder.cpp
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/candidate_meta.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
+    shared/pinyin_syllables.h
+)
+
+target_include_directories(test_lattice_decoder PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+set_target_properties(test_lattice_decoder PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Partial commit controller, confirmed context and lightweight reranking tests
+add_executable(test_partial_commit
+    test/test_partial_commit.cpp
+    dll/input_session.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/input_session.h
+    dll/candidate_meta.h
+    dll/composition_controller.h
+    dll/context_model.h
+    shared/pinyin_syllables.h
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
+)
+
+target_include_directories(test_partial_commit PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+set_target_properties(test_partial_commit PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# TSF activation must never wait for a cold dictionary service.
+add_executable(test_dict_client_nonblocking
+    test/test_dict_client_nonblocking.cpp
+    dll/dict_client.h
+    dll/ipc_client.h
+    shared/unique_handle.h
+    shared/ipc_protocol.h
+    shared/ime_ipc.h
+)
+
+target_include_directories(test_dict_client_nonblocking PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_dict_client_nonblocking PRIVATE kernel32)
+
+set_target_properties(test_dict_client_nonblocking PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Real dictionary integration for prefix candidates and xian/xi+an spans
+add_executable(test_prefix_candidates_dict
+    test/test_prefix_candidates_dict.cpp
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/input_session.h
+    dll/candidate_meta.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
+    shared/pinyin_syllables.h
+    shared/dict_binary.h
+)
+
+target_include_directories(test_prefix_candidates_dict PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_prefix_candidates_dict PRIVATE kernel32)
+
+set_target_properties(test_prefix_candidates_dict PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_dependencies(test_prefix_candidates_dict PinyinIMEDictService)
+add_custom_command(TARGET test_prefix_candidates_dict POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE_DIR:PinyinIMEDictService>/dict.bin"
+        "$<TARGET_FILE_DIR:test_prefix_candidates_dict>/dict.bin"
+    COMMENT "Copying dict.bin for prefix candidate test..."
+)
+
 # Double-pinyin decoder + dictionary integration test
 add_executable(test_double_pinyin_dict
     test/test_double_pinyin_dict.cpp
@@ -567,6 +746,18 @@ add_custom_command(TARGET test_candidate_stability POST_BUILD
 # User dictionary normalization, ranking, and deferred persistence test
 add_executable(test_user_dict
     test/test_user_dict.cpp
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/candidate_meta.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
     dll/pinyin_engine.h
     dll/dict_client.h
     dll/ipc_client.h
@@ -607,6 +798,25 @@ target_include_directories(test_pinyin_settings PRIVATE
 target_link_libraries(test_pinyin_settings PRIVATE kernel32)
 
 set_target_properties(test_pinyin_settings PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Pending installation state persistence and file fingerprint test
+add_executable(test_install_state
+    test/test_install_state.cpp
+    shared/install_state.h
+)
+
+target_include_directories(test_install_state PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_install_state PRIVATE kernel32)
+
+set_target_properties(test_install_state PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"

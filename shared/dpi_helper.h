@@ -11,6 +11,9 @@ using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
 using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
 using GetDpiForSystemFn = UINT(WINAPI*)();
 using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+using SetThreadDpiAwarenessContextFn =
+    DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
+using GetThreadDpiAwarenessContextFn = DPI_AWARENESS_CONTEXT(WINAPI*)();
 
 inline void EnablePerMonitorV2() {
     static bool initialized = false;
@@ -52,6 +55,15 @@ inline UINT GetDpiForWindowCompat(HWND hwnd) {
     UINT dpi = dc ? static_cast<UINT>(GetDeviceCaps(dc, LOGPIXELSY)) : 96;
     if (dc) ReleaseDC(hwnd, dc);
     return dpi ? dpi : 96;
+}
+
+inline DPI_AWARENESS_CONTEXT SetThreadDpiAwarenessContextCompat(
+    DPI_AWARENESS_CONTEXT context) {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return nullptr;
+    auto setContext = reinterpret_cast<SetThreadDpiAwarenessContextFn>(
+        GetProcAddress(user32, "SetThreadDpiAwarenessContext"));
+    return setContext ? setContext(context) : nullptr;
 }
 
 inline UINT GetDpiForPoint(POINT pt) {

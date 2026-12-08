@@ -54,6 +54,15 @@ std::wstring UnregisterInputMethodComponents(const std::wstring& installDir) {
     if (!ServiceManager::uninstallAutoStart()) {
         appendWarning(L"开机启动任务未能完全删除");
     }
+    {
+        HKEY runKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                0, KEY_SET_VALUE, &runKey) == ERROR_SUCCESS) {
+            RegDeleteValueW(runKey, L"PinyinIMEHelper");
+            RegCloseKey(runKey);
+        }
+    }
     if (FAILED(UnregisterTSFProfile())) {
         appendWarning(L"TSF 输入法配置未能完全注销");
     }
@@ -156,6 +165,12 @@ bool PerformUninstall(const std::wstring& requestedDirectory, bool preserveData,
     size_t pending = DeleteTreeWithRebootFallback(installDir, rebootRequired,
                                                   &cleanupFailures);
     if (pending > 0) sink(68, L"正在安排重启后删除...", L"部分安装文件将在重启后删除");
+
+    std::wstring installStateError;
+    if (!install_state::Remove(install_state::DefaultPath(), &installStateError)) {
+        ++cleanupFailures;
+        sink(72, L"无法清理待安装状态", installStateError);
+    }
 
     if (!preserveData) {
         sink(76, L"正在删除用户设置和词库...", pinyin_paths::GetPinyinDataDirectoryW());

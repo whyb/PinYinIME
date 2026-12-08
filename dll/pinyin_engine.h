@@ -17,9 +17,17 @@
 #include <fstream>
 #include <algorithm>
 #include "dict_client.h"
+#include "input_session.h"
+#include "candidate_assembler.h"
+#include "candidate_meta.h"
+#include "composition_controller.h"
+#include "context_model.h"
+#include "lattice_decoder.h"
+#include "syllable_graph.h"
 #include "../shared/pinyin_settings.h"
 #include "../shared/double_pinyin.h"
 #include "../shared/utf_utils.h"
+#include "../shared/pinyin_syllables.h"
 #include "../shared/runtime_paths.h"
 #include "s2t_data.h"
 
@@ -33,11 +41,12 @@ public:
     DictClient m_dict;
     UserDict m_userDict;
     UserDict m_userDictPersisted;
-    // Raw user keystrokes. In double-pinyin mode this remains the scheme code.
-    std::string m_buffer;
-    // Canonical full-pinyin key used for dictionary lookup and learning.
+    // InputSession is the single source of truth for raw input, cursor,
+    // explicit boundaries, display projection and generation.
+    InputSession m_session;
+    // Derived canonical full-pinyin key used for dictionary lookup and learning.
     std::string m_lookupKey;
-    std::vector<std::pair<std::string,int>> m_candidates;
+    std::vector<CandidateMeta> m_candidates;
     int m_pageIndex = 0;
     bool m_userDictDirty = false;
     static constexpr int USER_WEIGHT_INITIAL = 1000;
@@ -49,7 +58,27 @@ public:
     // Per-keystroke cache: avoids redundant IPC queries for same syllable
     std::unordered_map<std::string, std::vector<DictClient::Entry>> m_sylCache;
 
-    void setSettings(PinyinSettings* p) { m_pSettings = p; }
+    void setSettings(PinyinSettings* p) {
+        const bool modeChanged =
+            !p ||
+            m_session.inputMode() != p->inputMode ||
+            m_session.doublePinyinScheme() != p->doublePinyinScheme;
+        m_pSettings = p;
+        if (m_pSettings) {
+            m_session.setInputMode(m_pSettings->inputMode, m_pSettings->doublePinyinScheme);
+            if (modeChanged && m_session.hasInput()) updateCandidates();
+        }
+    }
+
+    InputSession& session() { return m_session; }
+    const InputSession& session() const { return m_session; }
+
+    bool hasInput() const { return m_session.hasInput(); }
+    std::string rawInput() const { return m_session.rawInput(); }
+    size_t rawCursor() const { return m_session.rawCursor(); }
+    size_t displayCursorOffset() const { return m_session.displayCursorOffset(); }
+    uint64_t generation() const { return m_session.generation(); }
+    uint64_t commitGeneration() const { return m_session.commitGeneration(); }
 
     int getPageSize() const {
         if (m_pSettings) {
@@ -71,6 +100,7 @@ public:
         const std::string path = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
         if (!loaded.loadFromFile(path)) return false;
         *m_pSettings = loaded;
+        m_session.setInputMode(m_pSettings->inputMode, m_pSettings->doublePinyinScheme);
         clear();
         return true;
     }
@@ -303,36 +333,52 @@ public:
         m_userDictDirty = true;
     }
     void clear() {
-        m_buffer.clear();
+        m_session.clear();
         m_lookupKey.clear();
         m_candidates.clear();
         m_pageIndex = 0;
     }
 
     std::string displayBuffer() const {
-        if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
-            // Double-pinyin composition shows the raw scheme code the user typed.
-            // m_lookupKey remains the canonical full-pinyin key for dictionary
-            // lookup and learning.
-            return m_buffer;
-        }
-        return !m_lookupKey.empty() ? m_lookupKey : m_buffer;
+        return m_session.displayText();
     }
 
     void addChar(char c) {
-        m_buffer += c;
+        m_session.insert(c);
         updateCandidates();
     }
 
     void backspace() {
-        if (m_buffer.empty()) return;
-        m_buffer.pop_back();
-        if (m_buffer.empty()) {
+        if (!m_session.backspace()) return;
+        if (!m_session.hasInput()) {
             m_lookupKey.clear();
             m_candidates.clear();
             m_pageIndex = 0;
         }
         else updateCandidates();
+    }
+
+    void deleteForward() {
+        if (!m_session.deleteForward()) return;
+        if (!m_session.hasInput()) {
+            m_lookupKey.clear();
+            m_candidates.clear();
+            m_pageIndex = 0;
+        }
+        else updateCandidates();
+    }
+
+    bool insertBoundary() {
+        if (!m_session.insertBoundary()) return false;
+        updateCandidates();
+        return true;
+    }
+
+    bool moveLeft() { return m_session.moveLeft(); }
+    bool moveRight() { return m_session.moveRight(); }
+
+    std::string encodeWithExplicitBoundaries() const {
+        return m_session.encodeWithExplicitBoundaries();
     }
 
     std::vector<std::pair<std::string,int>> getTopCandidates(const std::string& syl, int n) {
@@ -366,39 +412,6 @@ public:
         if (n > 0 && static_cast<int>(result.size()) > n) result.resize(n);
         return result;
     }
-    static const std::unordered_set<std::string>& validSyllables() {
-        static std::unordered_set<std::string> s;
-        if (s.empty()) {
-            const char* raw[] = {
-                "a","ai","an","ang","ao","ba","bai","ban","bang","bao","bei","ben","beng","bi","bian","biao","bie","bin","bing","bo","bu",
-                "ca","cai","can","cang","cao","ce","cen","ceng","cha","chai","chan","chang","chao","che","chen",
-                "cheng","chi","chong","chou","chu","chuai","chuan","chuang","chui","chun","chuo","ci","cong","cou","cu","cuan","cui","cun","cuo",
-                "da","dai","dan","dang","dao","de","dei","den","deng","di","dian","diao","die","ding","diu","dong","dou","du","duan","dui","dun","duo",
-                "e","ei","en","eng","er","fa","fan","fang","fei","fen","feng","fo","fou","fu",
-                "ga","gai","gan","gang","gao","ge","gei","gen","geng","gong","gou","gu","gua","guai","guan","guang","gui","gun","guo",
-                "ha","hai","han","hang","hao","he","hei","hen","heng","hong","hou","hu","hua","huai","huan","huang","hui","hun","huo",
-                "ji","jia","jian","jiang","jiao","jie","jin","jing","jiong","jiu","ju","juan","jue","jun",
-                "ka","kai","kan","kang","kao","ke","kei","ken","keng","kong","kou","ku","kua","kuai","kuan","kuang","kui","kun","kuo",
-                "la","lai","lan","lang","lao","le","lei","leng","li","lia","lian","liang","liao","lie","lin","ling","liu","long","lou","lu","luan","lun","luo","lv","lve",
-                "ma","mai","man","mang","mao","me","mei","men","meng","mi","mian","miao","mie","min","ming","miu","mo","mou","mu",
-                "na","nai","nan","nang","nao","ne","nei","nen","neng","ni","nian","niang","niao","nie","nin","ning","niu","nong","nou","nu","nuan","nuo","nv","nve",
-                "o","ou","pa","pai","pan","pang","pao","pei","pen","peng","pi","pian","piao","pie","pin","ping","po","pou","pu",
-                "qi","qia","qian","qiang","qiao","qie","qin","qing","qiong","qiu","qu","quan","que","qun",
-                "ran","rang","rao","re","ren","reng","ri","rong","rou","ru","ruan","rui","run","ruo",
-                "sa","sai","san","sang","sao","se","sen","seng","sha","shai","shan","shang","shao","she","shei","shen","sheng","shi","shou","shu","shua","shuai","shuan","shuang","shui","shun","shuo",
-                "si","song","sou","su","suan","sui","sun","suo",
-                "ta","tai","tan","tang","tao","te","tei","teng","ti","tian","tiao","tie","ting","tong","tou","tu","tuan","tui","tun","tuo",
-                "wa","wai","wan","wang","wei","wen","weng","wo","wu",
-                "xi","xia","xian","xiang","xiao","xie","xin","xing","xiong","xiu","xu","xuan","xue","xun",
-                "ya","yan","yang","yao","ye","yi","yin","ying","yo","yong","you","yu","yuan","yue","yun",
-                "za","zai","zan","zang","zao","ze","zei","zen","zeng","zha","zhai","zhan","zhang","zhao","zhe","zhei","zhen","zheng","zhi","zhong","zhou","zhu","zhua","zhuai","zhuan","zhuang","zhui","zhun","zhuo",
-                "zi","zong","zou","zu","zuan","zui","zun","zuo"
-            };
-            for (int i = 0; i < sizeof(raw)/sizeof(raw[0]); i++) s.insert(raw[i]);
-        }
-        return s;
-    }
-
     struct Segmentation {
         std::vector<std::string> sylls;
         int totalFreq = 0, minFreq = 0, count = 0;
@@ -406,14 +419,13 @@ public:
 
     std::vector<Segmentation> segmentPinyin(const std::string& buf) {
         int n = (int)buf.size();
-        const auto& vs = validSyllables();
         std::vector<std::vector<Segmentation>> dp(n + 1);
         dp[0].push_back({{}, 0, 99999, 0});
         for (int i = 0; i < n; i++) {
             if (dp[i].empty()) continue;
             for (int len = 1; len <= 6 && i + len <= n; len++) {
                 std::string syl = buf.substr(i, len);
-                if (!vs.count(syl)) continue;
+                if (!pinyin_syllables::IsSyllable(syl)) continue;
                 int topFreq = 0;
                 auto cands = getTopCandidates(syl, 1);
                 topFreq = (!cands.empty()) ? cands[0].second : 1;
@@ -517,51 +529,114 @@ public:
         return result;
     }
 
-    // Generate fuzzy pinyin variants for a lookup key.
-    // Returns at most one variant per enabled fuzzy group (max 7).
+    // Generate syllable-aware fuzzy pinyin variants for a lookup key.
     std::vector<std::string> getFuzzyVariants(const std::string& key) {
         std::vector<std::string> variants;
         if (!m_pSettings) return variants;
+        const auto segments = pinyin_syllables::Segment(key);
+        if (segments.empty()) return variants;
 
-        struct Rule { bool enabled; std::string from, to; };
-        Rule rules[] = {
-            {m_pSettings->fuzzyZ_Zh,  "zh", "z"},
-            {m_pSettings->fuzzyZ_Zh,  "z",  "zh"},
-            {m_pSettings->fuzzyC_Ch,  "ch", "c"},
-            {m_pSettings->fuzzyC_Ch,  "c",  "ch"},
-            {m_pSettings->fuzzyS_Sh,  "sh", "s"},
-            {m_pSettings->fuzzyS_Sh,  "s",  "sh"},
-            {m_pSettings->fuzzyN_L,   "n",  "l"},
-            {m_pSettings->fuzzyF_H,   "f",  "h"},
-            {m_pSettings->fuzzyEn_Eng,"en", "eng"},
-            {m_pSettings->fuzzyIn_Ing,"in", "ing"},
+        auto rebuild = [&](std::size_t index, const std::string& replacement) {
+            std::string candidate;
+            candidate.reserve(key.size() + 2);
+            for (std::size_t i = 0; i < segments.size(); ++i) {
+                if (i == index) candidate += replacement;
+                else candidate.append(key, segments[i].begin,
+                                      segments[i].end - segments[i].begin);
+            }
+            return candidate;
+        };
+        auto addIfValid = [&](std::size_t index, const std::string& replacement) {
+            if (replacement.empty() || !pinyin_syllables::IsSyllable(replacement)) return;
+            const std::string candidate = rebuild(index, replacement);
+            if (candidate != key) variants.push_back(candidate);
         };
 
-        for (auto& r : rules) {
-            if (!r.enabled) continue;
-            size_t pos = key.find(r.from);
-            // For consonant pairs (n/l, f/h, z/zh, etc.), only match at syllable-start.
-            // Syllable-start = position 0 or after a vowel.
-            while (pos != std::string::npos) {
-                bool isInitial = (pos == 0 ||
-                    key[pos-1] == 'a' || key[pos-1] == 'e' || key[pos-1] == 'i' ||
-                    key[pos-1] == 'o' || key[pos-1] == 'u' || key[pos-1] == 'v');
-                // For eng/en and ing/in, match anywhere (they are finals)
-                bool isFinal = (r.from == "en" || r.from == "eng" ||
-                                r.from == "in" || r.from == "ing");
-                if (isInitial || isFinal) {
-                    std::string v = key;
-                    v.replace(pos, r.from.size(), r.to);
-                    if (v != key) variants.push_back(v);
-                    break;  // One variant per rule
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            if (!segments[i].complete) continue;
+            const std::string syllable =
+                key.substr(segments[i].begin, segments[i].end - segments[i].begin);
+
+            if (m_pSettings->fuzzyZ_Zh) {
+                if (syllable.rfind("zh", 0) == 0) addIfValid(i, "z" + syllable.substr(2));
+                else if (syllable.rfind("z", 0) == 0) addIfValid(i, "zh" + syllable.substr(1));
+            }
+            if (m_pSettings->fuzzyC_Ch) {
+                if (syllable.rfind("ch", 0) == 0) addIfValid(i, "c" + syllable.substr(2));
+                else if (syllable.rfind("c", 0) == 0) addIfValid(i, "ch" + syllable.substr(1));
+            }
+            if (m_pSettings->fuzzyS_Sh) {
+                if (syllable.rfind("sh", 0) == 0) addIfValid(i, "s" + syllable.substr(2));
+                else if (syllable.rfind("s", 0) == 0) addIfValid(i, "sh" + syllable.substr(1));
+            }
+            if (m_pSettings->fuzzyN_L) {
+                if (syllable.rfind("n", 0) == 0) addIfValid(i, "l" + syllable.substr(1));
+                else if (syllable.rfind("l", 0) == 0) addIfValid(i, "n" + syllable.substr(1));
+            }
+            if (m_pSettings->fuzzyR_L) {
+                if (syllable.rfind("r", 0) == 0) addIfValid(i, "l" + syllable.substr(1));
+                else if (syllable.rfind("l", 0) == 0) addIfValid(i, "r" + syllable.substr(1));
+            }
+            if (m_pSettings->fuzzyF_H) {
+                if (syllable.rfind("f", 0) == 0) addIfValid(i, "h" + syllable.substr(1));
+                else if (syllable.rfind("h", 0) == 0) addIfValid(i, "f" + syllable.substr(1));
+            }
+            if (m_pSettings->fuzzyAn_Ang) {
+                if (syllable.size() >= 3 && syllable.compare(syllable.size() - 3, 3, "ang") == 0) {
+                    addIfValid(i, syllable.substr(0, syllable.size() - 1));
+                } else if (syllable.size() >= 2 && syllable.compare(syllable.size() - 2, 2, "an") == 0) {
+                    addIfValid(i, syllable + "g");
                 }
-                pos = key.find(r.from, pos + 1);
+            }
+            if (m_pSettings->fuzzyEn_Eng) {
+                if (syllable.size() >= 3 && syllable.compare(syllable.size() - 3, 3, "eng") == 0) {
+                    addIfValid(i, syllable.substr(0, syllable.size() - 1));
+                } else if (syllable.size() >= 2 && syllable.compare(syllable.size() - 2, 2, "en") == 0) {
+                    addIfValid(i, syllable + "g");
+                }
+            }
+            if (m_pSettings->fuzzyIn_Ing) {
+                if (syllable.size() >= 3 && syllable.compare(syllable.size() - 3, 3, "ing") == 0) {
+                    addIfValid(i, syllable.substr(0, syllable.size() - 1));
+                } else if (syllable.size() >= 2 && syllable.compare(syllable.size() - 2, 2, "in") == 0) {
+                    addIfValid(i, syllable + "g");
+                }
+            }
+            if (m_pSettings->fuzzyHuang_Wang) {
+                if (syllable == "huang") addIfValid(i, "wang");
+                else if (syllable == "wang") addIfValid(i, "huang");
             }
         }
         // Deduplicate
         std::sort(variants.begin(), variants.end());
         variants.erase(std::unique(variants.begin(), variants.end()), variants.end());
+        if (variants.size() > 32) variants.resize(32);
         return variants;
+    }
+
+    std::vector<LexiconEntry> lookupExactForLattice(const std::string& key) {
+        std::unordered_map<std::string, LexiconEntry> merged;
+        for (const auto& entry : m_dict.findExact(key)) {
+            auto& item = merged[entry.word];
+            item.word = entry.word;
+            item.system_frequency =
+                (std::max)(item.system_frequency, static_cast<std::int64_t>(entry.freq));
+        }
+        auto userIt = m_userDict.find(key);
+        if (userIt != m_userDict.end()) {
+            for (const auto& entry : userIt->second) {
+                auto& item = merged[entry.first];
+                item.word = entry.first;
+                item.user_frequency =
+                    (std::max)(item.user_frequency, static_cast<std::int64_t>(entry.second));
+            }
+        }
+        std::vector<LexiconEntry> result;
+        result.reserve(merged.size());
+        for (auto& kv : merged) {
+            result.push_back(std::move(kv.second));
+        }
+        return result;
     }
 
     void updateCandidates() {
@@ -569,7 +644,7 @@ public:
         m_candidates.clear();
         m_sylCache.clear();  // Reset per-keystroke syllable cache
         m_pageIndex = 0;
-        if (m_buffer.empty()) {
+        if (!m_session.hasInput()) {
             m_lookupKey.clear();
             return;
         }
@@ -579,11 +654,12 @@ public:
             // Double-pinyin mode is strict: never fall back to treating the
             // raw scheme code as full pinyin.
             if (!DoublePinyin::TryDecodeBest(
-                    m_buffer, m_pSettings->doublePinyinScheme, m_lookupKey)) {
+                    m_session.encodeWithExplicitBoundaries(),
+                    m_pSettings->doublePinyinScheme, m_lookupKey)) {
                 return;
             }
         } else {
-            m_lookupKey = DoublePinyin::NormalizeFullPinyin(m_buffer);
+            m_lookupKey = DoublePinyin::NormalizeFullPinyin(m_session.rawInput());
         }
         if (m_lookupKey.empty()) return;
         const std::string& lookup = m_lookupKey;
@@ -650,12 +726,53 @@ public:
                 }
             }
         }
-        m_candidates = dictVec;
-        m_candidates.insert(m_candidates.end(), dpVec.begin(), dpVec.end());
+
+        // Decoder + lattice path: generate structured full-sentence and prefix
+        // candidates before appending legacy fallback candidates.
+        const bool raw_aligned =
+            !m_pSettings || m_pSettings->inputMode != InputMode::DoublePinyin;
+        const SyllableGraph graph = SyllableGraph::Build(
+            lookup,
+            m_session.rawInput().size(),
+            m_session.explicitBoundaries(),
+            raw_aligned);
+        LatticeResult lattice = LatticeDecoder::Decode(
+            graph,
+            24,
+            64,
+            [this](const std::string& key) {
+                return lookupExactForLattice(key);
+            });
+
+        std::vector<CandidateMeta> fallback;
+        fallback.reserve(dictVec.size() + dpVec.size());
+        const std::size_t raw_length = m_session.rawInput().size();
+        for (const auto& entry : dictVec) {
+            fallback.push_back(CandidateAssembler::MakeFallback(
+                entry.first, entry.second, raw_length));
+        }
+        for (const auto& entry : dpVec) {
+            fallback.push_back(CandidateAssembler::MakeFallback(
+                entry.first, entry.second, raw_length));
+        }
+
+        ContextModel::Apply(
+            lattice.full_sentence, m_session.contextState(), m_lookupKey);
+        ContextModel::Apply(
+            lattice.prefixes, m_session.contextState(), m_lookupKey);
+        ContextModel::Apply(
+            fallback, m_session.contextState(), m_lookupKey);
+
+        m_candidates = CandidateAssembler::Assemble(
+            std::move(lattice),
+            std::move(fallback),
+            24,
+            16,
+            48);
     }
 
-    std::vector<std::pair<std::string,int>> getPageCandidates() {
-        std::vector<std::pair<std::string,int>> result;
+    std::vector<CandidateMeta> getPageCandidates() {
+        std::vector<CandidateMeta> result;
         int ps = getPageSize(), start = m_pageIndex * ps;
         for (int i = start; i < start + ps && i < (int)m_candidates.size(); i++) result.push_back(m_candidates[i]);
         return result;
@@ -671,18 +788,65 @@ public:
         if (m_pageIndex > 0) m_pageIndex--;
     }
 
+    std::optional<CommitPlan> prepareCandidateCommit(int index) {
+        const int globalIdx = m_pageIndex * getPageSize() + index;
+        if (globalIdx < 0 || globalIdx >= static_cast<int>(m_candidates.size())) {
+            return std::nullopt;
+        }
+
+        std::string lowerKey = m_lookupKey;
+        if (lowerKey.empty()) {
+            if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
+                DoublePinyin::TryDecodeBest(
+                    m_session.encodeWithExplicitBoundaries(),
+                    m_pSettings->doublePinyinScheme, lowerKey);
+            } else {
+                lowerKey = DoublePinyin::NormalizeFullPinyin(m_session.rawInput());
+            }
+        }
+        return CompositionController::Prepare(
+            m_session, lowerKey, m_candidates[globalIdx], m_candidates);
+    }
+
+    bool applyCandidateCommit(const CommitPlan& plan) {
+        if (!CompositionController::Apply(m_session, plan)) {
+            return false;
+        }
+        reinforceUserCandidate(plan.learning_key, plan.confirmed_text);
+
+        if (plan.partial) {
+            m_lookupKey.clear();
+            m_candidates.clear();
+            m_pageIndex = 0;
+            updateCandidates();
+        } else {
+            m_lookupKey.clear();
+            m_candidates.clear();
+            m_pageIndex = 0;
+        }
+        return true;
+    }
+
     std::string selectCandidate(int index) {
         int globalIdx = m_pageIndex * getPageSize() + index;
         if (globalIdx < 0 || globalIdx >= (int)m_candidates.size()) return "";
         auto& selected = m_candidates[globalIdx];
         std::string lowerKey = m_lookupKey;
-        if (lowerKey.empty()) lowerKey = DoublePinyin::NormalizeFullPinyin(m_buffer);
+        if (lowerKey.empty()) {
+            if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
+                DoublePinyin::TryDecodeBest(
+                    m_session.encodeWithExplicitBoundaries(),
+                    m_pSettings->doublePinyinScheme, lowerKey);
+            } else {
+                lowerKey = DoublePinyin::NormalizeFullPinyin(m_session.rawInput());
+            }
+        }
 
         // Learning is memory-only here. Persistence is deferred to TSF
         // Deactivate, so candidate commits never perform disk I/O.
-        reinforceUserCandidate(lowerKey, selected.first);
+        reinforceUserCandidate(lowerKey, selected.text);
 
-        std::string result = selected.first;
+        std::string result = selected.text;
         if (m_pSettings && m_pSettings->useTraditional) {
             result = wideToUtf8(toTraditional(utf8ToWide(result)));
         }

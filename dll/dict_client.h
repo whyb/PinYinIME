@@ -47,30 +47,23 @@ public:
     // ── Initialize: connect to the dict service ──────────────────────────
 
     void init() {
-        // Wait for service readiness
+        // Activation runs on the host application's UI thread. Never wait for
+        // the dictionary service here; a cold service must not freeze the app.
         m_ipc.connect();
-
-        if (!m_ipc.isConnected()) {
-            // Service not ready yet — try waiting
-            for (int retry = 0; retry < 60; ++retry) {  // Up to 30s
-                if (IpcClient::isServiceReady()) {
-                    if (m_ipc.connect()) break;
-                }
-                Sleep(500);
-            }
-        }
 
         if (m_ipc.isConnected()) {
             OutputDebugStringA("[DictClient] Connected to dict service\n");
         } else {
-            OutputDebugStringA("[DictClient] WARNING: Could not connect to dict service\n");
+            OutputDebugStringA("[DictClient] Service not ready; continuing without blocking\n");
         }
+        m_lastConnectAttempt = GetTickCount64();
     }
 
     // ── Shutdown ────────────────────────────────────────────────────────
 
     void shutdown() {
         m_ipc.disconnect();
+        m_lastConnectAttempt = 0;
     }
 
     // ── trySwapBackground: no-op in IPC mode ────────────────────────────
@@ -92,9 +85,25 @@ public:
     std::vector<Entry> find(const std::string& key) {
         std::vector<Entry> result;
 
-        if (key.empty() || !m_ipc.isConnected()) return result;
+        if (key.empty()) return result;
+        ensureConnected();
+        if (!m_ipc.isConnected()) return result;
 
         auto candidates = m_ipc.query(key);
+        result.reserve(candidates.size());
+        for (auto& c : candidates) {
+            result.emplace_back(std::move(c.first), c.second);
+        }
+        return result;
+    }
+
+    std::vector<Entry> findExact(const std::string& key) {
+        std::vector<Entry> result;
+        if (key.empty()) return result;
+        ensureConnected();
+        if (!m_ipc.isConnected()) return result;
+
+        auto candidates = m_ipc.query(key, IPC_QUERY_MODE_EXACT);
         result.reserve(candidates.size());
         for (auto& c : candidates) {
             result.emplace_back(std::move(c.first), c.second);
@@ -109,7 +118,9 @@ public:
     // text may span multiple dictionary tokens.
     std::vector<Entry> compose(const std::string& key) {
         std::vector<Entry> result;
-        if (key.empty() || !m_ipc.isConnected()) return result;
+        if (key.empty()) return result;
+        ensureConnected();
+        if (!m_ipc.isConnected()) return result;
 
         auto candidates = m_ipc.compose(key);
         result.reserve(candidates.size());
@@ -132,7 +143,9 @@ public:
                       std::unordered_map<std::string, int>& out,
                       int maxPerKey = 3,
                       int maxDepth = 0) {
-        if (prefix.empty() || !m_ipc.isConnected()) return;
+        if (prefix.empty()) return;
+        ensureConnected();
+        if (!m_ipc.isConnected()) return;
 
         auto candidates = m_ipc.query(prefix);
         for (auto& c : candidates) {
@@ -150,5 +163,20 @@ public:
     }
 
 private:
+    void ensureConnected() {
+        if (m_ipc.isConnected()) return;
+        const ULONGLONG now = GetTickCount64();
+        if (m_lastConnectAttempt != 0 &&
+            now - m_lastConnectAttempt < kConnectRetryIntervalMs) {
+            return;
+        }
+        m_lastConnectAttempt = now;
+        if (IpcClient::isServiceReady() && m_ipc.connect()) {
+            OutputDebugStringA("[DictClient] Reconnected to dict service\n");
+        }
+    }
+
+    static constexpr ULONGLONG kConnectRetryIntervalMs = 1000;
     IpcClient m_ipc;
+    ULONGLONG m_lastConnectAttempt = 0;
 };

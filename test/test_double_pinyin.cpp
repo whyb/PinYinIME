@@ -234,8 +234,8 @@ void TestDisplayBufferMatchesInputMode() {
 
     PinyinEngine engine;
     engine.setSettings(&settings);
-    engine.m_userDict["nihao"] = {{"FULL_KEY", 100}};
-    engine.m_userDict["nihk"] = {{"RAW_KEY", 100}};
+    engine.m_userDict["nihao"] = {{"你好", 100}};
+    engine.m_userDict["nihk"] = {{"原始", 100}};
 
     for (char c : std::string("nihk")) {
         engine.addChar(c);
@@ -253,27 +253,75 @@ void TestDisplayBufferMatchesInputMode() {
     const auto page = engine.getPageCandidates();
     const bool hasFullKeyCandidate = std::any_of(
         page.begin(), page.end(),
-        [](const auto& candidate) { return candidate.first == "FULL_KEY"; });
+        [](const auto& candidate) { return candidate.text == "你好"; });
     const bool hasRawKeyCandidate = std::any_of(
         page.begin(), page.end(),
-        [](const auto& candidate) { return candidate.first == "RAW_KEY"; });
+        [](const auto& candidate) { return candidate.text == "原始"; });
     Expect(hasFullKeyCandidate, "double-pinyin lookup uses canonical full-pinyin key");
     Expect(!hasRawKeyCandidate, "double-pinyin lookup does not use raw scheme key");
 
     settings.inputMode = InputMode::FullPinyin;
-    engine.m_buffer = "Nih'ao";
+    engine.setSettings(&settings);
+    engine.session().replaceRawInputForTest("nihao", 5);
     engine.m_lookupKey = "nihao";
     ExpectEqual(
         engine.displayBuffer(),
-        "nihao",
-        "full-pinyin composition displays canonical lookup text");
+        "ni'hao",
+        "full-pinyin composition displays automatic syllable projection");
 
     engine.clear();
-    engine.m_buffer = "nihc";
+    settings.inputMode = InputMode::DoublePinyin;
+    engine.setSettings(&settings);
+    engine.session().replaceRawInputForTest("nihc", 4);
     ExpectEqual(
         engine.displayBuffer(),
         "nihc",
         "incomplete composition falls back to raw buffer");
+
+    settings.inputMode = InputMode::FullPinyin;
+    engine.setSettings(&settings);
+    engine.session().replaceRawInputForTest("nihk", 4);
+    engine.updateCandidates();
+    ExpectEqual(engine.m_lookupKey, "nihk", "full mode refreshes canonical key");
+
+    settings.inputMode = InputMode::DoublePinyin;
+    engine.setSettings(&settings);
+    ExpectEqual(
+        engine.m_lookupKey,
+        "nihao",
+        "mode change refreshes derived lookup key for existing input");
+}
+
+void TestFuzzyVariantRules() {
+    PinyinSettings settings;
+    PinyinEngine engine;
+    engine.setSettings(&settings);
+
+    auto hasVariant = [&](const char* key, const char* expected) {
+        const auto variants = engine.getFuzzyVariants(key);
+        return std::find(variants.begin(), variants.end(), expected) != variants.end();
+    };
+
+    settings.fuzzyZ_Zh = true;
+    Expect(hasVariant("zong", "zhong"), "z/zh fuzzy variant");
+    settings.fuzzyC_Ch = true;
+    Expect(hasVariant("cang", "chang"), "c/ch fuzzy variant");
+    settings.fuzzyS_Sh = true;
+    Expect(hasVariant("sang", "shang"), "s/sh fuzzy variant");
+    settings.fuzzyN_L = true;
+    Expect(hasVariant("lan", "nan"), "l/n fuzzy variant");
+    settings.fuzzyR_L = true;
+    Expect(hasVariant("ran", "lan"), "r/l fuzzy variant");
+    settings.fuzzyAn_Ang = true;
+    Expect(hasVariant("ban", "bang"), "an/ang fuzzy variant");
+    settings.fuzzyEn_Eng = true;
+    Expect(hasVariant("ben", "beng"), "en/eng fuzzy variant");
+    settings.fuzzyIn_Ing = true;
+    Expect(hasVariant("bin", "bing"), "in/ing fuzzy variant");
+    settings.fuzzyF_H = true;
+    Expect(hasVariant("hu", "fu"), "h/f fuzzy variant");
+    settings.fuzzyHuang_Wang = true;
+    Expect(hasVariant("huang", "wang"), "huang/wang fuzzy variant");
 }
 
 }  // namespace
@@ -288,6 +336,7 @@ int main() {
     TestApostropheAndIncompleteInput();
     TestStrictDecoding();
     TestDisplayBufferMatchesInputMode();
+    TestFuzzyVariantRules();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test(s) failed\n";

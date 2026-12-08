@@ -66,12 +66,16 @@ enum UiId : int {
     FuzzySControl,
     FuzzyNControl,
     FuzzyFControl,
+    FuzzyRControl,
+    FuzzyAnAngControl,
     FuzzyEnControl,
     FuzzyInControl,
+    FuzzyHuangWangControl,
     FuzzySelectAllControl,
     FuzzyClearAllControl,
 
-    PageMinusEqualsControl = 500,
+    PageUpDownControl = 500,
+    PageMinusEqualsControl,
     PageCommaPeriodControl,
     PageTabControl,
     PageBracketControl,
@@ -541,31 +545,39 @@ struct SettingsWindow::Impl {
                        MakeRect(508, 350, 658, 380, dpi), panel);
         } else if (panel == FuzzyPanel) {
             AddControl(FuzzySelectAllControl, UiKind::Button,
-                       MakeRect(510, 120, 574, 148, dpi), panel);
+                       MakeRect(520, 114, 580, 142, dpi), panel);
             AddControl(FuzzyClearAllControl, UiKind::Button,
-                       MakeRect(582, 120, 646, 148, dpi), panel);
+                       MakeRect(588, 114, 648, 142, dpi), panel);
             AddControl(FuzzyZControl, UiKind::Switch,
-                       MakeRect(224, 136, 370, 166, dpi), panel);
+                       MakeRect(224, 142, 368, 170, dpi), panel);
             AddControl(FuzzyCControl, UiKind::Switch,
-                       MakeRect(386, 136, 532, 166, dpi), panel);
+                       MakeRect(386, 142, 530, 170, dpi), panel);
             AddControl(FuzzySControl, UiKind::Switch,
-                       MakeRect(224, 166, 370, 196, dpi), panel);
+                       MakeRect(224, 172, 368, 200, dpi), panel);
             AddControl(FuzzyNControl, UiKind::Switch,
-                       MakeRect(386, 166, 532, 196, dpi), panel);
-            AddControl(FuzzyFControl, UiKind::Switch,
-                       MakeRect(224, 196, 370, 226, dpi), panel);
+                       MakeRect(386, 172, 530, 200, dpi), panel);
+            AddControl(FuzzyRControl, UiKind::Switch,
+                       MakeRect(224, 202, 368, 230, dpi), panel);
+            AddControl(FuzzyAnAngControl, UiKind::Switch,
+                       MakeRect(386, 202, 530, 230, dpi), panel);
             AddControl(FuzzyEnControl, UiKind::Switch,
-                       MakeRect(386, 196, 532, 226, dpi), panel);
+                       MakeRect(224, 232, 368, 260, dpi), panel);
             AddControl(FuzzyInControl, UiKind::Switch,
-                       MakeRect(224, 226, 370, 256, dpi), panel);
-            AddControl(PageMinusEqualsControl, UiKind::Switch,
-                       MakeRect(224, 304, 396, 334, dpi), panel);
+                       MakeRect(386, 232, 530, 260, dpi), panel);
+            AddControl(FuzzyFControl, UiKind::Switch,
+                       MakeRect(224, 260, 368, 288, dpi), panel);
+            AddControl(FuzzyHuangWangControl, UiKind::Switch,
+                       MakeRect(386, 260, 530, 288, dpi), panel);
+            AddControl(PageUpDownControl, UiKind::Switch,
+                       MakeRect(224, 320, 396, 350, dpi), panel);
             AddControl(PageCommaPeriodControl, UiKind::Switch,
-                       MakeRect(406, 304, 578, 334, dpi), panel);
-            AddControl(PageTabControl, UiKind::Switch,
-                       MakeRect(224, 340, 396, 370, dpi), panel);
+                       MakeRect(406, 320, 578, 350, dpi), panel);
+            AddControl(PageMinusEqualsControl, UiKind::Switch,
+                       MakeRect(224, 352, 396, 382, dpi), panel);
             AddControl(PageBracketControl, UiKind::Switch,
-                       MakeRect(406, 340, 578, 370, dpi), panel);
+                       MakeRect(406, 352, 578, 382, dpi), panel);
+            AddControl(PageTabControl, UiKind::Switch,
+                       MakeRect(224, 384, 396, 414, dpi), panel);
         } else if (panel == AdvancedPanel) {
             AddControl(OpenKeyboardSettingsControl, UiKind::PrimaryButton,
                        MakeRect(486, 212, 658, 248, dpi), panel);
@@ -724,8 +736,12 @@ struct SettingsWindow::Impl {
         case FuzzySControl: return settings.fuzzyS_Sh;
         case FuzzyNControl: return settings.fuzzyN_L;
         case FuzzyFControl: return settings.fuzzyF_H;
+        case FuzzyRControl: return settings.fuzzyR_L;
+        case FuzzyAnAngControl: return settings.fuzzyAn_Ang;
         case FuzzyEnControl: return settings.fuzzyEn_Eng;
         case FuzzyInControl: return settings.fuzzyIn_Ing;
+        case FuzzyHuangWangControl: return settings.fuzzyHuang_Wang;
+        case PageUpDownControl: return settings.enablePageUpDown;
         case PageMinusEqualsControl: return settings.enableMinusEqualsPage;
         case PageCommaPeriodControl: return settings.enableCommaPeriodPage;
         case PageTabControl: return settings.enableTabPage;
@@ -746,8 +762,12 @@ struct SettingsWindow::Impl {
         case FuzzySControl: settings.fuzzyS_Sh = value; break;
         case FuzzyNControl: settings.fuzzyN_L = value; break;
         case FuzzyFControl: settings.fuzzyF_H = value; break;
+        case FuzzyRControl: settings.fuzzyR_L = value; break;
+        case FuzzyAnAngControl: settings.fuzzyAn_Ang = value; break;
         case FuzzyEnControl: settings.fuzzyEn_Eng = value; break;
         case FuzzyInControl: settings.fuzzyIn_Ing = value; break;
+        case FuzzyHuangWangControl: settings.fuzzyHuang_Wang = value; break;
+        case PageUpDownControl: settings.enablePageUpDown = value; break;
         case PageMinusEqualsControl: settings.enableMinusEqualsPage = value; break;
         case PageCommaPeriodControl: settings.enableCommaPeriodPage = value; break;
         case PageTabControl: settings.enableTabPage = value; break;
@@ -763,17 +783,21 @@ struct SettingsWindow::Impl {
         case ChinesePunctuationControl: return L"中文标点";
         case ShowGearControl: return L"显示设置齿轮";
         case RoundedCornerControl: return L"圆角候选框";
-        case FuzzyZControl: return L"z / zh 不分";
-        case FuzzyCControl: return L"c / ch 不分";
-        case FuzzySControl: return L"s / sh 不分";
-        case FuzzyNControl: return L"n / l 不分";
-        case FuzzyFControl: return L"f / h 不分";
-        case FuzzyEnControl: return L"en / eng 不分";
-        case FuzzyInControl: return L"in / ing 不分";
-        case PageMinusEqualsControl: return L"启用 - / = 翻页";
-        case PageCommaPeriodControl: return L"启用 , / . 翻页";
-        case PageTabControl: return L"启用 Tab 翻页";
-        case PageBracketControl: return L"启用 [ / ] 翻页";
+        case FuzzyZControl: return L"z ↔ zh";
+        case FuzzyCControl: return L"c ↔ ch";
+        case FuzzySControl: return L"s ↔ sh";
+        case FuzzyNControl: return L"l ↔ n";
+        case FuzzyFControl: return L"h ↔ f";
+        case FuzzyRControl: return L"r ↔ l";
+        case FuzzyAnAngControl: return L"an ↔ ang";
+        case FuzzyEnControl: return L"en ↔ eng";
+        case FuzzyInControl: return L"in ↔ ing";
+        case FuzzyHuangWangControl: return L"huang ↔ wang";
+        case PageUpDownControl: return L"PgUp / PgDn";
+        case PageMinusEqualsControl: return L"- / =";
+        case PageCommaPeriodControl: return L", / .";
+        case PageTabControl: return L"Tab / Shift+Tab";
+        case PageBracketControl: return L"[ / ]";
         default: return L"";
         }
     }
@@ -1096,13 +1120,13 @@ struct SettingsWindow::Impl {
 
     void DrawFuzzyPanel(HDC hdc) {
         DrawSectionHeader(hdc, L"模糊音与翻页", L"按需放宽拼音匹配，并选择候选页切换按键");
-        DrawCard(hdc, MakeRect(208, 108, 684, 258, dpi));
+        DrawCard(hdc, MakeRect(208, 108, 684, 288, dpi));
         DrawTextLine(hdc, L"模糊音", MakeRect(224, 114, 360, 138, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"快捷操作", MakeRect(410, 114, 500, 138, dpi),
                      fontSmall, theme.muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        DrawCard(hdc, MakeRect(208, 270, 684, 400, dpi));
-        DrawTextLine(hdc, L"候选翻页", MakeRect(224, 276, 420, 300, dpi),
+        DrawCard(hdc, MakeRect(208, 296, 684, 424, dpi));
+        DrawTextLine(hdc, L"候选翻页", MakeRect(224, 302, 420, 326, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -1557,8 +1581,12 @@ struct SettingsWindow::Impl {
         case FuzzySControl:
         case FuzzyNControl:
         case FuzzyFControl:
+        case FuzzyRControl:
+        case FuzzyAnAngControl:
         case FuzzyEnControl:
         case FuzzyInControl:
+        case FuzzyHuangWangControl:
+        case PageUpDownControl:
         case PageMinusEqualsControl:
         case PageCommaPeriodControl:
         case PageTabControl:
@@ -1567,13 +1595,17 @@ struct SettingsWindow::Impl {
             OnSettingChanged();
             return;
         case FuzzySelectAllControl:
-            settings.fuzzyZ_Zh = settings.fuzzyC_Ch = settings.fuzzyS_Sh = settings.fuzzyN_L = true;
-            settings.fuzzyF_H = settings.fuzzyEn_Eng = settings.fuzzyIn_Ing = true;
+            settings.fuzzyZ_Zh = settings.fuzzyC_Ch = settings.fuzzyS_Sh = true;
+            settings.fuzzyN_L = settings.fuzzyR_L = settings.fuzzyF_H = true;
+            settings.fuzzyAn_Ang = settings.fuzzyEn_Eng = settings.fuzzyIn_Ing = true;
+            settings.fuzzyHuang_Wang = true;
             OnSettingChanged();
             return;
         case FuzzyClearAllControl:
-            settings.fuzzyZ_Zh = settings.fuzzyC_Ch = settings.fuzzyS_Sh = settings.fuzzyN_L = false;
-            settings.fuzzyF_H = settings.fuzzyEn_Eng = settings.fuzzyIn_Ing = false;
+            settings.fuzzyZ_Zh = settings.fuzzyC_Ch = settings.fuzzyS_Sh = false;
+            settings.fuzzyN_L = settings.fuzzyR_L = settings.fuzzyF_H = false;
+            settings.fuzzyAn_Ang = settings.fuzzyEn_Eng = settings.fuzzyIn_Ing = false;
+            settings.fuzzyHuang_Wang = false;
             OnSettingChanged();
             return;
         case ManageDictionaryControl:

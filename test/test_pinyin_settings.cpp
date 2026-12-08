@@ -54,6 +54,15 @@ int main() {
             std::fprintf(stderr, "FAIL: old config must default to natural scheme\n");
             ++failures;
         }
+        if (oldSettings.fontSize != 18) {
+            std::fprintf(stderr, "FAIL: old config must default font size to 18\n");
+            ++failures;
+        }
+        if (oldSettings.fuzzyR_L || oldSettings.fuzzyAn_Ang ||
+            oldSettings.fuzzyHuang_Wang || !oldSettings.enablePageUpDown) {
+            std::fprintf(stderr, "FAIL: new fuzzy/page defaults are incorrect\n");
+            ++failures;
+        }
         if (!oldSettings.useTraditional || oldSettings.candidateCount != 7 ||
             !oldSettings.fuzzyZ_Zh || oldSettings.enableBracketPage) {
             std::fprintf(stderr, "FAIL: old settings were not preserved\n");
@@ -67,6 +76,10 @@ int main() {
     saved.useTraditional = true;
     saved.candidateCount = 9;
     saved.fuzzyIn_Ing = true;
+    saved.fuzzyR_L = true;
+    saved.fuzzyAn_Ang = true;
+    saved.fuzzyHuang_Wang = true;
+    saved.enablePageUpDown = false;
     if (!saved.saveToFile(newPath)) {
         std::fprintf(stderr, "FAIL: save new config\n");
         ++failures;
@@ -78,7 +91,9 @@ int main() {
         } else if (loaded.inputMode != InputMode::DoublePinyin ||
                    loaded.doublePinyinScheme != DoublePinyinScheme::Flypy ||
                    !loaded.useTraditional || loaded.candidateCount != 9 ||
-                   !loaded.fuzzyIn_Ing) {
+                   !loaded.fuzzyIn_Ing || !loaded.fuzzyR_L ||
+                   !loaded.fuzzyAn_Ang || !loaded.fuzzyHuang_Wang ||
+                   loaded.enablePageUpDown) {
             std::fprintf(stderr, "FAIL: new settings round-trip\n");
             ++failures;
         }
@@ -95,6 +110,10 @@ int main() {
     jsonSettings.fontName = L"Microsoft YaHei";
     jsonSettings.candidateCount = 8;
     jsonSettings.fuzzyEn_Eng = true;
+    jsonSettings.fuzzyR_L = true;
+    jsonSettings.fuzzyAn_Ang = true;
+    jsonSettings.fuzzyHuang_Wang = true;
+    jsonSettings.enablePageUpDown = false;
     if (!jsonSettings.saveToFile(jsonPath)) {
         std::fprintf(stderr, "FAIL: save JSON config\n");
         ++failures;
@@ -106,7 +125,10 @@ int main() {
         } else if (loaded.inputMode != InputMode::DoublePinyin ||
                    loaded.doublePinyinScheme != DoublePinyinScheme::Mspy ||
                    !loaded.useTraditional || loaded.candidateCount != 8 ||
-                   !loaded.fuzzyEn_Eng || loaded.fontName != L"Microsoft YaHei") {
+                   !loaded.fuzzyEn_Eng || !loaded.fuzzyR_L ||
+                   !loaded.fuzzyAn_Ang || !loaded.fuzzyHuang_Wang ||
+                   loaded.enablePageUpDown ||
+                   loaded.fontName != L"Microsoft YaHei") {
             std::fprintf(stderr, "FAIL: JSON settings round-trip\n");
             ++failures;
         }

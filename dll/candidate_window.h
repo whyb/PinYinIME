@@ -15,6 +15,7 @@
 #include "../shared/pinyin_settings.h"
 #include "../shared/dpi_helper.h"
 #include "../shared/candidate_renderer.h"
+#include "candidate_meta.h"
 #include "../shared/utf_utils.h"
 #include "../shared/ime_ipc.h"
 #include "pinyin_engine.h"
@@ -37,6 +38,7 @@ public:
     int m_hoverIndex = -1;
     int m_surfacePadding = 0;
     std::function<void(int)> m_onCandidateClick;
+    std::function<void()> m_onThemeChanged;
     int m_selectedIndex = 0;  // 当前选中的候选词索引 (相对当前页)
     int m_surfaceWidth = 0;
     int m_surfaceHeight = 0;
@@ -82,11 +84,21 @@ public:
         wc.lpszClassName = L"PinyinIMECandidateDLL";
         RegisterClassExW(&wc);
 
+        const DPI_AWARENESS_CONTEXT previousDpiContext =
+            DpiHelper::SetThreadDpiAwarenessContextCompat(
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         m_hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             L"PinyinIMECandidateDLL", L"", WS_POPUP,
             0, 0, 400, 30, nullptr, nullptr, hInst, nullptr);
-        SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
+        if (previousDpiContext) {
+            DpiHelper::SetThreadDpiAwarenessContextCompat(previousDpiContext);
+        }
+        if (m_hwnd) {
+            const UINT windowDpi = DpiHelper::GetDpiForWindowCompat(m_hwnd);
+            if (windowDpi) m_dpiScale = windowDpi / 96.0f;
+            SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
+        }
     }
 
     void releaseSurface() {
@@ -300,7 +312,7 @@ public:
     }
 
     CandidateRenderOptions makeRenderOptions(
-        const std::vector<std::pair<std::string,int>>& candidates) {
+        const std::vector<CandidateMeta>& candidates) {
         CandidateRenderOptions options;
         options.settings = m_pSettings;
         options.dpi = static_cast<UINT>(m_dpiScale * 96.0f + 0.5f);
@@ -311,7 +323,7 @@ public:
         options.hoveredIndex = m_hoverIndex;
         options.candidates.reserve(candidates.size());
         for (const auto& entry : candidates) {
-            std::wstring text = utf8ToWide(entry.first);
+            std::wstring text = utf8ToWide(entry.text);
             if (m_pSettings && m_pSettings->useTraditional) text = toTraditional(text);
             options.candidates.push_back(std::move(text));
         }
@@ -399,8 +411,9 @@ public:
         ReleaseDC(nullptr, screen);
         if (!updated) return false;
 
-        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(m_hwnd, HWND_TOPMOST,
+                     destination.x, destination.y, surfaceW, surfaceH,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
         return true;
     }
 
@@ -421,7 +434,7 @@ public:
         updateMonitorBounds(getCaretPosition());
         m_renderOptions = makeRenderOptions(
             g_pSharedEngine ? g_pSharedEngine->getPageCandidates()
-                            : std::vector<std::pair<std::string,int>>{});
+                            : std::vector<CandidateMeta>{});
         m_renderOptions.maxWidth =
             static_cast<int>((m_workArea.right - m_workArea.left) * 0.85f);
         m_renderOptions.maxHeight =
@@ -429,7 +442,7 @@ public:
         updateLayeredWindow(true);
     }
 
-    void show(const std::vector<std::pair<std::string,int>>& candidates, int pageIndex) {
+    void show(const std::vector<CandidateMeta>& candidates, int pageIndex) {
         (void)pageIndex;
         if (!m_hwnd) return;
         m_selectedIndex = 0;
@@ -470,9 +483,19 @@ public:
         return -1;
     }
 
+    RECT settingsGearRectInClient() const {
+        RECT rect = m_renderLayout.gear;
+        if (rect.right > rect.left && rect.bottom > rect.top) {
+            OffsetRect(&rect, m_surfacePadding, m_surfacePadding);
+            return rect;
+        }
+        return m_settingsBtnRect;
+    }
+
     bool isCandidateOrGearHit(POINT pt) const {
+        const RECT gear = settingsGearRectInClient();
         return candidateIndexAtPoint(pt) >= 0 ||
-               PtInRect(&m_settingsBtnRect, pt) != FALSE;
+               PtInRect(&gear, pt) != FALSE;
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -495,6 +518,12 @@ public:
                 self->m_dpiScale = static_cast<float>(HIWORD(wp)) / 96.0f;
                 self->reflow();
             }
+            return 0;
+        }
+        if (msg == WM_THEMECHANGED ||
+            (msg == WM_SETTINGCHANGE && wp == 0 &&
+             lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0)) {
+            if (self && self->m_onThemeChanged) self->m_onThemeChanged();
             return 0;
         }
         if (msg == WM_DISPLAYCHANGE) {
@@ -523,7 +552,8 @@ public:
         if (msg == WM_LBUTTONDOWN) {
             if (self) {
                 POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-                if (PtInRect(&self->m_settingsBtnRect, pt)) {
+                const RECT gear = self->settingsGearRectInClient();
+                if (PtInRect(&gear, pt)) {
                     wchar_t exePath[MAX_PATH];
                     const DWORD exePathLength = GetModuleFileNameW(g_hDllInst, exePath, MAX_PATH);
                     if (exePathLength == 0 || exePathLength >= MAX_PATH) return 0;
@@ -574,7 +604,8 @@ public:
                 }
                 POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
                 const int hoverIndex = self->candidateIndexAtPoint(pt);
-                const bool hoveringGear = PtInRect(&self->m_settingsBtnRect, pt) != FALSE;
+                const RECT gear = self->settingsGearRectInClient();
+                const bool hoveringGear = PtInRect(&gear, pt) != FALSE;
                 bool changed = false;
                 if (hoverIndex != self->m_hoverIndex) {
                     self->m_hoverIndex = hoverIndex;

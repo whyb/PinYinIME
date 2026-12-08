@@ -7,6 +7,7 @@
 // Usage: test_client.exe [--verbose]
 //   --verbose  Print all candidates with frequencies
 #include <windows.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -333,6 +334,33 @@ int main(int argc, char* argv[]) {
     if (validateQuery("nihao")) passed++; else failed++;
     if (validateQuery("zhongguo")) passed++; else failed++;
     if (validateQuery("shijie")) passed++; else failed++;
+
+    const auto exactXian = robustQuery(client, "xian", IPC_QUERY_MODE_EXACT);
+    const bool exactXianHasXiAn = std::any_of(
+        exactXian.begin(), exactXian.end(),
+        [](const auto& entry) { return entry.first == "西安"; });
+    const bool exactXianHasXian = std::any_of(
+        exactXian.begin(), exactXian.end(),
+        [](const auto& entry) { return entry.first == "先"; });
+    if (exactXianHasXiAn && exactXianHasXian) {
+        LOG("  exact 'xian' -> contains 先 and 西安  ✅ PASS\n");
+        ++passed;
+    } else {
+        LOG("  exact 'xian' -> missing exact entries  ❌ FAIL\n");
+        ++failed;
+    }
+
+    const auto exactNi = robustQuery(client, "ni", IPC_QUERY_MODE_EXACT);
+    const bool exactNiHasPrefixWord = std::any_of(
+        exactNi.begin(), exactNi.end(),
+        [](const auto& entry) { return entry.first == "你好"; });
+    if (!exactNiHasPrefixWord) {
+        LOG("  exact 'ni' -> prefix entries excluded  ✅ PASS\n");
+        ++passed;
+    } else {
+        LOG("  exact 'ni' -> prefix entry leaked into exact mode  ❌ FAIL\n");
+        ++failed;
+    }
 
     const auto composed = robustQuery(client,
         "chuangqianmingyueguangysdss", IPC_QUERY_MODE_COMPOSE);

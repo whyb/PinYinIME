@@ -27,6 +27,7 @@
 #include "../shared/tsf_guids.h"
 #include "pinyin_engine.h"
 #include "candidate_window.h"
+#include "composition_controller.h"
 
 // ==================== 前向声明 ====================
 class CPinyinTextService;
@@ -158,10 +159,11 @@ class CPinyinEditSession : public ITfEditSession {
 private:
     LONG m_cRef;
     CPinyinTextService* m_pService;
+    int m_requestedAction;
+    CommitPlan m_partialPlan;
 
 public:
-    CPinyinEditSession(CPinyinTextService* pService)
-        : m_cRef(1), m_pService(pService) {}
+    CPinyinEditSession(CPinyinTextService* pService);
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
     STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&m_cRef); }
@@ -217,11 +219,21 @@ private:
     ShiftToggleState m_shiftToggle;
 
     // 组合 (Composition) 状态
-    enum PendingAction { ACT_NONE, ACT_START, ACT_UPDATE, ACT_COMMIT, ACT_CANCEL };
+    enum PendingAction {
+        ACT_NONE,
+        ACT_START,
+        ACT_UPDATE,
+        ACT_COMMIT,
+        ACT_CANCEL,
+        ACT_PARTIAL_COMMIT
+    };
     PendingAction m_pendingAction;
     ITfComposition* m_pComposition;
     bool m_bComposing;
+    bool m_candidateNavigationActive;
+    bool m_internalCompositionTransition;
     std::wstring m_pendingCommit;
+    CommitPlan m_pendingPartialCommit;
     bool m_pendingStripQuote;
     // 中文单/双引号按按键次数交替输出开引号与闭引号。
     bool m_nextDoubleQuoteOpen;
@@ -295,6 +307,12 @@ public:
     void loadSettings();
     void showCandidateWindow();
     void hideCandidateWindow();
+    void requestCompositionUpdate(ITfContext* pContext);
+    bool requestPartialCommit(const CommitPlan& plan);
+    bool performPartialCommit(
+        ITfContext* pContext,
+        TfEditCookie ec,
+        const CommitPlan& plan);
     void handleKeyCommit(int candidateIndex);
     bool shouldHandleDoublePinyinSemicolon();
 
@@ -303,6 +321,7 @@ public:
     void updateLangBarIcon();
     bool openHelper(bool feedback);
     HICON createModeIcon();
+    void handleLangBarMenuCommand(UINT command);
 
     // TSF 中英文状态: GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION
     bool isChineseMode();

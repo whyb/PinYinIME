@@ -28,7 +28,7 @@ struct PinyinSettings {
     COLORREF indexColor  = RGB(0x3C, 0x81, 0x3C);  // 墨绿序号
     COLORREF inputColor  = RGB(0x32, 0x64, 0x32);  // 墨绿输入
     std::wstring fontName = L"Microsoft YaHei"; // 字体名称
-    int fontSize         = 20;   // 字体高度 (负值=像素)
+    int fontSize         = 18;   // 字体高度 (负值=像素)
     int candidateCount   = 5;    // 候选词数量 5-9
     bool verticalLayout  = false; // 候选框竖排
 
@@ -38,13 +38,17 @@ struct PinyinSettings {
     bool fuzzyS_Sh  = false;
     bool fuzzyN_L   = false;
     bool fuzzyF_H   = false;
+    bool fuzzyR_L   = false;
+    bool fuzzyAn_Ang = false;
     bool fuzzyEn_Eng = false;
     bool fuzzyIn_Ing = false;
+    bool fuzzyHuang_Wang = false;
 
     // === 智能功能 ===
     bool chinesePunctuation = true;
 
     // === 候选翻页 ===
+    bool enablePageUpDown = true;        // 启用 PgUp/PgDn 翻页
     bool enableMinusEqualsPage = true;   // 启用 -/= 翻页
     bool enableCommaPeriodPage = true;   // 启用 ,/. (</>)翻页
     bool enableTabPage = true;           // 启用 Tab/Shift+Tab 翻页
@@ -116,7 +120,7 @@ struct PinyinSettings {
             else if (key == "indexColor") indexColor = (COLORREF)safeStoul(val, RGB(0x3C,0x81,0x3C));
             else if (key == "inputColor") inputColor = (COLORREF)safeStoul(val, RGB(0x32,0x64,0x32));
             else if (key == "fontName") fontName = utf8ToWide(val);
-            else if (key == "fontSize") fontSize = safeStoi(val, 20);
+            else if (key == "fontSize") fontSize = safeStoi(val, 18);
             else if (key == "candidateCount") candidateCount = safeStoi(val, 5);
             else if (key == "verticalLayout") verticalLayout = (val == "1");
             else if (key == "fuzzyZ_Zh") fuzzyZ_Zh = (val == "1");
@@ -124,9 +128,13 @@ struct PinyinSettings {
             else if (key == "fuzzyS_Sh") fuzzyS_Sh = (val == "1");
             else if (key == "fuzzyN_L") fuzzyN_L = (val == "1");
             else if (key == "fuzzyF_H") fuzzyF_H = (val == "1");
+            else if (key == "fuzzyR_L") fuzzyR_L = (val == "1");
+            else if (key == "fuzzyAn_Ang") fuzzyAn_Ang = (val == "1");
             else if (key == "fuzzyEn_Eng") fuzzyEn_Eng = (val == "1");
             else if (key == "fuzzyIn_Ing") fuzzyIn_Ing = (val == "1");
+            else if (key == "fuzzyHuang_Wang") fuzzyHuang_Wang = (val == "1");
             else if (key == "chinesePunctuation") chinesePunctuation = (val == "1");
+            else if (key == "enablePageUpDown") enablePageUpDown = (val == "1");
             else if (key == "enableMinusEqualsPage") enableMinusEqualsPage = (val == "1");
             else if (key == "enableCommaPeriodPage") enableCommaPeriodPage = (val == "1");
             else if (key == "enableTabPage") enableTabPage = (val == "1");
@@ -166,9 +174,13 @@ struct PinyinSettings {
             fout << "fuzzyS_Sh=" << fuzzyS_Sh << "\n";
             fout << "fuzzyN_L=" << fuzzyN_L << "\n";
             fout << "fuzzyF_H=" << fuzzyF_H << "\n";
+            fout << "fuzzyR_L=" << fuzzyR_L << "\n";
+            fout << "fuzzyAn_Ang=" << fuzzyAn_Ang << "\n";
             fout << "fuzzyEn_Eng=" << fuzzyEn_Eng << "\n";
             fout << "fuzzyIn_Ing=" << fuzzyIn_Ing << "\n";
+            fout << "fuzzyHuang_Wang=" << fuzzyHuang_Wang << "\n";
             fout << "chinesePunctuation=" << chinesePunctuation << "\n";
+            fout << "enablePageUpDown=" << enablePageUpDown << "\n";
             fout << "enableMinusEqualsPage=" << enableMinusEqualsPage << "\n";
             fout << "enableCommaPeriodPage=" << enableCommaPeriodPage << "\n";
             fout << "enableTabPage=" << enableTabPage << "\n";
@@ -269,7 +281,7 @@ struct PinyinSettings {
         else if (key == "indexColor") indexColor = (COLORREF)safeStoul(val, RGB(0x3C,0x81,0x3C));
         else if (key == "inputColor") inputColor = (COLORREF)safeStoul(val, RGB(0x32,0x64,0x32));
         else if (key == "fontName") fontName = utf8ToWide(val);
-        else if (key == "fontSize") fontSize = safeStoi(val, 20);
+        else if (key == "fontSize") fontSize = safeStoi(val, 18);
         else if (key == "candidateCount") candidateCount = safeStoi(val, 5);
         else if (key == "verticalLayout") verticalLayout = boolValue(val);
         else if (key == "fuzzyZ_Zh") fuzzyZ_Zh = boolValue(val);
@@ -277,9 +289,13 @@ struct PinyinSettings {
         else if (key == "fuzzyS_Sh") fuzzyS_Sh = boolValue(val);
         else if (key == "fuzzyN_L") fuzzyN_L = boolValue(val);
         else if (key == "fuzzyF_H") fuzzyF_H = boolValue(val);
+        else if (key == "fuzzyR_L") fuzzyR_L = boolValue(val);
+        else if (key == "fuzzyAn_Ang") fuzzyAn_Ang = boolValue(val);
         else if (key == "fuzzyEn_Eng") fuzzyEn_Eng = boolValue(val);
         else if (key == "fuzzyIn_Ing") fuzzyIn_Ing = boolValue(val);
+        else if (key == "fuzzyHuang_Wang") fuzzyHuang_Wang = boolValue(val);
         else if (key == "chinesePunctuation") chinesePunctuation = boolValue(val);
+        else if (key == "enablePageUpDown") enablePageUpDown = boolValue(val);
         else if (key == "enableMinusEqualsPage") enableMinusEqualsPage = boolValue(val);
         else if (key == "enableCommaPeriodPage") enableCommaPeriodPage = boolValue(val);
         else if (key == "enableTabPage") enableTabPage = boolValue(val);
@@ -355,9 +371,13 @@ struct PinyinSettings {
             fout << "  \"fuzzyS_Sh\": " << (fuzzyS_Sh ? "true" : "false") << ",\n";
             fout << "  \"fuzzyN_L\": " << (fuzzyN_L ? "true" : "false") << ",\n";
             fout << "  \"fuzzyF_H\": " << (fuzzyF_H ? "true" : "false") << ",\n";
+            fout << "  \"fuzzyR_L\": " << (fuzzyR_L ? "true" : "false") << ",\n";
+            fout << "  \"fuzzyAn_Ang\": " << (fuzzyAn_Ang ? "true" : "false") << ",\n";
             fout << "  \"fuzzyEn_Eng\": " << (fuzzyEn_Eng ? "true" : "false") << ",\n";
             fout << "  \"fuzzyIn_Ing\": " << (fuzzyIn_Ing ? "true" : "false") << ",\n";
+            fout << "  \"fuzzyHuang_Wang\": " << (fuzzyHuang_Wang ? "true" : "false") << ",\n";
             fout << "  \"chinesePunctuation\": " << (chinesePunctuation ? "true" : "false") << ",\n";
+            fout << "  \"enablePageUpDown\": " << (enablePageUpDown ? "true" : "false") << ",\n";
             fout << "  \"enableMinusEqualsPage\": " << (enableMinusEqualsPage ? "true" : "false") << ",\n";
             fout << "  \"enableCommaPeriodPage\": " << (enableCommaPeriodPage ? "true" : "false") << ",\n";
             fout << "  \"enableTabPage\": " << (enableTabPage ? "true" : "false") << ",\n";

@@ -27,6 +27,10 @@ constexpr UINT WM_APP_DONE = WM_APP + 21;
 constexpr char kArchiveMagic[8] = { 'P','Y','I','M','E','A','R','1' };
 constexpr char kTrailerMagic[16] = { 'P','Y','I','M','E','_','S','E','T','U','P','_','V','1','!','!' };
 constexpr uint32_t kArchiveVersion = 1;
+constexpr const wchar_t* kCoreFileNames[] = {
+    L"PinyinIME.exe", L"PinyinIMEDictService.exe", L"PinyinIMETSF.dll",
+    L"dict_compiler.exe", L"uninstaller.exe"
+};
 
 struct PayloadEntry {
     std::wstring path;
@@ -211,6 +215,7 @@ struct UiState {
     bool registrationWarning = false;
     bool createStartMenu = true;
     bool createDesktop = true;
+    bool previewFinishReboot = false;
 };
 
 using ProgressSink = std::function<void(int, const std::wstring&, const std::wstring&)>;
@@ -240,7 +245,10 @@ void CleanupStaging(const std::wstring& staging) {
 
 bool CopyStagingTree(const std::wstring& sourceRoot, const std::wstring& targetRoot,
                      const std::wstring& pendingRoot, const ProgressSink& sink,
-                     int startPercent, int endPercent, bool& rebootRequired,
+                     int startPercent, int endPercent, bool deferCoreFiles,
+                     const std::set<std::wstring>& registeredPendingPaths,
+                     bool& rebootRequired,
+                     std::vector<install_state::PendingFile>& pendingFiles,
                      std::wstring& error) {
     uint64_t total = 0, copied = 0;
     std::function<void(const std::wstring&)> calculate = [&](const std::wstring& directory) {
@@ -274,8 +282,15 @@ bool CopyStagingTree(const std::wstring& sourceRoot, const std::wstring& targetR
                     return false;
                 }
             } else {
+                const bool alreadyRegistered =
+                    registeredPendingPaths.find(Lower(childRelative)) !=
+                    registeredPendingPaths.end();
+                const bool deferForReboot =
+                    (deferCoreFiles && IsCoreRuntimeFile(childRelative)) ||
+                    alreadyRegistered;
                 if (!CopyFileWithRebootFallback(childSource, childTarget, pendingRoot,
-                        childRelative, rebootRequired)) {
+                        childRelative, deferForReboot, alreadyRegistered,
+                        rebootRequired, &pendingFiles)) {
                     error = L"复制文件失败: " + childRelative + L" (" +
                         FormatError(GetLastError()) + L")";
                     FindClose(find);
@@ -293,6 +308,89 @@ bool CopyStagingTree(const std::wstring& sourceRoot, const std::wstring& targetR
     return copyTree(sourceRoot, L"");
 }
 
+bool CoreFilesReplaceableNow(const std::wstring& installDirectory) {
+    for (const wchar_t* name : kCoreFileNames) {
+        const std::wstring path = pinyin_paths::JoinPath(installDirectory, name);
+        if (!FileExists(path)) continue;
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
+            return false;
+        }
+        CloseHandle(file);
+    }
+    return true;
+}
+
+bool HasPendingCoreFile(const std::vector<install_state::PendingFile>& pendingFiles) {
+    for (const auto& pending : pendingFiles) {
+        if (IsCoreRuntimeFile(utf8ToWide(pending.relative_path))) return true;
+    }
+    return false;
+}
+
+bool StageCoreGroupForReboot(
+        const std::wstring& staging,
+        const std::wstring& installDirectory,
+        const std::wstring& pendingRoot,
+        const std::set<std::wstring>& registeredPendingPaths,
+        bool& rebootRequired,
+        std::vector<install_state::PendingFile>& pendingFiles) {
+    std::vector<install_state::PendingFile> nonCoreFiles;
+    nonCoreFiles.reserve(pendingFiles.size());
+    for (const auto& pending : pendingFiles) {
+        if (!IsCoreRuntimeFile(utf8ToWide(pending.relative_path))) {
+            nonCoreFiles.push_back(pending);
+        }
+    }
+
+    std::vector<install_state::PendingFile> stagedCoreFiles;
+    stagedCoreFiles.reserve(sizeof(kCoreFileNames) / sizeof(kCoreFileNames[0]));
+    for (const wchar_t* name : kCoreFileNames) {
+        const std::wstring source = pinyin_paths::JoinPath(staging, name);
+        if (!FileExists(source)) continue;
+        const std::wstring target = pinyin_paths::JoinPath(installDirectory, name);
+        const bool alreadyRegistered =
+            registeredPendingPaths.find(Lower(name)) != registeredPendingPaths.end();
+        if (!CopyFileWithRebootFallback(source, target, pendingRoot, name, true,
+                                        alreadyRegistered, rebootRequired,
+                                        &stagedCoreFiles)) {
+            pendingFiles = std::move(nonCoreFiles);
+            pendingFiles.insert(pendingFiles.end(), stagedCoreFiles.begin(), stagedCoreFiles.end());
+            return false;
+        }
+    }
+
+    pendingFiles = std::move(nonCoreFiles);
+    pendingFiles.insert(pendingFiles.end(), stagedCoreFiles.begin(), stagedCoreFiles.end());
+    return true;
+}
+
+bool SavePendingInstallState(const std::wstring& installDirectory,
+                             install_state::State state,
+                             const std::vector<install_state::PendingFile>& pendingFiles,
+                             bool renameRegistered,
+                             const std::wstring& detail,
+                             std::wstring& error) {
+    install_state::Record record;
+    record.state = state;
+    record.version = pinyin_paths::Utf8FromWide(VersionString());
+    record.install_dir = pinyin_paths::Utf8FromWide(NormalizeDir(installDirectory));
+    record.rename_registered = renameRegistered;
+    record.detail = pinyin_paths::Utf8FromWide(detail);
+    record.pending_files = pendingFiles;
+    std::wstring stateError;
+    if (!install_state::Save(record, install_state::DefaultPath(), &stateError)) {
+        error = L"无法保存待重启安装状态";
+        if (!stateError.empty()) error += L"：\r\n" + stateError;
+        return false;
+    }
+    return true;
+}
+
 bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
                     bool createStartMenu, bool createDesktop,
                     const ProgressSink& sink, std::wstring& error,
@@ -305,21 +403,41 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     sink(3, L"正在检查安装环境...", L"管理员权限检查通过");
     std::wstring dataDetail;
     if (!PrepareProgramData(&dataDetail)) { error = dataDetail; return false; }
+    std::set<std::wstring> registeredPendingPaths;
+    install_state::Record previousInstallState;
+    if (install_state::Load(&previousInstallState, install_state::DefaultPath(), nullptr)) {
+        const bool previouslyPending =
+            previousInstallState.state == install_state::State::PendingReboot ||
+            previousInstallState.state == install_state::State::RepairRequired;
+        if (previouslyPending) {
+            const bool alreadyApplied =
+                previousInstallState.state == install_state::State::PendingReboot &&
+                !previousInstallState.pending_files.empty() &&
+                install_state::VerifyFiles(previousInstallState, nullptr);
+            if (alreadyApplied) {
+                install_state::Remove(install_state::DefaultPath(), nullptr);
+            } else if (previousInstallState.rename_registered) {
+                for (const auto& pending : previousInstallState.pending_files) {
+                    const std::wstring relative = utf8ToWide(pending.relative_path);
+                    if (!relative.empty()) registeredPendingPaths.insert(Lower(relative));
+                }
+            }
+        }
+    }
+
     const std::wstring registeredLocation = ReadRegistryString(
         HKEY_LOCAL_MACHINE, UninstallKeyPath(), L"InstallLocation");
     const std::wstring oldLocation = registeredLocation.empty()
         ? installDir : NormalizeDir(registeredLocation);
     MigrateLegacyData(oldLocation, L"");
 
-    sink(6, L"正在停止旧版后台服务...", L"停止旧版服务");
-    StopServiceBestEffort(oldLocation);
-
-    std::vector<std::wstring> lockedResources = {
-        pinyin_paths::JoinPath(installDir, L"PinyinIME.exe"),
-        pinyin_paths::JoinPath(installDir, L"PinyinIMEDictService.exe"),
-        pinyin_paths::JoinPath(installDir, L"PinyinIMETSF.dll"),
-        pinyin_paths::JoinPath(installDir, L"uninstaller.exe")
-    };
+    std::vector<std::wstring> lockedResources;
+    for (const wchar_t* name : kCoreFileNames) {
+        lockedResources.push_back(pinyin_paths::JoinPath(installDir, name));
+        if (_wcsicmp(oldLocation.c_str(), installDir.c_str()) != 0) {
+            lockedResources.push_back(pinyin_paths::JoinPath(oldLocation, name));
+        }
+    }
     RestartManagerSession restartManager;
     if (!restartManager.Open(lockedResources)) {
         error = L"无法检查文件占用，安装已停止";
@@ -332,10 +450,14 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         error = L"用户取消了安装";
         return false;
     }
-    if (resolution == RestartManagerSession::Resolution::Failed) {
+    if (resolution == RestartManagerSession::Resolution::Failed ||
+        resolution == RestartManagerSession::Resolution::RebootCleanup) {
         error = L"无法处理文件占用，安装已停止";
         return false;
     }
+    bool deferCoreFiles =
+        resolution == RestartManagerSession::Resolution::ContinueWithPendingReboot ||
+        !registeredPendingPaths.empty();
 
     PayloadReader payload;
     if (!payload.Open(SelfPath(), error) || !payload.HasRequiredFiles()) {
@@ -360,18 +482,77 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         CleanupStaging(staging);
         return false;
     }
-    const std::wstring pendingRoot = pinyin_paths::JoinPath(installDir, L".pending");
+
+    // A deferred install leaves every running process and the old service alone.
+    // Only the explicit "close programs and retry" path stops the service here.
+    if (!deferCoreFiles) {
+        sink(38, L"正在停止旧版后台服务...", L"停止旧版服务");
+        StopServiceBestEffort(oldLocation);
+        if (!CoreFilesReplaceableNow(installDir)) {
+            // Restart Manager can miss a short-lived or custom host. Fall back to
+            // the non-disruptive path rather than attempting a mixed copy.
+            deferCoreFiles = true;
+            sink(38, L"核心组件仍被占用，将改为重启后生效",
+                 L"保留所有正在运行的程序");
+        }
+    }
+
+    const std::wstring pendingRoot = pinyin_paths::JoinPath(installDir,
+        L".pending\\" + std::wstring(VersionString()));
+    std::vector<install_state::PendingFile> pendingFiles;
     if (!CopyStagingTree(staging, installDir, pendingRoot, sink, 38, 70,
-                         rebootRequired, error)) {
+                         deferCoreFiles, registeredPendingPaths,
+                         rebootRequired, pendingFiles, error)) {
+        if (rebootRequired || !pendingFiles.empty()) {
+            std::wstring stateError;
+            if (!SavePendingInstallState(installDir, install_state::State::RepairRequired,
+                    pendingFiles, true, error, stateError) && !stateError.empty()) {
+                error += L"\r\n\r\n" + stateError;
+            }
+        }
         CleanupStaging(staging);
         return false;
     }
-    CleanupStaging(staging);
+
+    if (!deferCoreFiles && HasPendingCoreFile(pendingFiles)) {
+        if (!StageCoreGroupForReboot(staging, installDir, pendingRoot,
+                                     registeredPendingPaths, rebootRequired, pendingFiles)) {
+            error = L"核心组件在复制期间变为占用状态，且无法整组暂存，安装已停止";
+            if (!pendingFiles.empty()) {
+                std::wstring stateError;
+                SavePendingInstallState(installDir, install_state::State::RepairRequired,
+                                        pendingFiles, true, error, stateError);
+            }
+            CleanupStaging(staging);
+            return false;
+        }
+    }
+
+    if (rebootRequired) {
+        std::wstring stateError;
+        if (!SavePendingInstallState(installDir, install_state::State::PendingReboot,
+                pendingFiles, true, L"安装文件已暂存，等待重启完成替换", stateError)) {
+            CleanupStaging(staging);
+            error = stateError;
+            return false;
+        }
+    }
 
     const std::wstring appExe = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
-    if (!FileExists(appExe)) {
-        error = L"安装后缺少 PinyinIME.exe";
+    auto failInstall = [&](const std::wstring& detail) {
+        std::wstring failure = detail;
+        if (rebootRequired || !pendingFiles.empty()) {
+            std::wstring ignored;
+            SavePendingInstallState(installDir, install_state::State::RepairRequired,
+                                    pendingFiles, true, failure, ignored);
+        }
+        CleanupStaging(staging);
+        error = std::move(failure);
         return false;
+    };
+
+    if (!FileExists(appExe)) {
+        return failInstall(L"安装后缺少 PinyinIME.exe");
     }
 
     if (createStartMenu || createDesktop) {
@@ -382,47 +563,57 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         std::wstring shortcutError;
         if (!CreateApplicationShortcuts(installDir, createStartMenu, createDesktop,
                                         &shortcutError)) {
-            error = L"无法创建快捷方式";
-            if (!shortcutError.empty()) error += L"\r\n\r\n" + shortcutError;
-            return false;
+            std::wstring message = L"无法创建快捷方式";
+            if (!shortcutError.empty()) message += L"\r\n\r\n" + shortcutError;
+            return failInstall(message);
         }
     }
 
-    sink(72, L"正在编译词库...", L"dict_compiler.exe");
-    ProcessRunResult compile = RunHiddenAndWait(appExe,
-        L"--maintenance-compile-dict --install-dir \"" + installDir + L"\"",
-        installDir, 11 * 60 * 1000);
-    if (!compile.started || compile.timedOut || compile.exitCode != 0) {
-        error = compile.timedOut ? L"词库编译超时" : L"词库编译失败";
-        const std::wstring log = ReadFileTailUtf8(pinyin_paths::JoinPath(
-            pinyin_paths::GetPinyinLogsDirectoryW(), L"maintenance.log"));
-        if (!log.empty()) error += L"\r\n\r\n" + log;
-        return false;
+    sink(72, L"正在准备词库...", L"dict_compiler.exe");
+    if (deferCoreFiles) {
+        // The old service may still have dict.bin mapped. The new service rebuilds
+        // it after reboot as part of the verified pending-install finalization.
+        sink(72, L"词库将在重启后自动重建", L"等待新版服务启动");
+    } else {
+        const ProcessRunResult compile = RunHiddenAndWait(appExe,
+            L"--maintenance-compile-dict --install-dir \"" + installDir + L"\"",
+            installDir, 11 * 60 * 1000);
+        if (!compile.started || compile.timedOut || compile.exitCode != 0) {
+            std::wstring message = compile.timedOut ? L"词库编译超时" : L"词库编译失败";
+            const std::wstring log = ReadFileTailUtf8(pinyin_paths::JoinPath(
+                pinyin_paths::GetPinyinLogsDirectoryW(), L"maintenance.log"));
+            if (!log.empty()) message += L"\r\n\r\n" + log;
+            return failInstall(message);
+        }
     }
+    CleanupStaging(staging);
 
-    sink(85, L"正在注册输入法...", L"COM / TSF / 开机启动 / 后台服务");
-    ProcessRunResult registrationResult = RunHiddenAndWait(appExe,
-        L"--maintenance-register --install-dir \"" + installDir + L"\"",
-        installDir, 3 * 60 * 1000);
-    registrationWarning = !registrationResult.started || registrationResult.timedOut ||
-        registrationResult.exitCode != 0;
-    if (registrationWarning && !rebootRequired) {
-        error = L"输入法注册或后台服务启动失败";
-        error += L"（退出码 " + std::to_wstring(registrationResult.exitCode) + L"）";
-        const std::wstring log = ReadFileTailUtf8(pinyin_paths::JoinPath(
-            pinyin_paths::GetPinyinLogsDirectoryW(), L"maintenance.log"));
-        const std::wstring serviceLog = ReadFileTailUtf8(pinyin_paths::JoinPath(
-            pinyin_paths::GetPinyinLogsDirectoryW(), L"service.log"));
-        if (!log.empty()) error += L"\r\n\r\n" + log;
-        if (!serviceLog.empty()) error += L"\r\n\r\n" + serviceLog;
-        return false;
+    if (!deferCoreFiles) {
+        sink(85, L"正在注册输入法...", L"COM / TSF / 开机启动 / 后台服务");
+        const ProcessRunResult registrationResult = RunHiddenAndWait(appExe,
+            L"--maintenance-register --install-dir \"" + installDir + L"\"",
+            installDir, 3 * 60 * 1000);
+        registrationWarning = !registrationResult.started || registrationResult.timedOut ||
+            registrationResult.exitCode != 0;
+        if (registrationWarning && !rebootRequired) {
+            std::wstring message = L"输入法注册或后台服务启动失败";
+            message += L"（退出码 " + std::to_wstring(registrationResult.exitCode) + L"）";
+            const std::wstring log = ReadFileTailUtf8(pinyin_paths::JoinPath(
+                pinyin_paths::GetPinyinLogsDirectoryW(), L"maintenance.log"));
+            const std::wstring serviceLog = ReadFileTailUtf8(pinyin_paths::JoinPath(
+                pinyin_paths::GetPinyinLogsDirectoryW(), L"service.log"));
+            if (!log.empty()) message += L"\r\n\r\n" + log;
+            if (!serviceLog.empty()) message += L"\r\n\r\n" + serviceLog;
+            return failInstall(message);
+        }
+    } else {
+        registrationWarning = false;
     }
 
     sink(95, L"正在写入卸载信息...", L"HKLM\\...\\Uninstall\\PinyinIME");
     const std::wstring uninstaller = pinyin_paths::JoinPath(installDir, L"uninstaller.exe");
     if (!WriteUninstallEntry(installDir, uninstaller)) {
-        error = L"无法写入卸载注册表项";
-        return false;
+        return failInstall(L"无法写入卸载注册表项");
     }
 
     if (!registeredLocation.empty() && _wcsicmp(oldLocation.c_str(), installDir.c_str()) != 0 &&
@@ -430,6 +621,23 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         bool oldRebootRequired = false;
         DeleteTreeWithRebootFallback(oldLocation, oldRebootRequired);
         rebootRequired = rebootRequired || oldRebootRequired;
+    }
+
+    if (rebootRequired) {
+        std::wstring stateError;
+        if (!SavePendingInstallState(installDir, install_state::State::PendingReboot,
+                pendingFiles, true,
+                L"安装已完成，等待重启替换正在使用的组件", stateError)) {
+            error = stateError;
+            return false;
+        }
+    } else {
+        std::wstring stateError;
+        if (!install_state::Remove(install_state::DefaultPath(), &stateError)) {
+            error = L"无法清除旧的安装状态";
+            if (!stateError.empty()) error += L"：\r\n" + stateError;
+            return false;
+        }
     }
 
     restartManager.RestartApplications();
@@ -503,8 +711,9 @@ DWORD WINAPI InstallThread(LPVOID parameter) {
     if (success) {
         if (reboot) {
             state->finishMessage =
-                L"部分文件被系统占用，无需手动处理。\r\n\r\n"
-                L"重启 Windows 后将自动完成安装或升级。";
+                L"极简拼音输入法已完成安装，但部分正在使用的组件尚未更新。\r\n\r\n"
+                L"需要重启 Windows。重启后，新版本输入法才能完整生效。\r\n\r\n"
+                L"如果选择稍后重启，请在方便时保存工作并重启计算机。";
         } else if (registrationWarning) {
             state->finishMessage =
                 L"文件安装与卸载信息已写入，但组件注册未完全成功。\r\n"
@@ -518,6 +727,50 @@ DWORD WINAPI InstallThread(LPVOID parameter) {
     LeaveCriticalSection(&state->lock);
     PostMessageW(state->hwnd, WM_APP_DONE, 0, 0);
     return 0;
+}
+
+bool EnableShutdownPrivilege(std::wstring& error) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        error = L"无法获取关机权限: " + FormatError(GetLastError());
+        return false;
+    }
+
+    TOKEN_PRIVILEGES privileges = {};
+    privileges.PrivilegeCount = 1;
+    privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    const BOOL found = LookupPrivilegeValueW(
+        nullptr, SE_SHUTDOWN_NAME, &privileges.Privileges[0].Luid);
+    BOOL adjusted = FALSE;
+    if (found) {
+        SetLastError(ERROR_SUCCESS);
+        adjusted = AdjustTokenPrivileges(token, FALSE, &privileges, 0, nullptr, nullptr);
+    }
+    const DWORD adjustError = GetLastError();
+    CloseHandle(token);
+    if (!found || !adjusted || adjustError == ERROR_NOT_ALL_ASSIGNED) {
+        error = L"无法启用系统重启权限: " + FormatError(adjustError);
+        return false;
+    }
+    return true;
+}
+
+bool RestartWindows(HWND owner) {
+    std::wstring error;
+    if (!EnableShutdownPrivilege(error)) {
+        MessageBoxW(owner, error.c_str(), L"无法立即重启", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    if (!ExitWindowsEx(EWX_REBOOT,
+            SHTDN_REASON_MAJOR_SOFTWARE | SHTDN_REASON_MINOR_INSTALLATION |
+            SHTDN_REASON_FLAG_PLANNED)) {
+        const std::wstring message = L"Windows 未能开始重启。请保存工作后手动重启计算机。\r\n\r\n" +
+            FormatError(GetLastError());
+        MessageBoxW(owner, message.c_str(), L"无法立即重启", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    return true;
 }
 
 std::wstring GetDialogText(HWND dialog, int id) {
@@ -640,12 +893,44 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
                 (L"已安装版本 " + version + L"，将执行覆盖升级").c_str());
             SetDlgItemTextW(dialog, IDC_WELCOME_TITLE, L"覆盖升级极简拼音输入法");
         }
+
+        install_state::Record pendingRecord;
+        std::wstring stateError;
+        if (install_state::Load(&pendingRecord, install_state::DefaultPath(), &stateError)) {
+            if (pendingRecord.state == install_state::State::RebootCompleted) {
+                install_state::Remove(install_state::DefaultPath(), nullptr);
+            } else if (pendingRecord.state == install_state::State::PendingReboot) {
+                SetDlgItemTextW(dialog, IDC_HEADER_SUBTITLE,
+                    L"上次覆盖安装仍在等待重启完成");
+                SetDlgItemTextW(dialog, IDC_WELCOME_TITLE,
+                    L"继续完成上次安装");
+                SetDlgItemTextW(dialog, IDC_MODE_HINT,
+                    L"部分正在使用的组件尚未更新。请重启 Windows，或重新运行安装程序进行修复。");
+            } else if (pendingRecord.state == install_state::State::RepairRequired) {
+                SetDlgItemTextW(dialog, IDC_HEADER_SUBTITLE,
+                    L"上次安装需要修复");
+                SetDlgItemTextW(dialog, IDC_WELCOME_TITLE,
+                    L"修复极简拼音输入法安装");
+                SetDlgItemTextW(dialog, IDC_MODE_HINT,
+                    L"上次安装未能完整生效。重新运行本安装程序可修复组件，并保留用户词库与设置。");
+            }
+        }
+
         installer_theme::MakeFrameless(dialog);
         installer_theme::Apply(dialog);
         LayoutDialog(dialog);
         CenterDialog(dialog);
         SetForegroundWindow(dialog);
         SetFocus(dialog);
+        if (state->previewFinishReboot) {
+            state->success = true;
+            state->rebootRequired = true;
+            state->finishMessage =
+                L"极简拼音输入法已完成安装，但部分正在使用的组件尚未更新。\r\n\r\n"
+                L"需要重启 Windows。重启后，新版本输入法才能完整生效。\r\n\r\n"
+                L"如果选择稍后重启，请在方便时保存工作并重启计算机。";
+            PostMessageW(dialog, WM_APP_DONE, 0, 0);
+        }
         return TRUE;
     }
     if (!state) return FALSE;
@@ -719,6 +1004,10 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
             installer_theme::ToggleCheck(dialog, LOWORD(wParam));
             return TRUE;
         case IDC_CLOSE_BUTTON:
+            if (g_page == Page::Finish) {
+                EndDialog(dialog, 1);
+                return TRUE;
+            }
             RequestCancel(dialog, state);
             return TRUE;
         case IDC_BROWSE: {
@@ -767,6 +1056,10 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
                     PostMessageW(dialog, WM_APP_DONE, 0, 0);
                 }
             } else if (g_page == Page::Finish) {
+                if (state->rebootRequired) {
+                    if (RestartWindows(dialog)) EndDialog(dialog, 1);
+                    return TRUE;
+                }
                 if (installer_theme::GetCheckState(dialog, IDC_LAUNCH_SETTINGS))
                     LaunchSettings(state->installDir);
                 EndDialog(dialog, 1);
@@ -776,6 +1069,10 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
             return TRUE;
         case IDC_CANCEL_BUTTON:
         case IDCANCEL:
+            if (g_page == Page::Finish) {
+                EndDialog(dialog, 1);
+                return TRUE;
+            }
             RequestCancel(dialog, state);
             return TRUE;
         }
@@ -803,9 +1100,17 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
             SetDlgItemTextW(dialog, IDC_FINISH_MESSAGE, finish.c_str());
             installer_theme::SetCheckState(dialog, IDC_LAUNCH_SETTINGS, !(reboot || warning));
             EnableWindow(GetDlgItem(dialog, IDC_LAUNCH_SETTINGS), reboot || warning ? FALSE : TRUE);
-            SetDlgItemTextW(dialog, IDC_PRIMARY_BUTTON, L"完成");
+            if (reboot) {
+                SetDlgItemTextW(dialog, IDC_PRIMARY_BUTTON, L"立即重启计算机");
+                SetDlgItemTextW(dialog, IDC_CANCEL_BUTTON, L"稍后重启");
+                ShowWindow(GetDlgItem(dialog, IDC_CANCEL_BUTTON), SW_SHOW);
+                EnableWindow(GetDlgItem(dialog, IDC_CANCEL_BUTTON), TRUE);
+            } else {
+                SetDlgItemTextW(dialog, IDC_PRIMARY_BUTTON, L"完成");
+                SetDlgItemTextW(dialog, IDC_CANCEL_BUTTON, L"取消");
+                ShowWindow(GetDlgItem(dialog, IDC_CANCEL_BUTTON), SW_HIDE);
+            }
             EnableWindow(GetDlgItem(dialog, IDC_PRIMARY_BUTTON), TRUE);
-            ShowWindow(GetDlgItem(dialog, IDC_CANCEL_BUTTON), SW_HIDE);
             SetFocus(GetDlgItem(dialog, IDC_PRIMARY_BUTTON));
         } else {
             g_page = Page::Error;
@@ -821,6 +1126,10 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
     }
 
     case WM_CLOSE:
+        if (g_page == Page::Finish) {
+            EndDialog(dialog, 1);
+            return TRUE;
+        }
         RequestCancel(dialog, state);
         return TRUE;
     }
@@ -859,6 +1168,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
     UiState state;
     InitializeCriticalSection(&state.lock);
     state.instance = instance;
+    state.previewFinishReboot = HasArgument(commandLine, L"--ui-preview-finish-reboot");
     g_page = Page::Welcome;
     INT_PTR result = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_INSTALLER), nullptr,
         InstallerDialogProc, (LPARAM)&state);

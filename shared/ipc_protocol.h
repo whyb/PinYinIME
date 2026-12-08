@@ -120,6 +120,7 @@ enum IpcStatus : uint32_t {
 enum IpcQueryMode : uint32_t {
     IPC_QUERY_MODE_LOOKUP  = 0,
     IPC_QUERY_MODE_COMPOSE = 1,
+    IPC_QUERY_MODE_EXACT   = 2,
 };
 
 // ── Error codes (written to IpcHeader::error_code when status==ERROR) ───

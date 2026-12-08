@@ -48,6 +48,7 @@ public static class InstallerUiTestNative {
 "@
 $installerProcess = $null
 $uninstallerProcess = $null
+$rebootPreviewProcess = $null
 try {
     $installerProcess = Start-Process -FilePath (Join-Path $preview 'installer_ui_preview.exe') -PassThru
     $installer = Wait-MainWindow $installerProcess
@@ -83,6 +84,23 @@ try {
 
     Stop-Process -Id $installerProcess.Id -Force
     $installerProcess = $null
+
+    $rebootPreviewProcess = Start-Process -FilePath (Join-Path $preview 'installer_ui_preview.exe') `
+        -ArgumentList '--ui-preview-finish-reboot' -PassThru
+    $finishInstaller = Wait-MainWindow $rebootPreviewProcess
+    Start-Sleep -Milliseconds 250
+    $finishTitle = [InstallerUiTestNative]::GetDlgItem($finishInstaller, 1301)
+    $finishMessage = [InstallerUiTestNative]::GetDlgItem($finishInstaller, 1302)
+    $finishPrimary = [InstallerUiTestNative]::GetDlgItem($finishInstaller, 1400)
+    $finishLater = [InstallerUiTestNative]::GetDlgItem($finishInstaller, 1401)
+    Assert-Test (([InstallerUiTestNative]::WindowText($finishTitle)).Contains('需要重启')) 'Reboot finish title'
+    Assert-Test (([InstallerUiTestNative]::WindowText($finishMessage)).Contains('部分正在使用的组件尚未更新')) 'Reboot finish explains pending components'
+    Assert-Test (([InstallerUiTestNative]::WindowText($finishPrimary)) -eq '立即重启计算机') 'Reboot finish primary action'
+    Assert-Test (([InstallerUiTestNative]::WindowText($finishLater)) -eq '稍后重启') 'Reboot finish secondary action'
+    Assert-Test ([InstallerUiTestNative]::IsWindowVisible($finishPrimary)) 'Reboot now is visible'
+    Assert-Test ([InstallerUiTestNative]::IsWindowVisible($finishLater)) 'Reboot later is visible'
+    Stop-Process -Id $rebootPreviewProcess.Id -Force
+    $rebootPreviewProcess = $null
 
     $uninstallerProcess = Start-Process -FilePath (Join-Path $preview 'uninstaller_ui_preview.exe') -PassThru
     $uninstaller = Wait-MainWindow $uninstallerProcess
@@ -133,8 +151,23 @@ try {
     $start = $source.IndexOf('TASKDIALOG_BUTTON installButtons[]')
     $end = $source.IndexOf('TASKDIALOG_BUTTON uninstallButtons[]')
     $installButtons = $source.Substring($start, $end - $start)
-    Assert-Test ($installButtons.Contains('重试') -and $installButtons.Contains('强制结束')) 'Installer occupancy dialog has retry and force-end'
+    Assert-Test ($installButtons.Contains('继续安装，重启后生效')) 'Installer occupancy dialog has deferred install action'
+    Assert-Test ($installButtons.Contains('关闭程序并重试')) 'Installer occupancy dialog has graceful close and retry action'
+    Assert-Test (-not $installButtons.Contains('强制结束')) 'Installer occupancy dialog has no force-end action'
     Assert-Test (-not $installButtons.Contains('忽略')) 'Installer occupancy dialog does not expose ignore'
+    Assert-Test ($source.Contains('config.nDefaultButton = uninstallMode ? 1001 : 1004')) 'Deferred install is the default occupancy action'
+
+    $installerSource = [IO.File]::ReadAllText((Join-Path $repo 'installer\installer.cpp'), [Text.Encoding]::UTF8)
+    Assert-Test ($installerSource.Contains('立即重启计算机') -and $installerSource.Contains('稍后重启')) 'Installer exposes reboot-now and reboot-later actions'
+    Assert-Test ($installerSource.Contains('ExitWindowsEx')) 'Installer implements immediate Windows restart'
+    Assert-Test ($installerSource.Contains('CoreFilesReplaceableNow') -and $installerSource.Contains('StageCoreGroupForReboot')) 'Installer protects the complete core runtime group'
+    Assert-Test ($installerSource.Contains('install_state::State::PendingReboot')) 'Installer persists pending-reboot state'
+    Assert-Test (Test-Path (Join-Path $repo 'shared\install_state.h')) 'Persistent install state header exists'
+    $stateSource = [IO.File]::ReadAllText((Join-Path $repo 'shared\install_state.h'), [Text.Encoding]::UTF8)
+    Assert-Test ($stateSource.Contains('PendingReboot') -and $stateSource.Contains('RepairRequired')) 'Persistent install state includes pending and repair states'
+    Assert-Test ($stateSource.Contains('install-state.ini')) 'Persistent install state uses dedicated ProgramData file'
+    $serviceSource = [IO.File]::ReadAllText((Join-Path $repo 'service\dict_service.cpp'), [Text.Encoding]::UTF8)
+    Assert-Test ($serviceSource.Contains('VerifyPendingInstallAfterServiceReady')) 'Dictionary service verifies pending install after reboot'
 
     Assert-Test (Test-Path $setup) 'Packaged setup exists'
     $bytes = [IO.File]::ReadAllBytes($setup)
@@ -161,4 +194,5 @@ try {
 finally {
     if ($installerProcess -and -not $installerProcess.HasExited) { Stop-Process -Id $installerProcess.Id -Force }
     if ($uninstallerProcess -and -not $uninstallerProcess.HasExited) { Stop-Process -Id $uninstallerProcess.Id -Force }
+    if ($rebootPreviewProcess -and -not $rebootPreviewProcess.HasExited) { Stop-Process -Id $rebootPreviewProcess.Id -Force }
 }

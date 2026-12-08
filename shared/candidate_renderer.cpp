@@ -137,8 +137,8 @@ CandidateRenderLayout MeasureCandidateWindow(HDC hdc,
     layout.vertical = settings.verticalLayout;
 
     Graphics measureGraphics(hdc);
-    measureGraphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-    measureGraphics.SetPixelOffsetMode(PixelOffsetModeHalf);
+    measureGraphics.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    measureGraphics.SetPixelOffsetMode(PixelOffsetModeNone);
     Font font(settings.fontName.c_str(), static_cast<REAL>(S(settings.fontSize, dpi)),
               FontStyleRegular, UnitPixel);
     const REAL fontHeight = font.GetHeight(&measureGraphics);
@@ -342,7 +342,8 @@ void DrawCandidateWindow(Graphics& graphics,
 
     graphics.SetSmoothingMode(SmoothingModeAntiAlias);
     graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
-    graphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    graphics.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    graphics.SetPixelOffsetMode(PixelOffsetModeNone);
 
     RECT frame{};
     OffsetRectTo(frame, layout.frame, origin);
@@ -394,7 +395,8 @@ void DrawCandidateWindow(Graphics& graphics,
         DrawTextAt(graphics, font, index, textX, static_cast<REAL>(itemRect.top),
                    indexWidth + S(2, dpi), itemHeight,
                    item.selected ? selectionText : settings.indexColor);
-        const REAL candidateWidth = static_cast<REAL>(std::max<int>(1, static_cast<int>(itemRect.right - itemRect.left)));
+        const REAL candidateWidth = static_cast<REAL>(std::max<int>(
+            1, static_cast<int>(itemRect.right - (textX + indexWidth) - S(7, dpi))));
         DrawTextAt(graphics, font, candidate, textX + indexWidth,
                    static_cast<REAL>(itemRect.top), candidateWidth, itemHeight,
                    item.selected ? selectionText : settings.textColor);

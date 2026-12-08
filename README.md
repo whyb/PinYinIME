@@ -105,6 +105,7 @@ cmake --build build --config Release --target package_installer
 
 技术选型：安装器采用自研原生 Win32 bootstrapper，而不是 Inno Setup、WiX 或 NSIS。原因是项目需要精确产出 `installer.exe` / `uninstaller.exe`、复用现有 C++ 注册代码、保持单 EXE 自包含、自定义现代页面，并直接控制 Restart Manager 与 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`；同时该方案只依赖 Windows SDK/CMake，天然适合 GitHub Actions。
 
+覆盖安装检测到文件被占用时，默认提供“继续安装，重启后生效”，不会强制结束进程；“关闭程序并重试”使用 Restart Manager 温和关闭并重新打开应用。延迟安装会把 EXE/DLL/服务等核心组件作为一组暂存，将状态记录到 `%ProgramData%\PinyinIME\install-state.ini`，重启后由 SYSTEM 词库服务校验文件指纹、重建词库并清除待重启状态。
 
 所有产物均静态链接 CRT (`/MT`)，无需安装任何运行时。
 
@@ -122,9 +123,10 @@ cmake --build build --config Release --target package_installer
 ### 安装
 1. 运行 `PinyinIME-Setup-vX.Y.Z.exe`，安装器会自动请求 UAC 管理员权限
 2. 检查或自定义安装目录；已有安装会自动进入覆盖升级流程
-3. 安装器会显示真实复制进度，并自动编译词库、注册 COM/TSF、创建全用户启动任务、启动后台服务
-4. 完成后可勾选“启动设置程序”
-5. 使用 **Win+Space** 切换到 PinyinIME
+3. 安装器会显示真实复制进度，并自动编译词库、注册 COM/TSF、创建全用户启动任务、启动后台服务；若核心组件被占用，可选择重启后生效
+4. 若提示需要重启，可选择“立即重启计算机”或“稍后重启”；稍后重启时安装状态会被保留，并在下次运行安装器或 SYSTEM 服务启动后继续校验
+5. 完成后可勾选“启动设置程序”
+6. 使用 **Win+Space** 切换到 PinyinIME
 
 ### 卸载
 - 设置页底部的“卸载此输入法”会先二次确认，再启动安装目录中的 `uninstaller.exe`。
