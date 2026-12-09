@@ -238,6 +238,40 @@ std::wstring SelfPath() {
     }
 }
 
+// Restores the previous dictionary service if an upgrade stops it but cannot
+// finish replacing the core files. A successful install releases the guard
+// because maintenance-register starts the new service itself.
+class DictionaryServiceRestartGuard {
+public:
+    DictionaryServiceRestartGuard(bool wasRunning,
+                                  std::vector<std::wstring> directories)
+        : wasRunning_(wasRunning), directories_(std::move(directories)) {}
+
+    ~DictionaryServiceRestartGuard() {
+        if (!wasRunning_ || released_) return;
+        RestartNow();
+    }
+
+    void Release() { released_ = true; }
+
+    void RestartNow() {
+        if (!wasRunning_) return;
+        for (const auto& directory : directories_) {
+            if (!FileExists(pinyin_paths::JoinPath(
+                    directory, L"PinyinIMEDictService.exe"))) {
+                continue;
+            }
+            StartDictionaryServiceBestEffort(directory);
+            if (IsDictionaryServiceRunning()) return;
+        }
+    }
+
+private:
+    bool wasRunning_ = false;
+    bool released_ = false;
+    std::vector<std::wstring> directories_;
+};
+
 std::wstring TempStagingDirectory() {
     wchar_t temp[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, temp);
@@ -446,14 +480,48 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
             lockedResources.push_back(pinyin_paths::JoinPath(oldLocation, name));
         }
     }
+
+    // Follow the uninstaller shutdown path before checking file occupancy. The
+    // dictionary service must release its executable/dictionary handles first;
+    // otherwise every upgrade would be classified as requiring a reboot.
+    EnableDebugPrivilegeBestEffort();
+    const bool dictionaryServiceWasRunning = IsDictionaryServiceRunning();
+    const DWORD runningServiceId = FindServiceProcessId();
+    std::vector<std::wstring> serviceDirectories = { installDir };
+    if (_wcsicmp(oldLocation.c_str(), installDir.c_str()) != 0) {
+        serviceDirectories.push_back(oldLocation);
+    }
+    std::wstring serviceDirectory = PreferDirectoryForProcess(
+        runningServiceId, serviceDirectories);
+    if (serviceDirectory.empty()) {
+        for (const auto& directory : serviceDirectories) {
+            if (FileExists(pinyin_paths::JoinPath(
+                    directory, L"PinyinIMEDictService.exe"))) {
+                serviceDirectory = directory;
+                break;
+            }
+        }
+    }
+    std::vector<std::wstring> restartDirectories;
+    if (!serviceDirectory.empty()) restartDirectories.push_back(serviceDirectory);
+    DictionaryServiceRestartGuard serviceRestart(
+        dictionaryServiceWasRunning, restartDirectories);
+    sink(8, L"正在停止旧版后台服务...", L"停止 PinyinIMEDictService.exe");
+    if (!serviceDirectory.empty()) StopServiceBestEffort(serviceDirectory);
+
     RestartManagerSession restartManager;
     if (!restartManager.Open(lockedResources)) {
         error = L"无法检查文件占用，安装已停止";
         return false;
     }
     sink(9, L"正在检查文件占用...", L"调用 Restart Manager");
+    RestartManagerSession::AutoCloseOptions autoClose;
+    autoClose.directories.push_back(installDir);
+    if (_wcsicmp(oldLocation.c_str(), installDir.c_str()) != 0) {
+        autoClose.directories.push_back(oldLocation);
+    }
     const RestartManagerSession::Resolution resolution =
-        restartManager.Resolve(owner, L"安装", false);
+        restartManager.Resolve(owner, L"安装", false, &autoClose);
     if (resolution == RestartManagerSession::Resolution::Cancelled) {
         error = L"用户取消了安装";
         return false;
@@ -491,11 +559,9 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         return false;
     }
 
-    // A deferred install leaves every running process and the old service alone.
-    // Only the explicit "close programs and retry" path stops the service here.
+    // The dictionary service was stopped before the occupancy check. Do not
+    // restart it until the new files are in place and registration runs.
     if (!deferCoreFiles) {
-        sink(38, L"正在停止旧版后台服务...", L"停止旧版服务");
-        StopServiceBestEffort(oldLocation);
         if (!CoreFilesReplaceableNow(installDir)) {
             // Restart Manager can miss a short-lived or custom host. Fall back to
             // the non-disruptive path rather than attempting a mixed copy.
@@ -544,6 +610,14 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
             error = stateError;
             return false;
         }
+    }
+
+    // A deferred upgrade keeps the previous binaries, so put the old service back
+    // to work instead of leaving the input method without a backend. When the new
+    // core files are actually in place, registration starts the new service later.
+    if (deferCoreFiles) {
+        serviceRestart.RestartNow();
+        serviceRestart.Release();
     }
 
     const std::wstring appExe = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
@@ -648,6 +722,7 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         }
     }
 
+    serviceRestart.Release();
     restartManager.RestartApplications();
     sink(100, L"安装完成", rebootRequired ? L"部分文件将在重启后替换" : L"安装成功");
     return true;

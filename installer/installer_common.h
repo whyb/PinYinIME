@@ -50,6 +50,11 @@ inline std::wstring FileName(const std::wstring& path) {
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
 }
 
+inline std::wstring ParentDirectory(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+}
+
 inline bool FileExists(const std::wstring& path) {
     DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
@@ -578,19 +583,75 @@ inline std::wstring ReadFileTailUtf8(const std::wstring& path, size_t maxBytes =
     return utf8ToWide(utf8);
 }
 
-inline void StopServiceBestEffort(const std::wstring& installDirectory) {
-    const std::wstring pinyinExe = pinyin_paths::JoinPath(installDirectory, L"PinyinIME.exe");
-    if (FileExists(pinyinExe)) {
-        RunHiddenAndWait(pinyinExe, L"--maintenance-stop-service --install-dir \"" +
-            NormalizeDir(installDirectory) + L"\"", NormalizeDir(installDirectory), 12000);
-    }
+inline void SignalServiceStopEvent() {
     HANDLE stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Global\\PinyinIME_EvtStop");
     if (!stop) stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\PinyinIME_EvtStop");
     if (stop) {
         SetEvent(stop);
         CloseHandle(stop);
     }
+}
+
+// Mirrors the uninstaller service shutdown: ask PinyinIME.exe to run the
+// normal maintenance stop, then signal the stop event directly as a fallback.
+inline void StopServiceBestEffort(const std::wstring& installDirectory) {
+    const std::wstring dir = NormalizeDir(installDirectory);
+    const std::wstring pinyinExe = pinyin_paths::JoinPath(dir, L"PinyinIME.exe");
+    if (FileExists(pinyinExe)) {
+        RunHiddenAndWait(pinyinExe, L"--maintenance-stop-service --install-dir \"" +
+            dir + L"\"", dir, 12000);
+    }
+    SignalServiceStopEvent();
     Sleep(800);
+}
+
+inline bool StartHiddenProcess(const std::wstring& executable,
+                               const std::wstring& arguments,
+                               const std::wstring& workingDirectory) {
+    if (!FileExists(executable)) return false;
+    std::wstring command = L"\"" + executable + L"\"";
+    if (!arguments.empty()) {
+        command += L" ";
+        command += arguments;
+    }
+    std::vector<wchar_t> buffer(command.begin(), command.end());
+    buffer.push_back(L'\0');
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    const BOOL started = CreateProcessW(executable.c_str(), buffer.data(), nullptr, nullptr,
+        FALSE, CREATE_NO_WINDOW, nullptr,
+        workingDirectory.empty() ? nullptr : workingDirectory.c_str(), &si, &pi);
+    if (!started) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+inline void ResetServiceStopEvent() {
+    HANDLE stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Global\\PinyinIME_EvtStop");
+    if (!stop) stop = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\PinyinIME_EvtStop");
+    if (stop) {
+        ResetEvent(stop);
+        CloseHandle(stop);
+    }
+}
+
+inline void StartDictionaryServiceBestEffort(const std::wstring& installDirectory) {
+    const std::wstring dir = NormalizeDir(installDirectory);
+    if (dir.empty()) return;
+    HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE,
+        L"Global\\PinyinIME_DictService_SingleInstance");
+    if (mutex) {
+        CloseHandle(mutex);
+        return;
+    }
+    // The service resets this event during Start(), but clearing it here avoids
+    // a race between a freshly started service and the previous stop signal.
+    ResetServiceStopEvent();
+    StartHiddenProcess(pinyin_paths::JoinPath(dir, L"PinyinIMEDictService.exe"),
+                       L"", dir);
 }
 
 inline std::wstring TrimProcessText(std::wstring value) {
@@ -645,7 +706,7 @@ inline ProcessIdentityState QueryProcessIdentity(DWORD processId,
                                  : ProcessIdentityState::Alive;
 }
 
-inline std::wstring ExecutableNameForProcess(DWORD processId) {
+inline std::wstring ExecutablePathForProcess(DWORD processId) {
     if (processId == 0) return {};
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
     if (!process) return {};
@@ -653,10 +714,61 @@ inline std::wstring ExecutableNameForProcess(DWORD processId) {
     DWORD length = static_cast<DWORD>(path.size());
     std::wstring result;
     if (QueryFullProcessImageNameW(process, 0, path.data(), &length)) {
-        result = FileName(std::wstring(path.data(), length));
+        result.assign(path.data(), length);
     }
     CloseHandle(process);
     return result;
+}
+
+inline std::wstring ExecutableNameForProcess(DWORD processId) {
+    return FileName(ExecutablePathForProcess(processId));
+}
+
+inline bool IsPathSameOrWithinDirectory(const std::wstring& path,
+                                        const std::wstring& directory) {
+    if (path.empty() || directory.empty()) return false;
+    const std::wstring normalizedPath = Lower(NormalizeDir(path));
+    const std::wstring normalizedDirectory = Lower(NormalizeDir(directory));
+    if (normalizedPath.size() <= normalizedDirectory.size()) return false;
+    if (normalizedPath.compare(0, normalizedDirectory.size(),
+                               normalizedDirectory) != 0) {
+        return false;
+    }
+    const wchar_t next = normalizedPath[normalizedDirectory.size()];
+    return next == L'\\' || next == L'/';
+}
+
+inline bool IsOwnImeExecutableName(const std::wstring& name) {
+    return _wcsicmp(name.c_str(), L"PinyinIME.exe") == 0 ||
+           _wcsicmp(name.c_str(), L"PinyinIMEDictService.exe") == 0 ||
+           _wcsicmp(name.c_str(), L"dict_compiler.exe") == 0 ||
+           _wcsicmp(name.c_str(), L"uninstaller.exe") == 0;
+}
+
+inline bool IsOwnImeProcessPath(const std::wstring& imagePath,
+                                const std::vector<std::wstring>& directories) {
+    if (!IsOwnImeExecutableName(FileName(imagePath))) return false;
+    for (const auto& directory : directories) {
+        if (IsPathSameOrWithinDirectory(imagePath, directory)) return true;
+    }
+    return false;
+}
+
+inline void EnableDebugPrivilegeBestEffort() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        return;
+    }
+    LUID luid = {};
+    if (LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &luid)) {
+        TOKEN_PRIVILEGES privileges = {};
+        privileges.PrivilegeCount = 1;
+        privileges.Privileges[0].Luid = luid;
+        privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(token, FALSE, &privileges, sizeof(privileges), nullptr, nullptr);
+    }
+    CloseHandle(token);
 }
 
 // Pure formatting helper used by the occupancy dialog.
@@ -826,6 +938,154 @@ inline ProcessTerminationResult ForceTerminateOccupiedProcesses(
     return result;
 }
 
+enum class OwnProcessKind { None, DictionaryService, OtherImeExecutable };
+
+struct OwnProcessTerminationResult {
+    size_t matched = 0;
+    size_t handled = 0;
+};
+
+// Classifies a Restart Manager entry using its image path when available and
+// the known service short name as a fallback.
+inline OwnProcessKind ClassifyOwnProcessMetadata(
+        const std::wstring& imagePath,
+        const std::wstring& serviceShortName,
+        const std::vector<std::wstring>& directories) {
+    if (!imagePath.empty()) {
+        if (!IsOwnImeProcessPath(imagePath, directories)) {
+            return OwnProcessKind::None;
+        }
+        const std::wstring fileName = FileName(imagePath);
+        if (_wcsicmp(fileName.c_str(), L"PinyinIMEDictService.exe") == 0 ||
+            _wcsicmp(TrimProcessText(serviceShortName).c_str(),
+                     L"PinyinIME Dict Service") == 0) {
+            return OwnProcessKind::DictionaryService;
+        }
+        return OwnProcessKind::OtherImeExecutable;
+    }
+    return OwnProcessKind::None;
+}
+
+inline OwnProcessKind ClassifyOwnProcess(
+        const RM_PROCESS_INFO& process,
+        const std::vector<std::wstring>& directories,
+        std::wstring* imagePath) {
+    *imagePath = ExecutablePathForProcess(process.Process.dwProcessId);
+    return ClassifyOwnProcessMetadata(*imagePath,
+                                      TrimProcessText(process.strServiceShortName),
+                                      directories);
+}
+
+inline DWORD FindServiceProcessId() {
+    DWORD processId = 0;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, L"PinyinIMEDictService.exe") == 0) {
+                processId = entry.th32ProcessID;
+                break;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return processId;
+}
+
+inline std::wstring PreferDirectoryForProcess(
+        DWORD processId,
+        const std::vector<std::wstring>& directories) {
+    if (processId == 0) return {};
+    const std::wstring imagePath = ExecutablePathForProcess(processId);
+    for (const auto& directory : directories) {
+        if (IsPathSameOrWithinDirectory(imagePath, directory)) return directory;
+    }
+    return {};
+}
+
+inline bool IsDictionaryServiceRunning() {
+    HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE,
+        L"Global\\PinyinIME_DictService_SingleInstance");
+    if (mutex) {
+        CloseHandle(mutex);
+        return true;
+    }
+    return false;
+}
+
+// Terminates only this product's own executables. Dictionary-service processes
+// are first shut down through the same maintenance-stop path used by the
+// uninstaller; remaining own executables are terminated directly. Any non-product
+// process is left untouched so the caller can show the existing dialog.
+inline OwnProcessTerminationResult TerminateOwnProcesses(
+        const std::vector<RM_PROCESS_INFO>& processes,
+        const std::vector<std::wstring>& directories,
+        std::set<std::wstring>& failedPaths) {
+    OwnProcessTerminationResult result;
+    std::vector<RM_PROCESS_INFO> ownProcesses;
+    std::wstring serviceDirectory;
+    bool dictionaryServiceOccupied = false;
+
+    // Required to query and terminate the machine-wide dictionary service,
+    // which normally runs as SYSTEM.
+    EnableDebugPrivilegeBestEffort();
+
+    for (const auto& process : processes) {
+        std::wstring imagePath;
+        const OwnProcessKind kind = ClassifyOwnProcess(process, directories, &imagePath);
+        if (kind == OwnProcessKind::None) continue;
+
+        const std::wstring key = imagePath.empty()
+            ? Lower(L"service:" + TrimProcessText(process.strServiceShortName))
+            : Lower(imagePath);
+        if (failedPaths.find(key) != failedPaths.end()) continue;
+
+        if (kind == OwnProcessKind::DictionaryService) {
+            dictionaryServiceOccupied = true;
+            if (!imagePath.empty()) serviceDirectory = ParentDirectory(imagePath);
+        }
+        ownProcesses.push_back(process);
+    }
+
+    if (!dictionaryServiceOccupied) serviceDirectory.clear();
+    if (dictionaryServiceOccupied && serviceDirectory.empty()) {
+        for (const auto& directory : directories) {
+            if (FileExists(pinyin_paths::JoinPath(directory, L"PinyinIMEDictService.exe"))) {
+                serviceDirectory = directory;
+                break;
+            }
+        }
+    }
+
+    if (!serviceDirectory.empty()) {
+        SignalServiceStopEvent();
+        StopServiceBestEffort(serviceDirectory);
+        SignalServiceStopEvent();
+    }
+
+    result.matched = ownProcesses.size();
+    if (ownProcesses.empty()) return result;
+
+    const ProcessTerminationResult termination =
+        ForceTerminateOccupiedProcesses(ownProcesses);
+    result.handled = termination.terminated + termination.alreadyExited;
+
+    for (const auto& process : ownProcesses) {
+        if (QueryProcessIdentity(process.Process.dwProcessId,
+                process.Process.ProcessStartTime) != ProcessIdentityState::Alive) {
+            continue;
+        }
+        const std::wstring imagePath =
+            ExecutablePathForProcess(process.Process.dwProcessId);
+        failedPaths.insert(imagePath.empty()
+            ? Lower(L"service:" + TrimProcessText(process.strServiceShortName))
+            : Lower(imagePath));
+    }
+    return result;
+}
+
 inline std::wstring BuildForceEndFailureNotice(
         const ProcessTerminationResult& result) {
     if (result.failed == 0) return {};
@@ -916,8 +1176,13 @@ public:
         Failed
     };
 
+    struct AutoCloseOptions {
+        std::vector<std::wstring> directories;
+    };
+
     Resolution Resolve(HWND owner, const wchar_t* actionName = L"安装",
-                       bool uninstallMode = false) {
+                       bool uninstallMode = false,
+                       const AutoCloseOptions* autoClose = nullptr) {
         if (registeredFiles_.empty()) return Resolution::Proceed;
 
         std::wstring forceFailureNotice;
@@ -949,6 +1214,17 @@ public:
                 }
                 relevant.push_back(process);
             }
+            if (!uninstallMode && autoClose && !autoClose->directories.empty()) {
+                const OwnProcessTerminationResult own =
+                    TerminateOwnProcesses(relevant, autoClose->directories,
+                                          autoCloseFailedPaths_);
+                if (own.matched > 0) {
+                    CloseRestartManagerSession(session);
+                    Sleep(own.handled > 0 ? 800 : 200);
+                    continue;
+                }
+            }
+
             if (relevant.empty()) {
                 CloseRestartManagerSession(session);
                 return Resolution::Proceed;
@@ -1082,6 +1358,7 @@ private:
     std::vector<DWORD> restartSessions_;
     bool restarted_ = false;
     std::vector<std::wstring> registeredFiles_;
+    std::set<std::wstring> autoCloseFailedPaths_;
 };
 inline bool ScheduleDeleteOnReboot(const std::wstring& path) {
     return MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT) != FALSE;
