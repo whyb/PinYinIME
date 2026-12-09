@@ -241,6 +241,13 @@ private:
     bool m_nextDoubleQuoteOpen;
     bool m_nextSingleQuoteOpen;
 
+    // 高速连续输入/删除后的候选恢复定时器。窗口在 TSF 激活线程上创建，
+    // 因此 WM_TIMER 与按键事件天然串行，不需要额外同步。
+    static constexpr UINT_PTR kHighSpeedResumeTimerId = 0x50494E59; // 'PINY'
+    void scheduleHighSpeedResumeTimer();
+    void cancelHighSpeedResumeTimer();
+    bool resumeHighSpeedCandidates();
+
     // 候选窗口 (在 TSF 激活线程上创建, 由应用程序消息泵驱动)
 
 public:

@@ -11,6 +11,7 @@
 #include <cctype>
 
 #include "../shared/dict_binary.h"
+#include "../shared/dictionary_build.h"
 
 inline int utf8CharCount(const std::string& s) {
     int count = 0;
@@ -40,7 +41,7 @@ inline std::vector<std::string> utf8SplitChars(const std::string& s) {
 }
 struct RawEntry { std::string pinyin, word; int32_t freq; };
 using CharPinyinMap = std::unordered_map<std::string, std::vector<std::pair<std::string, int>>>;
-static int g_maxChars = 16;
+static int g_maxChars = kPinyinDictionaryMaxChars;
 static int g_phraseMinFreq = 500;
 
 static std::string trimAscii(std::string value) {

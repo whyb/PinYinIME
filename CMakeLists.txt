@@ -103,6 +103,7 @@ set(DLL_HEADERS
     dll/candidate_assembler.h
     dll/composition_controller.h
     dll/context_model.h
+    dll/high_speed_input_guard.h
     dll/pinyin_engine.h
     dll/candidate_window.h
     dll/dictionary.h
@@ -161,6 +162,7 @@ set(EXE_HEADERS
     assets/PinyinIME.ico
     exe/PinyinIME.manifest
     exe/maintenance.h
+    shared/dictionary_build.h
 )
 
 add_executable(PinyinIME WIN32 ${EXE_SOURCES} ${EXE_HEADERS})
@@ -219,6 +221,7 @@ set(SERVICE_SOURCES
 set(SERVICE_HEADERS
     ${SHARED_HEADERS}
     shared/unique_handle.h
+    shared/dictionary_build.h
     shared/dict_binary.h
     shared/ipc_protocol.h
 )
@@ -757,6 +760,7 @@ add_executable(test_double_pinyin_dict
     shared/double_pinyin.h
     shared/double_pinyin_tables_generated.h
     shared/dict_binary.h
+    shared/dictionary_build.h
 )
 
 target_include_directories(test_double_pinyin_dict PRIVATE
@@ -854,6 +858,44 @@ add_custom_command(TARGET test_candidate_stability POST_BUILD
     COMMENT "Copying dict.bin for partial-tail stability test..."
 )
 
+# Engine-level degradation/resume integration (PinyinEngine, no TSF host)
+add_executable(test_high_speed_engine
+    test/test_high_speed_engine.cpp
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/candidate_meta.h
+    dll/high_speed_input_guard.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
+    dll/pinyin_engine.h
+    dll/dict_client.h
+    dll/ipc_client.h
+    dll/opencc_converter.h
+    ${SHARED_HEADERS}
+)
+
+target_include_directories(test_high_speed_engine PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_high_speed_engine PRIVATE kernel32 user32)
+
+set_target_properties(test_high_speed_engine PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 # User dictionary normalization, ranking, and deferred persistence test
 add_executable(test_user_dict
     test/test_user_dict.cpp
@@ -889,6 +931,54 @@ set_target_properties(test_user_dict PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# High-speed typing/backspace degradation policy tests.
+add_executable(test_high_speed_input_guard
+    test/test_high_speed_input_guard.cpp
+    dll/high_speed_input_guard.h
+)
+
+target_include_directories(test_high_speed_input_guard PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+set_target_properties(test_high_speed_input_guard PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Dictionary compiler policy regression: four-character phrases must survive.
+add_executable(test_dictionary_compile_policy
+    test/test_dictionary_compile_policy.cpp
+    shared/dict_binary.h
+    shared/dictionary_build.h
+)
+
+target_include_directories(test_dictionary_compile_policy PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_dictionary_compile_policy PRIVATE kernel32)
+
+set_target_properties(test_dictionary_compile_policy PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_dependencies(test_dictionary_compile_policy dict_compiler)
+add_custom_command(TARGET test_dictionary_compile_policy POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:dict_compiler>"
+        "$<TARGET_FILE_DIR:test_dictionary_compile_policy>/dict_compiler.exe"
+    COMMENT "Copying dict_compiler for policy test..."
 )
 
 # Settings compatibility and persistence test

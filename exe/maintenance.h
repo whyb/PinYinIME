@@ -18,6 +18,7 @@
 #include "../shared/pinyin_settings.h"
 #include "../shared/dict_binary.h"
 #include "../shared/runtime_paths.h"
+#include "../shared/dictionary_build.h"
 #include "pinyin_version.h"
 #include "registration.h"
 #include "service_manager.h"
@@ -97,7 +98,8 @@ inline bool DictionaryVersionMatches() {
     std::string stamp = ReadText(pinyin_paths::GetPinyinDictVersionPathW(), 256);
     stamp.erase(std::remove_if(stamp.begin(), stamp.end(),
         [](unsigned char c) { return c == '\r' || c == '\n' || c == ' ' || c == '\t'; }), stamp.end());
-    return stamp == pinyin_paths::Utf8FromWide(VersionString());
+    return stamp == pinyin_paths::Utf8FromWide(
+        PinyinDictionaryVersionStamp(VersionString()));
 }
 
 inline bool EnsureRuntimeDefaults(std::wstring* detail = nullptr) {
@@ -208,8 +210,10 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
     DeleteFileW(tempDict.c_str());
     DeleteFileW(tempHotwords.c_str());
 
-    const std::wstring command = L"\"" + compiler + L"\" \"" + cnDicts + L"\" \"" +
-        tempDict + L"\" --max-chars 3 --hotwords 150000";
+    const std::wstring command = L"\"" + compiler + L"\" \"" + cnDicts +
+        L"\" \"" + tempDict + L"\" --max-chars " +
+        std::to_wstring(kPinyinDictionaryMaxChars) + L" --hotwords " +
+        std::to_wstring(kPinyinDictionaryHotwords);
     AppendLog(L"Compiling dictionary: " + command);
     ProcessResult process = RunProcessCapture(command, installDir, 10 * 60 * 1000);
     if (!process.started) {
@@ -275,7 +279,8 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
     }
     CloseHandle(compileLock);
     if (!WriteTextAtomic(pinyin_paths::GetPinyinDictVersionPathW(),
-                         pinyin_paths::Utf8FromWide(VersionString()))) {
+                         pinyin_paths::Utf8FromWide(
+                             PinyinDictionaryVersionStamp(VersionString())))) {
         if (detail) *detail = L"词库生成成功，但无法写入版本标记";
         return false;
     }

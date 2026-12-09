@@ -27,6 +27,7 @@
 #include "../shared/install_state.h"
 #include "pinyin_version.h"
 #include "../shared/runtime_paths.h"
+#include "../shared/dictionary_build.h"
 #include "../shared/double_pinyin.h"
 
 // ── Logging helper ──────────────────────────────────────────────────────
@@ -132,7 +133,8 @@ bool HasPendingRebootInstallState() {
 }
 
 bool DictionaryVersionMatchesCurrentBuild() {
-    const std::string expected = pinyin_paths::Utf8FromWide(PINYINIME_VERSION);
+    const std::string expected = pinyin_paths::Utf8FromWide(
+        PinyinDictionaryVersionStamp(PINYINIME_VERSION));
     std::string stored;
     DWORD error = ERROR_SUCCESS;
     if (!ReadSmallUtf8File(pinyin_paths::GetPinyinDictVersionPathW(), &stored, &error)) {
@@ -154,7 +156,8 @@ bool DictionaryVersionMatchesCurrentBuild() {
 
 bool WriteDictionaryVersionMarker() {
     const std::wstring path = pinyin_paths::GetPinyinDictVersionPathW();
-    const std::string value = pinyin_paths::Utf8FromWide(PINYINIME_VERSION);
+    const std::string value = pinyin_paths::Utf8FromWide(
+        PinyinDictionaryVersionStamp(PINYINIME_VERSION));
     const std::wstring temporary = path + L".tmp-" +
         std::to_wstring(GetCurrentProcessId());
     HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
@@ -954,7 +957,10 @@ int wmain(int argc, wchar_t* argv[])
 
         if (GetFileAttributesW(compilerPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
             GetFileAttributesW(cnDictsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            std::wstring cmdLine = L"\"" + compilerPath + L"\" \"" + cnDictsPath + L"\" \"" + dictPath + L"\" --max-chars 3 --hotwords 150000";
+            std::wstring cmdLine = L"\"" + compilerPath + L"\" \"" + cnDictsPath +
+                L"\" \"" + dictPath + L"\" --max-chars " +
+                std::to_wstring(kPinyinDictionaryMaxChars) + L" --hotwords " +
+                std::to_wstring(kPinyinDictionaryHotwords);
             LOG("Running: %ls", cmdLine.c_str());
 
             STARTUPINFOW si = {}; si.cb = sizeof(si);

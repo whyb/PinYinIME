@@ -68,6 +68,8 @@ int main() {
         {"紫光", DoublePinyinScheme::Ziguang, "nihq", "nihao", "你好"},
         {"微软-ing", DoublePinyinScheme::Mspy, "y;", "ying", nullptr},
         {"零声母", DoublePinyinScheme::Mspy, "oa", "a", nullptr},
+        {"微软四字成语", DoublePinyinScheme::Mspy, "xrbndovu",
+         "xuanbinduozhu", "喧宾夺主"},
     };
 
     int failures = 0;

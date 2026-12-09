@@ -1,8 +1,8 @@
 // test/test_compose.cpp — Generic dictionary composition verification
 //
 // Usage: test_compose.exe [path\to\dict.bin]
-// The dictionary must contain the long word keys used by these checks. A
-// dictionary compiled with --max-chars 3 cannot exercise long-phrase tests.
+// The dictionary must contain the long word keys used by these checks and
+// must be produced by the current dictionary build policy.
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>

@@ -22,6 +22,7 @@
 #include "candidate_meta.h"
 #include "composition_controller.h"
 #include "context_model.h"
+#include "high_speed_input_guard.h"
 #include "lattice_decoder.h"
 #include "syllable_graph.h"
 #include "../shared/pinyin_settings.h"
@@ -56,6 +57,33 @@ public:
     PinyinSettings* m_pSettings = nullptr;
     // Per-keystroke cache: avoids redundant IPC queries for same syllable
     std::unordered_map<std::string, std::vector<DictClient::Entry>> m_sylCache;
+    // High-speed degradation is candidate-only: the session/display projection
+    // always updates first, and this guard decides whether the expensive
+    // dictionary/lattice/context pass can be skipped this keystroke.
+    HighSpeedInputGuard m_highSpeedGuard{HighSpeedInputConfig{false}};
+    bool m_highSpeedDegraded = false;
+    bool m_candidateResultsStale = false;
+
+    static HighSpeedInputConfig MakeHighSpeedConfig(const PinyinSettings* p) {
+        HighSpeedInputConfig config;
+        if (!p) {
+            config.enabled = false;
+            return config;
+        }
+        const PinyinSettings::HighSpeedConfigValues values =
+            p->effectiveHighSpeedConfig();
+        config.enabled = values.enabled;
+        config.lengthThreshold = values.lengthThreshold;
+        config.windowSize = values.windowSize;
+        config.inputDecisionCount = values.inputDecisionCount;
+        config.backspaceDecisionCount = values.backspaceDecisionCount;
+        config.frequencyThresholdMs = values.frequencyThresholdMs;
+        config.backspaceFrequencyThresholdMs =
+            values.backspaceFrequencyThresholdMs;
+        config.inputResumeDelayMs = values.inputResumeDelayMs;
+        config.backspaceResumeDelayMs = values.backspaceResumeDelayMs;
+        return config;
+    }
 
     void setSettings(PinyinSettings* p) {
         const bool modeChanged =
@@ -65,7 +93,12 @@ public:
         m_pSettings = p;
         if (m_pSettings) {
             m_session.setInputMode(m_pSettings->inputMode, m_pSettings->doublePinyinScheme);
-            if (modeChanged && m_session.hasInput()) updateCandidates();
+            m_highSpeedGuard.setConfig(MakeHighSpeedConfig(m_pSettings));
+            if (modeChanged && m_session.hasInput()) UpdateCandidatesFromEdit();
+        } else {
+            m_highSpeedGuard.setConfig(MakeHighSpeedConfig(nullptr));
+            m_highSpeedDegraded = false;
+            m_candidateResultsStale = false;
         }
     }
 
@@ -100,6 +133,7 @@ public:
         if (!loaded.loadFromFile(path)) return false;
         *m_pSettings = loaded;
         m_session.setInputMode(m_pSettings->inputMode, m_pSettings->doublePinyinScheme);
+        m_highSpeedGuard.setConfig(MakeHighSpeedConfig(m_pSettings));
         clear();
         return true;
     }
@@ -336,41 +370,88 @@ public:
         m_lookupKey.clear();
         m_candidates.clear();
         m_pageIndex = 0;
+        m_highSpeedGuard.reset();
+        m_highSpeedDegraded = false;
+        m_candidateResultsStale = false;
     }
 
     std::string displayBuffer() const {
         return m_session.displayText();
     }
 
+    enum class EditKind { Input, Backspace };
+
     void addChar(char c) {
-        m_session.insert(c);
-        updateCandidates();
+        if (!m_session.insert(c)) return;
+        HandleEditEvent(EditKind::Input);
     }
 
     void backspace() {
         if (!m_session.backspace()) return;
-        if (!m_session.hasInput()) {
-            m_lookupKey.clear();
-            m_candidates.clear();
-            m_pageIndex = 0;
-        }
-        else updateCandidates();
+        HandleEditEvent(EditKind::Backspace);
     }
 
     void deleteForward() {
         if (!m_session.deleteForward()) return;
-        if (!m_session.hasInput()) {
-            m_lookupKey.clear();
-            m_candidates.clear();
-            m_pageIndex = 0;
-        }
-        else updateCandidates();
+        HandleEditEvent(EditKind::Backspace);
     }
 
     bool insertBoundary() {
         if (!m_session.insertBoundary()) return false;
+        CancelHighSpeedDegradation();
         updateCandidates();
         return true;
+    }
+
+    // Candidate refresh after a pause. Returns true when a full recompute ran.
+    bool ResumeHighSpeedDeferredCandidates() {
+        if (!m_highSpeedDegraded) return false;
+        if (!m_highSpeedGuard.tryResume(NowMs())) return false;
+        m_highSpeedDegraded = false;
+        if (m_candidateResultsStale && m_session.hasInput()) {
+            updateCandidates();
+            return true;
+        }
+        m_candidateResultsStale = false;
+        return false;
+    }
+
+    void CancelHighSpeedDegradation() {
+        m_highSpeedGuard.reset();
+        m_highSpeedDegraded = false;
+        m_candidateResultsStale = false;
+    }
+
+    // A normal (non-edit) candidate refresh, e.g. settings reload or partial
+    // commit, supersedes any in-flight pause restore.
+    void CancelPendingHighSpeedResume() {
+        if (m_highSpeedDegraded) {
+            m_highSpeedGuard.reset();
+            m_highSpeedDegraded = false;
+            m_candidateResultsStale = false;
+        }
+    }
+
+    // Any explicit candidate action (space/number/punctuation/click) must not
+    // use a page computed for an earlier composition. This bypasses the pause
+    // timer and performs a full refresh immediately.
+    bool ForceResumeHighSpeedCandidates() {
+        if (!m_highSpeedDegraded) return false;
+        m_highSpeedGuard.reset();
+        m_highSpeedDegraded = false;
+        m_candidateResultsStale = false;
+        if (m_session.hasInput()) updateCandidates();
+        return true;
+    }
+
+    bool IsHighSpeedDegraded() const { return m_highSpeedDegraded; }
+    bool HasStaleCandidateResults() const { return m_candidateResultsStale; }
+    int PendingHighSpeedResumeMs() const {
+        return m_highSpeedDegraded ? m_highSpeedGuard.pendingResumeMs(NowMs()) : 0;
+    }
+
+    static std::int64_t NowMs() {
+        return static_cast<std::int64_t>(GetTickCount64());
     }
 
     bool moveLeft() { return m_session.moveLeft(); }
@@ -638,7 +719,13 @@ public:
         return result;
     }
 
-    void updateCandidates() {
+    void UpdateCandidatesFromEdit() {
+        // A full pass supersedes a pending pause restore; otherwise an old
+        // timer could fire after commit and rebuild candidates unexpectedly.
+        // Keep the current event's measured window: after a below-threshold
+        // recovery, the next event may legitimately begin a new burst.
+        m_highSpeedDegraded = false;
+        m_candidateResultsStale = false;
         m_dict.trySwapBackground();  // 检查后台词库是否加载完成
         m_candidates.clear();
         m_sylCache.clear();  // Reset per-keystroke syllable cache
@@ -781,10 +868,72 @@ public:
             48);
     }
 
+private:
+    void HandleEditEvent(EditKind kind) {
+        const std::size_t length = m_session.rawInput().size();
+        if (!m_session.hasInput()) {
+            m_lookupKey.clear();
+            m_candidates.clear();
+            m_pageIndex = 0;
+            CancelHighSpeedDegradation();
+            return;
+        }
+
+        const std::int64_t now = NowMs();
+        const auto decision = m_highSpeedGuard.onEvent(
+            now,
+            kind == EditKind::Backspace
+                ? HighSpeedInputGuard::EventKind::Backspace
+                : HighSpeedInputGuard::EventKind::Input,
+            length);
+
+        if (decision.degraded) {
+            m_highSpeedDegraded = true;
+            m_candidateResultsStale = true;
+            return;
+        }
+
+        if (m_highSpeedDegraded) {
+            // Length dropped below the threshold or a slow event closed the
+            // burst: recover immediately rather than waiting for the timer.
+            m_highSpeedDegraded = false;
+            m_candidateResultsStale = false;
+            UpdateCandidatesFromEdit();
+            return;
+        }
+        UpdateCandidatesFromEdit();
+    }
+
+public:
+
+    void updateCandidates() {
+        CancelPendingHighSpeedResume();
+        UpdateCandidatesFromEdit();
+    }
+
     std::vector<CandidateMeta> getPageCandidates() {
         std::vector<CandidateMeta> result;
         int ps = getPageSize(), start = m_pageIndex * ps;
         for (int i = start; i < start + ps && i < (int)m_candidates.size(); i++) result.push_back(m_candidates[i]);
+        return result;
+    }
+
+    // Rendering-only page for degraded typing. It never feeds candidate
+    // selection; explicit commit actions force a complete refresh first.
+    std::vector<CandidateMeta> getDisplayCandidates() {
+        std::vector<CandidateMeta> result = getPageCandidates();
+        if (!result.empty() || !m_highSpeedDegraded || !m_session.hasInput()) {
+            return result;
+        }
+        CandidateMeta placeholder;
+        placeholder.text = m_session.rawInput();
+        placeholder.type = CandidateType::Fallback;
+        placeholder.consumed_raw = CandidateSpan{0, m_session.rawInput().size(), true};
+        placeholder.consumed_syllable = placeholder.consumed_raw;
+        placeholder.stable_id = MakeStableCandidateId(
+            placeholder.type, placeholder.text,
+            placeholder.consumed_raw, placeholder.consumed_syllable);
+        result.push_back(std::move(placeholder));
         return result;
     }
 

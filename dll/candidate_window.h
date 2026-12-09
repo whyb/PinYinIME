@@ -40,6 +40,8 @@ public:
     std::function<void(int)> m_onCandidateClick;
     std::function<void()> m_onThemeChanged;
     std::function<std::wstring(const std::wstring&)> m_convertForDisplay;
+    std::function<bool()> m_onResumeRequested;
+    UINT_PTR m_resumeTimerId = 0;
     int m_selectedIndex = 0;  // 当前选中的候选词索引 (相对当前页)
     int m_surfaceWidth = 0;
     int m_surfaceHeight = 0;
@@ -117,9 +119,13 @@ public:
     }
 
     void destroy() {
+        if (m_hwnd && m_resumeTimerId) {
+            KillTimer(m_hwnd, m_resumeTimerId);
+        }
         releaseSurface();
         if (m_hwnd) { DestroyWindow(m_hwnd); m_hwnd = nullptr; }
         m_onCandidateClick = nullptr;
+        m_onResumeRequested = nullptr;
         m_visible = false;
         m_settingsBtnRect = {};
         m_gearHovered = false;
@@ -310,6 +316,33 @@ public:
             pt.y = screen.bottom - 120;
         }
         return pt;
+    }
+
+    // Degraded typing must not repaint the stale candidate page (that would
+    // repeat OpenCC/formatting work). Still keep the old window physically
+    // attached to the moving TSF caret.
+    void followCaret() {
+        if (!m_hwnd || !m_visible || m_surfaceWidth <= 0 || m_surfaceHeight <= 0) {
+            return;
+        }
+        updateMonitorBounds(getCaretPosition());
+        const int caretGap = std::max(1, DpiHelper::Scale(5, m_renderOptions.dpi));
+        POINT frameOrigin{m_anchor.x, m_anchor.y + caretGap};
+        if (frameOrigin.x + m_renderLayout.width > m_workArea.right) {
+            frameOrigin.x = m_workArea.right - m_renderLayout.width;
+        }
+        if (frameOrigin.x < m_workArea.left) frameOrigin.x = m_workArea.left;
+        if (frameOrigin.y + m_renderLayout.height > m_workArea.bottom) {
+            frameOrigin.y = m_anchor.y - m_renderLayout.height - caretGap;
+        }
+        if (frameOrigin.y < m_workArea.top) frameOrigin.y = m_workArea.top;
+        m_frameOrigin = frameOrigin;
+        POINT destination{frameOrigin.x - m_surfacePadding,
+                          frameOrigin.y - m_surfacePadding};
+        SetWindowPos(m_hwnd, HWND_TOPMOST,
+                     destination.x, destination.y,
+                     m_surfaceWidth, m_surfaceHeight,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
     CandidateRenderOptions makeRenderOptions(
@@ -505,6 +538,18 @@ public:
         if (settingsChangedMsg != 0 && msg == settingsChangedMsg) {
             if (g_pSharedEngine) g_pSharedEngine->reloadSettings();
             if (self) self->hide();
+            return 0;
+        }
+        if (msg == WM_TIMER && self && self->m_resumeTimerId &&
+            wp == self->m_resumeTimerId) {
+            // The text service owns the actual resume deadline. Kill this
+            // tick first; if the deadline moved, the callback re-arms it.
+            // Never redraw the stale page here: that would repeat
+            // OpenCC/formatting work on every timer tick during a burst.
+            KillTimer(hwnd, wp);
+            if (self->m_onResumeRequested) {
+                self->m_onResumeRequested();
+            }
             return 0;
         }
         if (msg == WM_ERASEBKGND) return TRUE;
