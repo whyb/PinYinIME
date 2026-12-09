@@ -2,6 +2,8 @@
 // TSF 文本服务核心: 激活/停用, 按键处理, 组合管理, 候选窗口
 #include "text_service.h"
 #include "class_factory.h"
+#include <atomic>
+#include "../shared/dpi_helper.h"
 #include "../shared/utf_utils.h"
 #include "../shared/runtime_paths.h"
 #include "../shared/chinese_punctuation.h"
@@ -116,6 +118,184 @@ bool ReadPersonalizeDword(const wchar_t* name, DWORD& value) {
         name, RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS;
 }
 
+bool IsWindows11OrLater() {
+    static const bool result = []() {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (!ntdll) return false;
+        using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+        auto rtlGetVersion = reinterpret_cast<RtlGetVersionFn>(
+            GetProcAddress(ntdll, "RtlGetVersion"));
+        if (!rtlGetVersion) return false;
+        OSVERSIONINFOW version{};
+        version.dwOSVersionInfoSize = sizeof(version);
+        return rtlGetVersion(&version) == 0 && version.dwBuildNumber >= 22000;
+    }();
+    return result;
+}
+
+class ScopedThreadDpiAwareness {
+public:
+    ScopedThreadDpiAwareness() {
+        previous_ = DpiHelper::SetThreadDpiAwarenessContextCompat(
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if (!previous_) {
+            previous_ = DpiHelper::SetThreadDpiAwarenessContextCompat(
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        }
+    }
+
+    ~ScopedThreadDpiAwareness() {
+        if (previous_) {
+            DpiHelper::SetThreadDpiAwarenessContextCompat(previous_);
+        }
+    }
+
+    bool IsActive() const { return previous_ != nullptr; }
+
+    ScopedThreadDpiAwareness(const ScopedThreadDpiAwareness&) = delete;
+    ScopedThreadDpiAwareness& operator=(const ScopedThreadDpiAwareness&) = delete;
+
+private:
+    DPI_AWARENESS_CONTEXT previous_ = nullptr;
+};
+
+bool ReadAverageLuminance(HDC dc, const RECT& sampleRect, double& luminance) {
+    const int width = sampleRect.right - sampleRect.left;
+    const int height = sampleRect.bottom - sampleRect.top;
+    if (width <= 0 || height <= 0) return false;
+
+    constexpr int kGridSize = 9;
+    double red = 0.0;
+    double green = 0.0;
+    double blue = 0.0;
+    int sampleCount = 0;
+    for (int row = 1; row <= kGridSize; ++row) {
+        const int y = sampleRect.top + MulDiv(height - 1, row, kGridSize + 1);
+        for (int column = 1; column <= kGridSize; ++column) {
+            const int x = sampleRect.left + MulDiv(width - 1, column, kGridSize + 1);
+            const COLORREF color = GetPixel(dc, x, y);
+            if (color == CLR_INVALID) continue;
+            red += GetRValue(color);
+            green += GetGValue(color);
+            blue += GetBValue(color);
+            ++sampleCount;
+        }
+    }
+    if (sampleCount == 0) return false;
+
+    red /= sampleCount;
+    green /= sampleCount;
+    blue /= sampleCount;
+    // 与采样方案保持一致：直接对最终 RGB 值计算感知亮度。
+    luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+    return true;
+}
+
+bool ReadTaskbarLuminance(double& luminance) {
+    // GetWindowRect 会按调用线程的 DPI 感知级别虚拟化；截图前切到物理像素坐标，
+    // 结束后立即恢复，避免影响宿主应用当前的 TSF 窗口。
+    ScopedThreadDpiAwareness dpiAwareness;
+    if (!dpiAwareness.IsActive()) return false;
+
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!taskbar) return false;
+
+    HWND sampleWindow = taskbar;
+    if (IsWindows11OrLater()) {
+        HWND trayNotify = FindWindowExW(
+            taskbar, nullptr, L"TrayNotifyWnd", nullptr);
+        if (trayNotify) sampleWindow = trayNotify;
+    }
+
+    RECT windowRect{};
+    if (!GetWindowRect(sampleWindow, &windowRect)) return false;
+    const int width = windowRect.right - windowRect.left;
+    const int height = windowRect.bottom - windowRect.top;
+    if (width <= 0 || height <= 0) return false;
+
+    // 自动隐藏时窗口可能只露出边缘；此时截图内容不可信，交给主题兜底。
+    MONITORINFO monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    RECT visibleRect{};
+    if (!GetMonitorInfoW(MonitorFromWindow(sampleWindow, MONITOR_DEFAULTTONEAREST),
+                          &monitorInfo) ||
+        !IntersectRect(&visibleRect, &windowRect, &monitorInfo.rcMonitor) ||
+        visibleRect.right - visibleRect.left < (width + 1) / 2 ||
+        visibleRect.bottom - visibleRect.top < (height + 1) / 2) {
+        return false;
+    }
+
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return false;
+    HDC memoryDc = CreateCompatibleDC(screenDc);
+    HBITMAP bitmap = memoryDc
+        ? CreateCompatibleBitmap(screenDc, width, height)
+        : nullptr;
+    HGDIOBJ oldBitmap = nullptr;
+    if (memoryDc && bitmap) {
+        oldBitmap = SelectObject(memoryDc, bitmap);
+    }
+
+    bool sampled = false;
+    if (memoryDc && bitmap && oldBitmap && oldBitmap != HGDI_ERROR &&
+        BitBlt(memoryDc, 0, 0, width, height, screenDc,
+               windowRect.left, windowRect.top, SRCCOPY)) {
+        RECT sampleRect{};
+        if (sampleWindow == taskbar) {
+            // Windows 10：截取整个任务栏，在托盘一侧中心附近取 9x9 网格。
+            if (width >= height) {
+                const int centerX = width - std::min(50, width / 2);
+                const int centerY = height / 2;
+                const int halfWidth = std::min(20, width / 2);
+                const int halfHeight = std::min(20, height / 2);
+                sampleRect = { centerX - halfWidth, centerY - halfHeight,
+                               centerX + halfWidth + 1, centerY + halfHeight + 1 };
+            } else {
+                const int centerX = width / 2;
+                const int centerY = height - std::min(50, height / 2);
+                const int halfWidth = std::min(20, width / 2);
+                const int halfHeight = std::min(20, height / 2);
+                sampleRect = { centerX - halfWidth, centerY - halfHeight,
+                               centerX + halfWidth + 1, centerY + halfHeight + 1 };
+            }
+        } else {
+            // Windows 11：对 TrayNotifyWnd 的最终合成画面做 9x9 网格采样。
+            sampleRect = { width / 10, height / 10,
+                           width - width / 10, height - height / 10 };
+        }
+        sampled = ReadAverageLuminance(memoryDc, sampleRect, luminance);
+    }
+
+    if (oldBitmap && oldBitmap != HGDI_ERROR) SelectObject(memoryDc, oldBitmap);
+    if (bitmap) DeleteObject(bitmap);
+    if (memoryDc) DeleteDC(memoryDc);
+    ReleaseDC(nullptr, screenDc);
+    return sampled;
+}
+
+bool TaskbarBackgroundIsDark() {
+    static std::atomic<int> lastKnownState{0}; // 0=unknown, 1=dark, 2=light
+
+    double luminance = 0.0;
+    if (ReadTaskbarLuminance(luminance)) {
+        const bool dark = luminance < 128.0;
+        lastKnownState.store(dark ? 1 : 2, std::memory_order_relaxed);
+        return dark;
+    }
+
+    const int lastKnown = lastKnownState.load(std::memory_order_relaxed);
+    if (lastKnown != 0) return lastKnown == 1;
+
+    // 首次截图失败时保留注册表作为最后兜底，不再把它作为正常判断依据。
+    DWORD systemLightValue = 1;
+    if (ReadPersonalizeDword(L"SystemUsesLightTheme", systemLightValue)) {
+        return systemLightValue == 0;
+    }
+    DWORD appLightValue = 1;
+    return ReadPersonalizeDword(L"AppsUseLightTheme", appLightValue) &&
+           appLightValue == 0;
+}
+
 Gdiplus::Color ModeIconTextColor(bool darkTaskbar) {
     HIGHCONTRASTW highContrast{};
     highContrast.cbSize = sizeof(highContrast);
@@ -157,13 +337,7 @@ HICON CPinyinTextService::createModeIcon() {
     const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
     const wchar_t* glyph = capsLock ? L"A" : (m_chineseModeCache ? L"中" : L"英");
 
-    // SystemUsesLightTheme 描述任务栏/输入指示器；新版 Windows 允许它与应用主题分开。
-    DWORD systemLightValue = 1;
-    const bool hasSystemTheme = ReadPersonalizeDword(L"SystemUsesLightTheme", systemLightValue);
-    DWORD appLightValue = 1;
-    const bool hasAppTheme = ReadPersonalizeDword(L"AppsUseLightTheme", appLightValue);
-    const bool darkTaskbar = (hasSystemTheme && systemLightValue == 0) ||
-        (!hasSystemTheme && hasAppTheme && appLightValue == 0);
+    const bool darkTaskbar = TaskbarBackgroundIsDark();
 
     constexpr int kSize = 32;
     Gdiplus::Bitmap bitmap(kSize, kSize, PixelFormat32bppARGB);

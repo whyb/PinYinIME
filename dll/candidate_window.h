@@ -30,6 +30,7 @@ inline UINT candidateSettingsChangedMessageId() {
 
 class CandidateWindow {
 public:
+    static constexpr UINT_PTR kThemeRefreshTimerId = 0x544D5246; // 'TMRF'
     HWND m_hwnd = nullptr;
     bool m_visible = false;
     RECT m_settingsBtnRect = {};
@@ -42,6 +43,7 @@ public:
     std::function<std::wstring(const std::wstring&)> m_convertForDisplay;
     std::function<bool()> m_onResumeRequested;
     UINT_PTR m_resumeTimerId = 0;
+    ULONGLONG m_themeRefreshDeadline = 0;
     int m_selectedIndex = 0;  // 当前选中的候选词索引 (相对当前页)
     int m_surfaceWidth = 0;
     int m_surfaceHeight = 0;
@@ -122,6 +124,10 @@ public:
         if (m_hwnd && m_resumeTimerId) {
             KillTimer(m_hwnd, m_resumeTimerId);
         }
+        if (m_hwnd) {
+            KillTimer(m_hwnd, kThemeRefreshTimerId);
+        }
+        m_themeRefreshDeadline = 0;
         releaseSurface();
         if (m_hwnd) { DestroyWindow(m_hwnd); m_hwnd = nullptr; }
         m_onCandidateClick = nullptr;
@@ -540,6 +546,18 @@ public:
             if (self) self->hide();
             return 0;
         }
+        if (msg == WM_TIMER && self && wp == kThemeRefreshTimerId) {
+            KillTimer(hwnd, kThemeRefreshTimerId);
+            const ULONGLONG now = GetTickCount64();
+            if (now < self->m_themeRefreshDeadline) {
+                SetTimer(hwnd, kThemeRefreshTimerId,
+                         static_cast<UINT>(self->m_themeRefreshDeadline - now), nullptr);
+                return 0;
+            }
+            self->m_themeRefreshDeadline = 0;
+            if (self->m_onThemeChanged) self->m_onThemeChanged();
+            return 0;
+        }
         if (msg == WM_TIMER && self && self->m_resumeTimerId &&
             wp == self->m_resumeTimerId) {
             // The text service owns the actual resume deadline. Kill this
@@ -567,9 +585,18 @@ public:
             return 0;
         }
         if (msg == WM_SYSCOLORCHANGE || msg == WM_THEMECHANGED ||
-            (msg == WM_SETTINGCHANGE && wp == 0 &&
-             lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0)) {
-            if (self && self->m_onThemeChanged) self->m_onThemeChanged();
+            msg == WM_DWMCOLORIZATIONCOLORCHANGED ||
+            (msg == WM_SETTINGCHANGE && lp &&
+             (wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0 ||
+              wcscmp(reinterpret_cast<const wchar_t*>(lp), L"Desktop") == 0))) {
+            if (self && self->m_onThemeChanged) {
+                // Explorer/DWM 完成重绘后再截图，合并同一轮主题变化的多条通知。
+                self->m_themeRefreshDeadline = GetTickCount64() + 400;
+                KillTimer(hwnd, kThemeRefreshTimerId);
+                if (SetTimer(hwnd, kThemeRefreshTimerId, 400, nullptr) == 0) {
+                    self->m_onThemeChanged();
+                }
+            }
             return 0;
         }
         if (msg == WM_DISPLAYCHANGE) {
