@@ -29,7 +29,6 @@
 #include "../shared/utf_utils.h"
 #include "../shared/pinyin_syllables.h"
 #include "../shared/runtime_paths.h"
-#include "s2t_data.h"
 
 extern HINSTANCE g_hDllInst;
 
@@ -846,10 +845,9 @@ public:
         // Deactivate, so candidate commits never perform disk I/O.
         reinforceUserCandidate(lowerKey, selected.text);
 
+        // Committing is centralized in CPinyinTextService so normal and partial
+        // commits use exactly one conversion pass.
         std::string result = selected.text;
-        if (m_pSettings && m_pSettings->useTraditional) {
-            result = wideToUtf8(toTraditional(utf8ToWide(result)));
-        }
         clear();
         return result;
     }

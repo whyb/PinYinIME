@@ -14,6 +14,13 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 
+if not exist "opencc\CMakeLists.txt" (
+    echo [ERROR] opencc submodule is missing.
+    echo Run: git submodule update --init --recursive
+    pause
+    exit /b 1
+)
+
 echo [1/2] Configuring CMake...
 cmake -B build -G "Visual Studio 17 2022" -A x64
 if %ERRORLEVEL% NEQ 0 (

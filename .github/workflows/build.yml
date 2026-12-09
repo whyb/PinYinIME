@@ -21,6 +21,23 @@ jobs:
         with:
           submodules: true
 
+      - name: Verify OpenCC submodule
+        shell: pwsh
+        run: |
+          if (!(Test-Path "opencc\CMakeLists.txt")) {
+            throw "opencc submodule is missing"
+          }
+          $files = @(
+            "data\config\s2t.json", "data\config\s2tw.json",
+            "data\config\s2hk.json", "data\config\s2twp.json",
+            "data\dictionary\STCharacters.txt", "data\dictionary\STPhrases.txt"
+          )
+          foreach ($file in $files) {
+            if (!(Test-Path (Join-Path "opencc" $file))) {
+              throw "missing OpenCC source resource: $file"
+            }
+          }
+
       - name: Resolve version
         id: version
         shell: pwsh
@@ -60,13 +77,14 @@ jobs:
         run: |
           cmake --build build --config Release --target `
             test_double_pinyin test_double_pinyin_dict test_pinyin_settings `
-            test_compose test_partial test_user_dict
+            test_compose test_partial test_user_dict test_opencc_conversion
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $tests = @(
             'build\Release\test\Release\test_double_pinyin.exe',
             'build\Release\test\Release\test_double_pinyin_dict.exe',
             'build\Release\test\Release\test_pinyin_settings.exe',
+            'build\Release\test\Release\test_opencc_conversion.exe',
             'build\Release\test\Release\test_compose.exe',
             'build\Release\test\Release\test_user_dict.exe'
           )
@@ -84,6 +102,19 @@ jobs:
           $version = '${{ steps.version.outputs.value }}'
           cmake --build build --config Release --target package_installer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $opencc = "build\package\PinyinIME\opencc"
+          foreach ($name in @(
+            "s2t.json", "s2tw.json", "s2hk.json", "s2twp.json",
+            "CJK_Compatibility_Ideographs.ocd2", "STCharacters.ocd2",
+            "STPhrases.ocd2", "STPhrases_GeneratedFromRegionalPhrases.ocd2",
+            "TWVariants.ocd2", "TWVariantsPhrases.ocd2", "TWPhrases.ocd2",
+            "HKVariants.ocd2", "HKVariantsPhrases.ocd2"
+          )) {
+            if (!(Test-Path (Join-Path $opencc $name))) {
+              throw "missing OpenCC runtime resource: $name"
+            }
+          }
 
           $installer = "build\Release\installer.exe"
           $setup = "build\package\PinyinIME-Setup-$version.exe"

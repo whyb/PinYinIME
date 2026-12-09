@@ -106,18 +106,64 @@ bool CPinyinTextService::openHelper(bool feedback) {
     return started;
 }
 
+namespace {
+
+bool ReadPersonalizeDword(const wchar_t* name, DWORD& value) {
+    DWORD size = sizeof(value);
+    return RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        name, RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS;
+}
+
+Gdiplus::Color ModeIconTextColor(bool darkTaskbar) {
+    HIGHCONTRASTW highContrast{};
+    highContrast.cbSize = sizeof(highContrast);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(highContrast), &highContrast, 0) &&
+        (highContrast.dwFlags & HCF_HIGHCONTRASTON) != 0) {
+        // 高对比度下托盘可能使用任意系统配色，跟随菜单文字的系统颜色。
+        const COLORREF systemText = GetSysColor(COLOR_MENUTEXT);
+        return Gdiplus::Color(255, GetRValue(systemText), GetGValue(systemText), GetBValue(systemText));
+    }
+
+    if (darkTaskbar) {
+        // 深色任务栏/输入指示器必须使用完全不透明的纯白，而不是浅灰或细描边。
+        return Gdiplus::Color(255, 255, 255, 255);
+    }
+    return Gdiplus::Color(255, 16, 16, 16);
+}
+
+constexpr Gdiplus::REAL kModeIconLayoutSize = 64.0f;
+
+Gdiplus::RectF GetModeIconGlyphBounds(const wchar_t* glyph, Gdiplus::REAL emSize) {
+    // 这里只提供足够大的排版矩形，最终位置统一由实际字形轮廓包围盒计算。
+    // 不能再叠加 StringAlignment，否则会重复居中，并放大中英文字体的度量差异。
+    Gdiplus::FontFamily family(L"Microsoft YaHei UI");
+    Gdiplus::StringFormat format;
+    format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    Gdiplus::GraphicsPath path;
+    if (path.AddString(glyph, -1, &family, Gdiplus::FontStyleRegular, emSize,
+                       Gdiplus::RectF(0.0f, 0.0f, kModeIconLayoutSize, kModeIconLayoutSize), &format) != Gdiplus::Ok) {
+        return {};
+    }
+    Gdiplus::RectF bounds;
+    return path.GetBounds(&bounds) == Gdiplus::Ok ? bounds : Gdiplus::RectF{};
+}
+
+} // namespace
+
 HICON CPinyinTextService::createModeIcon() {
     syncChineseModeFromCompartment(false);
     const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
     const wchar_t* glyph = capsLock ? L"A" : (m_chineseModeCache ? L"中" : L"英");
 
-    DWORD lightValue = 1;
-    DWORD lightSize = sizeof(lightValue);
-    const LSTATUS appThemeStatus = RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &lightValue, &lightSize);
-    const bool lightTheme = appThemeStatus != ERROR_SUCCESS || lightValue != 0;
+    // SystemUsesLightTheme 描述任务栏/输入指示器；新版 Windows 允许它与应用主题分开。
+    DWORD systemLightValue = 1;
+    const bool hasSystemTheme = ReadPersonalizeDword(L"SystemUsesLightTheme", systemLightValue);
+    DWORD appLightValue = 1;
+    const bool hasAppTheme = ReadPersonalizeDword(L"AppsUseLightTheme", appLightValue);
+    const bool darkTaskbar = (hasSystemTheme && systemLightValue == 0) ||
+        (!hasSystemTheme && hasAppTheme && appLightValue == 0);
 
     constexpr int kSize = 32;
     Gdiplus::Bitmap bitmap(kSize, kSize, PixelFormat32bppARGB);
@@ -128,24 +174,27 @@ HICON CPinyinTextService::createModeIcon() {
     graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
     graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-    const Gdiplus::Color color = lightTheme
-        ? Gdiplus::Color(255, 24, 24, 24)
-        : Gdiplus::Color(255, 245, 245, 245);
+    const Gdiplus::REAL emSize = 28.0f;
+    const Gdiplus::RectF glyphBounds = GetModeIconGlyphBounds(glyph, emSize);
+    if (glyphBounds.Width <= 0.0f || glyphBounds.Height <= 0.0f) return nullptr;
+    const Gdiplus::REAL targetHeight = 26.0f;
+    const Gdiplus::REAL scale = targetHeight / glyphBounds.Height;
+    // 以真实字形轮廓居中，中、英、A 共用同一套坐标变换。
+    const Gdiplus::REAL offsetX = kSize / 2.0f - (glyphBounds.X + glyphBounds.Width / 2.0f) * scale;
+    const Gdiplus::REAL offsetY = kSize / 2.0f - (glyphBounds.Y + glyphBounds.Height / 2.0f) * scale;
+    const Gdiplus::Matrix transform(scale, 0.0f, 0.0f, scale, offsetX, offsetY);
+
+    Gdiplus::GraphicsPath path;
     Gdiplus::FontFamily family(L"Microsoft YaHei UI");
     Gdiplus::StringFormat format;
-    format.SetAlignment(Gdiplus::StringAlignmentCenter);
-    format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-    const Gdiplus::REAL emSize = capsLock ? 24.0f : 21.0f;
-    Gdiplus::GraphicsPath path;
-    if (path.AddString(glyph, -1, &family, Gdiplus::FontStyleRegular,
-                       emSize, Gdiplus::RectF(0.0f, 0.0f, (Gdiplus::REAL)kSize, (Gdiplus::REAL)kSize),
-                       &format) != Gdiplus::Ok) {
+    if (path.AddString(glyph, -1, &family, Gdiplus::FontStyleRegular, emSize,
+                       Gdiplus::RectF(0.0f, 0.0f, kModeIconLayoutSize, kModeIconLayoutSize), &format) != Gdiplus::Ok) {
         return nullptr;
     }
-    Gdiplus::Pen pen(color, 1.35f);
-    pen.SetLineJoin(Gdiplus::LineJoinRound);
-    graphics.DrawPath(&pen, &path);
+    if (path.Transform(&transform) != Gdiplus::Ok) return nullptr;
+    Gdiplus::SolidBrush brush(ModeIconTextColor(darkTaskbar));
+    graphics.FillPath(&brush, &path);
     graphics.Flush();
 
     HICON icon = nullptr;
@@ -354,8 +403,10 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     m_clientId = tid;
     m_activateFlags = dwFlags;
 
-    // 加载设置
+    // 加载设置并初始化长期复用的 OpenCC 服务。
     loadSettings();
+    m_opencc.initialize(pinyin_paths::JoinPath(
+        pinyin_paths::ModuleDirectoryW(g_hDllInst), L"opencc"));
 
     // 初始化拼音引擎
     m_engine.setSettings(&m_settings);
@@ -369,6 +420,9 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     // 创建候选窗口 (在 TSF 激活线程上, 由应用程序消息泵驱动)
     // 设置指针以便候选窗口使用
     m_candidateWin.m_pSettings = &m_settings;
+    m_candidateWin.m_convertForDisplay = [this](const std::wstring& text) {
+        return convertForDisplay(text);
+    };
     m_candidateWin.create(g_hDllInst);
     m_candidateWin.m_onCandidateClick = [this](int index) {
         handleKeyCommit(index);
@@ -1580,10 +1634,8 @@ bool CPinyinTextService::performPartialCommit(
     bool rollbackSucceeded = false;
 
     const std::wstring originalDisplay = utf8ToWide(m_engine.displayBuffer());
-    std::string committedText = plan.confirmed_text;
-    if (m_settings.useTraditional) {
-        committedText = wideToUtf8(toTraditional(utf8ToWide(committedText)));
-    }
+    std::string committedText = wideToUtf8(
+        convertForCommit(utf8ToWide(plan.confirmed_text)));
     const std::wstring confirmed = utf8ToWide(committedText);
     const std::wstring remaining = utf8ToWide(plan.remaining_display);
     const std::wstring fullText = confirmed + remaining;
@@ -1716,7 +1768,8 @@ bool CPinyinTextService::commitChinesePunctuation(DWORD vk, bool shift) {
             if (selIdx < 0 || selIdx >= pageCount) selIdx = 0;
             const std::string word = m_engine.selectCandidate(selIdx);
             hideCandidateWindow();
-            committed = commitComposition(utf8ToWide(word) + punctuation);
+            committed = commitComposition(
+                convertForCommit(utf8ToWide(word)) + punctuation);
         } else {
             // Invalid/partial pinyin can have a buffer without candidates. Commit the
             // raw buffer together with the punctuation and clear it so the next key
@@ -1923,6 +1976,14 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
 }
 
 // ==================== 辅助方法 ====================
+std::wstring CPinyinTextService::convertForDisplay(const std::wstring& text) {
+    return m_opencc.convertWide(text, m_settings.conversion);
+}
+
+std::wstring CPinyinTextService::convertForCommit(const std::wstring& text) {
+    return m_opencc.convertWide(text, m_settings.conversion);
+}
+
 void CPinyinTextService::loadSettings() {
     pinyin_paths::EnsurePinyinDataDirectoriesW();
     const std::string path = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
@@ -1999,6 +2060,7 @@ void CPinyinTextService::handleKeyCommit(int candidateIndex) {
 
     std::string text = m_engine.selectCandidate(candidateIndex);
     if (!text.empty()) {
+        text = wideToUtf8(convertForCommit(utf8ToWide(text)));
         m_candidateNavigationActive = false;
         hideCandidateWindow();
         commitComposition(utf8ToWide(text));

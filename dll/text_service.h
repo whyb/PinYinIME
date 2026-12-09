@@ -28,6 +28,7 @@
 #include "pinyin_engine.h"
 #include "candidate_window.h"
 #include "composition_controller.h"
+#include "opencc_converter.h"
 
 // ==================== 前向声明 ====================
 class CPinyinTextService;
@@ -210,6 +211,7 @@ private:
     PinyinEngine m_engine;
     CandidateWindow m_candidateWin;
     PinyinSettings m_settings;
+    OpenCCConverter m_opencc;
     ULONG_PTR m_gdiplusToken;
     ITfLangBarItemSink* m_pLangBarItemSink;
     DWORD m_dwLangBarSinkCookie;
@@ -305,6 +307,8 @@ public:
 
     // 辅助
     void loadSettings();
+    std::wstring convertForDisplay(const std::wstring& text);
+    std::wstring convertForCommit(const std::wstring& text);
     void showCandidateWindow();
     void hideCandidateWindow();
     void requestCompositionUpdate(ITfContext* pContext);

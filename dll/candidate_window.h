@@ -39,6 +39,7 @@ public:
     int m_surfacePadding = 0;
     std::function<void(int)> m_onCandidateClick;
     std::function<void()> m_onThemeChanged;
+    std::function<std::wstring(const std::wstring&)> m_convertForDisplay;
     int m_selectedIndex = 0;  // 当前选中的候选词索引 (相对当前页)
     int m_surfaceWidth = 0;
     int m_surfaceHeight = 0;
@@ -324,7 +325,7 @@ public:
         options.candidates.reserve(candidates.size());
         for (const auto& entry : candidates) {
             std::wstring text = utf8ToWide(entry.text);
-            if (m_pSettings && m_pSettings->useTraditional) text = toTraditional(text);
+            if (m_convertForDisplay) text = m_convertForDisplay(text);
             options.candidates.push_back(std::move(text));
         }
         return options;
@@ -520,7 +521,7 @@ public:
             }
             return 0;
         }
-        if (msg == WM_THEMECHANGED ||
+        if (msg == WM_SYSCOLORCHANGE || msg == WM_THEMECHANGED ||
             (msg == WM_SETTINGCHANGE && wp == 0 &&
              lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0)) {
             if (self && self->m_onThemeChanged) self->m_onThemeChanged();

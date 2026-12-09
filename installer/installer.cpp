@@ -148,7 +148,15 @@ private:
     static bool RequiredFilesOnDisk(const std::wstring& directory) {
         const wchar_t* required[] = {
             L"PinyinIME.exe", L"PinyinIMETSF.dll", L"PinyinIMEDictService.exe",
-            L"dict_compiler.exe", L"uninstaller.exe"
+            L"dict_compiler.exe", L"uninstaller.exe",
+            L"opencc\\s2t.json", L"opencc\\s2tw.json",
+            L"opencc\\s2hk.json", L"opencc\\s2twp.json",
+            L"opencc\\CJK_Compatibility_Ideographs.ocd2",
+            L"opencc\\STCharacters.ocd2", L"opencc\\STPhrases.ocd2",
+            L"opencc\\STPhrases_GeneratedFromRegionalPhrases.ocd2",
+            L"opencc\\TWVariants.ocd2", L"opencc\\TWVariantsPhrases.ocd2",
+            L"opencc\\TWPhrases.ocd2", L"opencc\\HKVariants.ocd2",
+            L"opencc\\HKVariantsPhrases.ocd2"
         };
         for (const wchar_t* name : required) {
             if (!FileExists(pinyin_paths::JoinPath(directory, name))) return false;

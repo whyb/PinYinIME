@@ -43,6 +43,24 @@ if(MSVC)
     add_compile_definitions(_UNICODE UNICODE)
 endif()
 
+# OpenCC is vendored as a submodule. Build only its static library; runtime
+# dictionaries are staged separately by tools/copy_opencc_runtime.py.
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/opencc/CMakeLists.txt")
+    message(FATAL_ERROR "OpenCC submodule is missing. Run: git submodule update --init --recursive")
+endif()
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build OpenCC statically" FORCE)
+set(OPENCC_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(ENABLE_GTEST OFF CACHE BOOL "" FORCE)
+set(ENABLE_BENCHMARK OFF CACHE BOOL "" FORCE)
+set(BUILD_DOCUMENTATION OFF CACHE BOOL "" FORCE)
+set(BUILD_PYTHON OFF CACHE BOOL "" FORCE)
+set(BUILD_OPENCC_JIEBA_PLUGIN OFF CACHE BOOL "" FORCE)
+set(OPENCC_DICT_FORMAT "ocd2" CACHE STRING "" FORCE)
+set(USE_SYSTEM_MARISA OFF CACHE BOOL "" FORCE)
+set(USE_SYSTEM_RAPIDJSON OFF CACHE BOOL "" FORCE)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_subdirectory(opencc EXCLUDE_FROM_ALL)
+
 # ==================== Shared Headers ====================
 set(SHARED_HEADERS
     shared/install_state.h
@@ -70,6 +88,7 @@ set(DLL_SOURCES
     dll/context_model.cpp
     dll/trie_dict.cpp
     dll/shm_dict.cpp
+    dll/opencc_converter.cpp
     shared/candidate_renderer.cpp
 )
 
@@ -89,7 +108,7 @@ set(DLL_HEADERS
     dll/dictionary.h
     dll/trie_dict.h
     dll/shm_dict.h
-    dll/s2t_data.h
+    dll/opencc_converter.h
 )
 
 add_library(PinyinIMETSF SHARED ${DLL_SOURCES} ${DLL_HEADERS} dll/PinyinIMETSF.def dll/PinyinIMETSF.rc)
@@ -105,6 +124,7 @@ target_link_libraries(PinyinIMETSF PRIVATE
     user32 gdi32 kernel32 imm32 comctl32 shell32
     oleacc ole32 oleaut32 UIAutomationCore
     gdiplus advapi32
+    OpenCC::OpenCC
 )
 
 set_target_properties(PinyinIMETSF PROPERTIES
@@ -355,6 +375,48 @@ set_target_properties(PinyinIMEUninstallerUiPreview PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 
+set(PINYINIME_OPENCC_RUNTIME "${CMAKE_BINARY_DIR}/opencc_runtime")
+set_source_files_properties(
+    "${CMAKE_BINARY_DIR}/opencc/data/CJK_Compatibility_Ideographs.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/STCharacters.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/STPhrases.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/STPhrases_GeneratedFromRegionalPhrases.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/TWVariants.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/TWVariantsPhrases.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/TWPhrases.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/HKVariants.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/HKVariantsPhrases.ocd2"
+)
+set(PINYINIME_OPENCC_DICTIONARY_FILES
+    "${CMAKE_BINARY_DIR}/opencc/data/CJK_Compatibility_Ideographs.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/STCharacters.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/STPhrases.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/STPhrases_GeneratedFromRegionalPhrases.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/TWVariants.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/TWVariantsPhrases.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/TWPhrases.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/HKVariants.ocd2"
+    "${CMAKE_BINARY_DIR}/opencc/data/HKVariantsPhrases.ocd2"
+)
+add_custom_target(opencc_runtime_resources
+    SOURCES
+        ${CMAKE_SOURCE_DIR}/tools/copy_opencc_runtime.py
+        ${CMAKE_SOURCE_DIR}/tools/package_opencc_runtime.py
+    COMMAND ${CMAKE_COMMAND} -E rm -rf "${PINYINIME_OPENCC_RUNTIME}"
+    COMMAND ${CMAKE_COMMAND} -E echo "Staging OpenCC runtime resources..."
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/copy_opencc_runtime.py"
+        --config-dir "${CMAKE_SOURCE_DIR}/opencc/data/config"
+        --dict-dir "${CMAKE_BINARY_DIR}/opencc/data"
+        --output "${PINYINIME_OPENCC_RUNTIME}"
+    COMMENT "Staging four OpenCC conversion profiles"
+    VERBATIM
+)
+add_custom_target(opencc_ocd2_dictionaries ALL
+    DEPENDS ${PINYINIME_OPENCC_DICTIONARY_FILES}
+)
+add_dependencies(opencc_ocd2_dictionaries Dictionaries)
+add_dependencies(opencc_runtime_resources opencc_ocd2_dictionaries)
+
 # Local convenience target: stage the exact machine-wide payload, then append it
 # to the installer executable. CI invokes the same script with the tag version.
 set(PINYINIME_LOCAL_STAGE "${CMAKE_BINARY_DIR}/package/PinyinIME")
@@ -369,8 +431,10 @@ add_custom_target(installer_payload
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:dict_compiler>" "${PINYINIME_LOCAL_STAGE}/dict_compiler.exe"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMEUninstaller>" "${PINYINIME_LOCAL_STAGE}/uninstaller.exe"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts" "${PINYINIME_LOCAL_STAGE}/cn_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${PINYINIME_OPENCC_RUNTIME}" "${PINYINIME_LOCAL_STAGE}/opencc"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/opencc/LICENSE" "${PINYINIME_LOCAL_STAGE}/OPENCC_LICENSE"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${PINYINIME_LOCAL_STAGE}/LICENSE"
-    DEPENDS PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler PinyinIMEUninstaller
+    DEPENDS PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler PinyinIMEUninstaller opencc_runtime_resources
     COMMENT "Staging PinyinIME installer payload..."
     VERBATIM
 )
@@ -386,6 +450,27 @@ add_custom_target(package_installer ALL
     COMMENT "Appending payload to PinyinIME installer..."
     VERBATIM
 )
+
+add_executable(test_opencc_conversion
+    test/test_opencc_conversion.cpp
+    dll/opencc_converter.cpp
+    dll/opencc_converter.h
+    shared/pinyin_settings.h
+    shared/utf_utils.h
+    shared/runtime_paths.h
+)
+target_include_directories(test_opencc_conversion PRIVATE
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+target_link_libraries(test_opencc_conversion PRIVATE OpenCC::OpenCC kernel32)
+set_target_properties(test_opencc_conversion PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+add_dependencies(test_opencc_conversion opencc_runtime_resources)
 
 # ==================== Tests ====================
 # Test dict service (isolated IPC names, no conflict with production)
@@ -761,7 +846,7 @@ add_executable(test_user_dict
     dll/pinyin_engine.h
     dll/dict_client.h
     dll/ipc_client.h
-    dll/s2t_data.h
+    dll/opencc_converter.h
     ${SHARED_HEADERS}
 )
 

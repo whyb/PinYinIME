@@ -63,7 +63,8 @@ int main() {
             std::fprintf(stderr, "FAIL: new fuzzy/page defaults are incorrect\n");
             ++failures;
         }
-        if (!oldSettings.useTraditional || oldSettings.candidateCount != 7 ||
+        if (oldSettings.conversion != ChineseConversion::OpenCCStandard ||
+            oldSettings.candidateCount != 7 ||
             !oldSettings.fuzzyZ_Zh || oldSettings.enableBracketPage) {
             std::fprintf(stderr, "FAIL: old settings were not preserved\n");
             ++failures;
@@ -73,7 +74,7 @@ int main() {
     PinyinSettings saved;
     saved.inputMode = InputMode::DoublePinyin;
     saved.doublePinyinScheme = DoublePinyinScheme::Flypy;
-    saved.useTraditional = true;
+    saved.conversion = ChineseConversion::HongKong;
     saved.candidateCount = 9;
     saved.fuzzyIn_Ing = true;
     saved.fuzzyR_L = true;
@@ -90,7 +91,8 @@ int main() {
             ++failures;
         } else if (loaded.inputMode != InputMode::DoublePinyin ||
                    loaded.doublePinyinScheme != DoublePinyinScheme::Flypy ||
-                   !loaded.useTraditional || loaded.candidateCount != 9 ||
+                   loaded.conversion != ChineseConversion::HongKong ||
+                   loaded.candidateCount != 9 ||
                    !loaded.fuzzyIn_Ing || !loaded.fuzzyR_L ||
                    !loaded.fuzzyAn_Ang || !loaded.fuzzyHuang_Wang ||
                    loaded.enablePageUpDown) {
@@ -106,7 +108,7 @@ int main() {
     PinyinSettings jsonSettings;
     jsonSettings.inputMode = InputMode::DoublePinyin;
     jsonSettings.doublePinyinScheme = DoublePinyinScheme::Mspy;
-    jsonSettings.useTraditional = true;
+    jsonSettings.conversion = ChineseConversion::TaiwanPhrases;
     jsonSettings.fontName = L"Microsoft YaHei";
     jsonSettings.candidateCount = 8;
     jsonSettings.fuzzyEn_Eng = true;
@@ -124,7 +126,8 @@ int main() {
             ++failures;
         } else if (loaded.inputMode != InputMode::DoublePinyin ||
                    loaded.doublePinyinScheme != DoublePinyinScheme::Mspy ||
-                   !loaded.useTraditional || loaded.candidateCount != 8 ||
+                   loaded.conversion != ChineseConversion::TaiwanPhrases ||
+                   loaded.candidateCount != 8 ||
                    !loaded.fuzzyEn_Eng || !loaded.fuzzyR_L ||
                    !loaded.fuzzyAn_Ang || !loaded.fuzzyHuang_Wang ||
                    loaded.enablePageUpDown ||

@@ -1,3 +1,6 @@
 [submodule "rime-ice"]
 	path = rime-ice
 	url = https://github.com/iDvel/rime-ice.git
+[submodule "opencc"]
+	path = opencc
+	url = https://github.com/BYVoid/OpenCC.git

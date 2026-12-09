@@ -49,7 +49,7 @@ enum UiId : int {
     DoubleSchemeControl,
     CandidateCountControl,
     ToggleHotkeyControl,
-    TraditionalControl,
+    ConversionControl,
     VerticalLayoutControl,
     ChinesePunctuationControl,
 
@@ -286,8 +286,18 @@ void DefaultOpenUserDictionary(HWND owner) {
     }
 }
 
-std::vector<std::wstring> PreviewCandidates(bool traditional) {
-    if (traditional) {
+std::wstring ConversionDisplayName(ChineseConversion conversion) {
+    switch (conversion) {
+    case ChineseConversion::OpenCCStandard: return L"OpenCC 标准繁体";
+    case ChineseConversion::Taiwan: return L"台灣正體";
+    case ChineseConversion::HongKong: return L"香港繁體";
+    case ChineseConversion::TaiwanPhrases: return L"台灣正體(轉常用詞彙)";
+    default: return L"不转换";
+    }
+}
+
+std::vector<std::wstring> PreviewCandidates(ChineseConversion conversion) {
+    if (conversion != ChineseConversion::None) {
         return {L"您好", L"妳好", L"擬好", L"年號", L"念好", L"廿號", L"拈花", L"鮎魚", L"蔫了"};
     }
     return {L"您好", L"你好", L"拟好", L"年号", L"念好", L"廿号", L"拈花", L"鲇鱼", L"蔫了"};
@@ -522,10 +532,10 @@ struct SettingsWindow::Impl {
                        MakeRect(498, 282, 632, 312, dpi), panel);
             AddControl(ToggleHotkeyControl, UiKind::Combo,
                        MakeRect(442, 318, 632, 348, dpi), panel);
-            AddControl(TraditionalControl, UiKind::Switch,
-                       MakeRect(224, 358, 390, 390, dpi), panel);
+            AddControl(ConversionControl, UiKind::Combo,
+                       MakeRect(284, 358, 456, 390, dpi), panel);
             AddControl(ChinesePunctuationControl, UiKind::Switch,
-                       MakeRect(430, 358, 600, 390, dpi), panel);
+                       MakeRect(476, 358, 660, 390, dpi), panel);
         } else if (panel == AppearancePanel) {
             AddControl(SkinControl, UiKind::Combo,
                        MakeRect(254, 278, 414, 308, dpi), panel);
@@ -667,6 +677,8 @@ struct SettingsWindow::Impl {
             return std::to_wstring(settings.candidateCount);
         case ToggleHotkeyControl:
             return VkHotkeyText(settings.toggleHotkey, settings.toggleModifier);
+        case ConversionControl:
+            return ConversionDisplayName(settings.conversion);
         case SkinControl:
             if (selectedSkin >= 0 && selectedSkin < PinyinSettings::SKIN_COUNT) {
                 return PinyinSettings::skins[selectedSkin].name;
@@ -691,6 +703,9 @@ struct SettingsWindow::Impl {
             for (int n = 3; n <= 9; ++n) result.push_back(std::to_wstring(n));
         } else if (id == ToggleHotkeyControl) {
             result = {L"Shift", L"Ctrl + Shift", L"Alt + Shift"};
+        } else if (id == ConversionControl) {
+            result = {L"不转换", L"OpenCC 标准繁体", L"台灣正體", L"香港繁體",
+                      L"台灣正體(轉常用詞彙)"};
         } else if (id == SkinControl) {
             for (int i = 0; i < PinyinSettings::SKIN_COUNT; ++i) {
                 result.emplace_back(PinyinSettings::skins[i].name);
@@ -711,6 +726,8 @@ struct SettingsWindow::Impl {
             return std::clamp(settings.candidateCount, 3, 9) - 3;
         case ToggleHotkeyControl:
             return HotkeyIndex(settings.toggleHotkey, settings.toggleModifier);
+        case ConversionControl:
+            return static_cast<int>(settings.conversion);
         case SkinControl:
             return selectedSkin;
         case FontNameControl: {
@@ -726,7 +743,6 @@ struct SettingsWindow::Impl {
 
     bool IsSwitchOn(UiId id) const {
         switch (id) {
-        case TraditionalControl: return settings.useTraditional;
         case VerticalLayoutControl: return settings.verticalLayout;
         case ChinesePunctuationControl: return settings.chinesePunctuation;
         case ShowGearControl: return settings.showSettingsGear;
@@ -752,7 +768,6 @@ struct SettingsWindow::Impl {
 
     void SetSwitch(UiId id, bool value) {
         switch (id) {
-        case TraditionalControl: settings.useTraditional = value; break;
         case VerticalLayoutControl: settings.verticalLayout = value; break;
         case ChinesePunctuationControl: settings.chinesePunctuation = value; break;
         case ShowGearControl: settings.showSettingsGear = value; break;
@@ -778,7 +793,6 @@ struct SettingsWindow::Impl {
 
     std::wstring SwitchLabel(UiId id) const {
         switch (id) {
-        case TraditionalControl: return L"繁体中文模式";
         case VerticalLayoutControl: return L"竖排候选框";
         case ChinesePunctuationControl: return L"中文标点";
         case ShowGearControl: return L"显示设置齿轮";
@@ -1048,7 +1062,7 @@ struct SettingsWindow::Impl {
         previewBoardRect = MakeRect(220, 139, 672, 241, dpi);
         DrawCheckerboard(hdc);
 
-        std::vector<std::wstring> samples = PreviewCandidates(settings.useTraditional);
+        std::vector<std::wstring> samples = PreviewCandidates(settings.conversion);
         const int count = std::clamp(settings.candidateCount, 3, 9);
         samples.resize(static_cast<size_t>(count));
         CandidateRenderOptions options;
@@ -1103,6 +1117,8 @@ struct SettingsWindow::Impl {
         DrawTextLine(hdc, L"候选词数量", MakeRect(224, 282, 470, 312, dpi),
                      fontBody, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"中 / 英切换热键", MakeRect(224, 318, 430, 348, dpi),
+                     fontBody, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextLine(hdc, L"繁体", MakeRect(224, 358, 276, 390, dpi),
                      fontBody, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -1457,6 +1473,11 @@ struct SettingsWindow::Impl {
         case ToggleHotkeyControl:
             ApplyHotkeyIndex(index, settings.toggleHotkey, settings.toggleModifier);
             break;
+        case ConversionControl:
+            if (index >= 0 && index <= static_cast<int>(ChineseConversion::TaiwanPhrases)) {
+                settings.conversion = static_cast<ChineseConversion>(index);
+            }
+            break;
         case SkinControl:
             if (index >= 0 && index < PinyinSettings::SKIN_COUNT) {
                 selectedSkin = index;
@@ -1561,6 +1582,7 @@ struct SettingsWindow::Impl {
             ApplySegmentIndex(id, settings.inputMode == InputMode::DoublePinyin ? 0 : 1);
             return;
         case DoubleSchemeControl:
+        case ConversionControl:
         case CandidateCountControl:
         case ToggleHotkeyControl:
         case SkinControl:
@@ -1571,7 +1593,6 @@ struct SettingsWindow::Impl {
         case CustomColorControl:
             ChooseAccentColor();
             return;
-        case TraditionalControl:
         case VerticalLayoutControl:
         case ChinesePunctuationControl:
         case ShowGearControl:
