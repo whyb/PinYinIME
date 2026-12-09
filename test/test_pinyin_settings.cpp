@@ -58,6 +58,10 @@ int main() {
             std::fprintf(stderr, "FAIL: old config must default font size to 18\n");
             ++failures;
         }
+        if (oldSettings.mixedChineseEnglishInput) {
+            std::fprintf(stderr, "FAIL: old config must default mixed input to off\n");
+            ++failures;
+        }
         if (oldSettings.fuzzyR_L || oldSettings.fuzzyAn_Ang ||
             oldSettings.fuzzyHuang_Wang || !oldSettings.enablePageUpDown) {
             std::fprintf(stderr, "FAIL: new fuzzy/page defaults are incorrect\n");
@@ -81,6 +85,7 @@ int main() {
     saved.fuzzyAn_Ang = true;
     saved.fuzzyHuang_Wang = true;
     saved.enablePageUpDown = false;
+    saved.mixedChineseEnglishInput = true;
     if (!saved.saveToFile(newPath)) {
         std::fprintf(stderr, "FAIL: save new config\n");
         ++failures;
@@ -103,6 +108,10 @@ int main() {
             std::fprintf(stderr, "FAIL: save left a temporary file\n");
             ++failures;
         }
+        if (!loaded.mixedChineseEnglishInput) {
+            std::fprintf(stderr, "FAIL: mixed input INI round-trip\n");
+            ++failures;
+        }
     }
 
     PinyinSettings jsonSettings;
@@ -116,6 +125,7 @@ int main() {
     jsonSettings.fuzzyAn_Ang = true;
     jsonSettings.fuzzyHuang_Wang = true;
     jsonSettings.enablePageUpDown = false;
+    jsonSettings.mixedChineseEnglishInput = true;
     if (!jsonSettings.saveToFile(jsonPath)) {
         std::fprintf(stderr, "FAIL: save JSON config\n");
         ++failures;
@@ -133,6 +143,10 @@ int main() {
                    loaded.enablePageUpDown ||
                    loaded.fontName != L"Microsoft YaHei") {
             std::fprintf(stderr, "FAIL: JSON settings round-trip\n");
+            ++failures;
+        }
+        if (!loaded.mixedChineseEnglishInput) {
+            std::fprintf(stderr, "FAIL: mixed input JSON round-trip\n");
             ++failures;
         }
     }

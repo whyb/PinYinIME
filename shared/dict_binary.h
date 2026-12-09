@@ -312,6 +312,72 @@ public:
         return out;
     }
 
+    // Reverse-dictionary query: exact matches first, then prefix completions.
+    // Zero frequency means the source had no explicit ranking.
+    std::vector<std::pair<std::string, int>> queryMixed(
+        const std::string& pinyin, size_t maxExact, size_t maxPrefix) const {
+        std::vector<std::pair<std::string, int>> out;
+        if (!isReady() || pinyin.empty()) return out;
+
+        std::unordered_map<std::string, int> exactMap;
+        uint32_t exactCount = 0;
+        const DictFileEntry* exact = find(pinyin, exactCount);
+        if (exact) {
+            for (uint32_t i = 0; i < exactCount; ++i) {
+                const char* word = getWord(exact[i].word_offset);
+                if (!word || !word[0]) continue;
+                auto& value = exactMap[word];
+                value = (std::max)(value, exact[i].frequency);
+            }
+        }
+        for (auto& item : exactMap) {
+            if (item.second <= 0) item.second = 1;
+        }
+        std::vector<std::pair<std::string, int>> exactList(exactMap.begin(), exactMap.end());
+        std::stable_sort(exactList.begin(), exactList.end(), [](const auto& a, const auto& b) {
+            return a.second > b.second;
+        });
+        if (exactList.size() > maxExact) exactList.resize(maxExact);
+        out = std::move(exactList);
+
+        std::unordered_map<std::string, int> prefixMap;
+        prefixSearch(pinyin, prefixMap, 4, 0);
+        std::vector<std::pair<std::string, int>> prefixList;
+        prefixList.reserve(prefixMap.size());
+        for (auto& item : prefixMap) {
+            if (item.second <= 0) item.second = 1;
+            if (exactMap.find(item.first) == exactMap.end()) prefixList.push_back(item);
+        }
+        std::stable_sort(prefixList.begin(), prefixList.end(), [](const auto& a, const auto& b) {
+            return a.second > b.second;
+        });
+        if (prefixList.size() > maxPrefix) prefixList.resize(maxPrefix);
+        for (auto& item : prefixList) out.push_back(std::move(item));
+        return out;
+    }
+
+    std::vector<std::pair<std::string, int>> queryExact(const std::string& pinyin,
+                                                        size_t maxExact) const {
+        std::vector<std::pair<std::string, int>> out;
+        if (!isReady() || pinyin.empty()) return out;
+        uint32_t exactCount = 0;
+        const DictFileEntry* exact = find(pinyin, exactCount);
+        if (!exact) return out;
+        std::unordered_map<std::string, int> exactMap;
+        for (uint32_t i = 0; i < exactCount; ++i) {
+            const char* word = getWord(exact[i].word_offset);
+            if (!word || !word[0]) continue;
+            auto& frequency = exactMap[word];
+            frequency = (std::max)(frequency, exact[i].frequency);
+        }
+        out.assign(exactMap.begin(), exactMap.end());
+        std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+            return a.second > b.second;
+        });
+        if (out.size() > maxExact) out.resize(maxExact);
+        return out;
+    }
+
     size_t maxKeyLength() const { return m_maxKeyLength; }
 
     // ── Generic sentence composition ───────────────────────────────────

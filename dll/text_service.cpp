@@ -1189,6 +1189,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
 STDMETHODIMP CPinyinTextService::OnSetFocus(BOOL fForeground) {
     if (fForeground) {
         // 焦点恢复时从 TSF 重新同步，避免使用陈旧的本地缓存。
+        loadSettings();
         syncChineseModeFromCompartment(true);
         updateLangBarIcon();
     } else {

@@ -127,7 +127,10 @@ public:
     //
     std::vector<std::pair<std::string, int>> query(
         const std::string& pinyin,
-        IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP) {
+        IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP,
+        bool mixedChineseEnglish = false,
+        uint32_t scheme = IPC_SCHEME_FULL_PINYIN,
+        const std::string& rawSchemeKey = {}) {
         std::vector<std::pair<std::string, int>> results;
 
         if (!m_connected || pinyin.empty()) {
@@ -170,8 +173,16 @@ public:
 
         // Truncate if too long
         std::string key = pinyin;
-        if (key.size() >= IPC_MAX_INPUT_LEN) {
-            key.resize(IPC_MAX_INPUT_LEN - 1);
+        if (key.size() >= IPC_MAX_INPUT_LEN) key.resize(IPC_MAX_INPUT_LEN - 1);
+
+        std::string payload = key;
+        if (mixedChineseEnglish) {
+            std::string raw = rawSchemeKey;
+            const size_t rawBudget = payload.empty() ? IPC_MAX_INPUT_LEN - 2
+                                                     : IPC_MAX_INPUT_LEN - payload.size() - 2;
+            if (raw.size() > rawBudget) raw.resize(rawBudget);
+            payload.push_back('\0');
+            payload += raw;
         }
 
         void* base = m_ipcView.get();
@@ -190,8 +201,8 @@ public:
 
         // ── Write the query ─────────────────────────────────────────────
         char* input = ipcInputBuf(base);
-        size_t len = key.size() + 1;  // include null terminator
-        memcpy(input, key.c_str(), len);
+        size_t len = payload.size() + 1;  // include final null terminator
+        memcpy(input, payload.c_str(), len);
 
         uint32_t newId = static_cast<uint32_t>(
             InterlockedIncrement(reinterpret_cast<volatile LONG*>(&hdr->query_id)));
@@ -200,7 +211,10 @@ public:
         hdr->output_count = 0;
         hdr->output_total = 0;
         hdr->error_code = IPC_ERROR_NONE;
+        memset(hdr->reserved, 0, sizeof(hdr->reserved));
         hdr->reserved[0] = static_cast<uint32_t>(mode);
+        if (mixedChineseEnglish) hdr->reserved[1] |= IPC_QUERY_FLAG_MIXED_CN_EN;
+        hdr->reserved[2] = scheme;
 
         // Memory barrier: ensure all writes are visible before setting status
         MemoryBarrier();

@@ -46,6 +46,7 @@ struct PinyinSettings {
 
     // === 语言 ===
     ChineseConversion conversion = ChineseConversion::None;
+    bool mixedChineseEnglishInput = false;
 
     // === 外观 (默认 亮色 墨绿主题) ===
     COLORREF bgColor     = RGB(0xF0, 0xF5, 0xF0);  // 淡绿背景
@@ -109,10 +110,11 @@ struct PinyinSettings {
         // New fields must fall back safely when a file, key, or value is
         // missing. Other existing settings keep their prior in-memory values
         // when a key is absent.
-        configVersion = 3;
+        configVersion = 4;
         inputMode = InputMode::FullPinyin;
         doublePinyinScheme = DoublePinyinScheme::Natural;
         conversion = ChineseConversion::None;
+        mixedChineseEnglishInput = false;
 
         std::ifstream fin(path);
         if (!fin.is_open()) return false;
@@ -137,11 +139,12 @@ struct PinyinSettings {
             val.erase(0, val.find_first_not_of(" \t"));
             val.erase(val.find_last_not_of(" \t") + 1);
 
-            if (key == "configVersion") configVersion = safeStoi(val, 3);
+            if (key == "configVersion") configVersion = safeStoi(val, 4);
             else if (key == "inputMode") inputMode = inputModeFromConfig(val);
             else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
             else if (key == "conversion") conversion = chineseConversionFromConfig(val);
             else if (key == "useTraditional") conversion = val == "1" ? ChineseConversion::OpenCCStandard : ChineseConversion::None;
+            else if (key == "mixedChineseEnglishInput") mixedChineseEnglishInput = (val == "1" || val == "true");
             else if (key == "bgColor") bgColor = (COLORREF)safeStoul(val, RGB(0xF0,0xF5,0xF0));
             else if (key == "borderColor") borderColor = (COLORREF)safeStoul(val, RGB(0x96,0xC6,0x96));
             else if (key == "textColor") textColor = (COLORREF)safeStoul(val, RGB(0x28,0x3D,0x28));
@@ -188,6 +191,7 @@ struct PinyinSettings {
             fout << "inputMode=" << inputModeToConfig(inputMode) << "\n";
             fout << "doublePinyinScheme=" << doublePinyinSchemeToConfig(doublePinyinScheme) << "\n";
             fout << "conversion=" << chineseConversionToConfig(conversion) << "\n";
+            fout << "mixedChineseEnglishInput=" << (mixedChineseEnglishInput ? 1 : 0) << "\n";
             fout << "bgColor=" << (unsigned long)bgColor << "\n";
             fout << "borderColor=" << (unsigned long)borderColor << "\n";
             fout << "textColor=" << (unsigned long)textColor << "\n";
@@ -299,11 +303,12 @@ struct PinyinSettings {
             try { return std::stoi(s); } catch (...) { return def; }
         };
 
-        if (key == "configVersion") configVersion = safeStoi(val, 3);
+        if (key == "configVersion") configVersion = safeStoi(val, 4);
         else if (key == "inputMode") inputMode = inputModeFromConfig(val);
         else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
         else if (key == "conversion") conversion = chineseConversionFromConfig(val);
         else if (key == "useTraditional") conversion = boolValue(val) ? ChineseConversion::OpenCCStandard : ChineseConversion::None;
+        else if (key == "mixedChineseEnglishInput") mixedChineseEnglishInput = boolValue(val);
         else if (key == "bgColor") bgColor = (COLORREF)safeStoul(val, RGB(0xF0,0xF5,0xF0));
         else if (key == "borderColor") borderColor = (COLORREF)safeStoul(val, RGB(0x96,0xC6,0x96));
         else if (key == "textColor") textColor = (COLORREF)safeStoul(val, RGB(0x28,0x3D,0x28));
@@ -336,9 +341,11 @@ struct PinyinSettings {
     }
 
     bool loadFromJsonFile(const std::string& path) {
-        configVersion = 2;
+        configVersion = 4;
         inputMode = InputMode::FullPinyin;
         doublePinyinScheme = DoublePinyinScheme::Natural;
+        conversion = ChineseConversion::None;
+        mixedChineseEnglishInput = false;
 
         std::ifstream fin(path);
         if (!fin.is_open()) return false;
@@ -386,6 +393,7 @@ struct PinyinSettings {
             fout << "  \"inputMode\": \"" << jsonEscape(inputModeToConfig(inputMode)) << "\",\n";
             fout << "  \"doublePinyinScheme\": \"" << jsonEscape(doublePinyinSchemeToConfig(doublePinyinScheme)) << "\",\n";
             fout << "  \"conversion\": \"" << chineseConversionToConfig(conversion) << "\",\n";
+            fout << "  \"mixedChineseEnglishInput\": " << (mixedChineseEnglishInput ? "true" : "false") << ",\n";
             fout << "  \"bgColor\": " << (unsigned long)bgColor << ",\n";
             fout << "  \"borderColor\": " << (unsigned long)borderColor << ",\n";
             fout << "  \"textColor\": " << (unsigned long)textColor << ",\n";

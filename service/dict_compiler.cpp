@@ -43,6 +43,167 @@ using CharPinyinMap = std::unordered_map<std::string, std::vector<std::pair<std:
 static int g_maxChars = 16;
 static int g_phraseMinFreq = 500;
 
+static std::string trimAscii(std::string value) {
+    while (!value.empty() &&
+           (value.back() == '\r' || value.back() == '\n' || value.back() == ' ' || value.back() == '\t')) {
+        value.pop_back();
+    }
+    size_t first = 0;
+    while (first < value.size() && (value[first] == ' ' || value[first] == '\t')) ++first;
+    return first == 0 ? value : value.substr(first);
+}
+
+static std::string asciiLower(std::string value) {
+    for (char& ch : value) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return value;
+}
+
+static bool asciiAlphaOnly(const std::string& value) {
+    if (value.empty()) return false;
+    for (unsigned char ch : value) {
+        if (ch < 'a' || ch > 'z') return false;
+    }
+    return true;
+}
+
+// Reverse dictionaries use "candidate <TAB> input [<TAB> weight]".
+// No weight is deliberately stored as 0, distinct from an explicit weight.
+static int loadReverseTableFile(const std::string& fp, bool yamlHeader,
+                                std::vector<RawEntry>& out) {
+    std::ifstream f(fp, std::ios::binary);
+    if (!f.is_open()) return 0;
+    bool inData = !yamlHeader;
+    int count = 0;
+    std::string line;
+    while (std::getline(f, line)) {
+        line = trimAscii(std::move(line));
+        if (line.empty()) continue;
+        if (yamlHeader) {
+            if (line == "---") { inData = false; continue; }
+            if (line == "...") { inData = true; continue; }
+        }
+        if (!inData || line[0] == '#') continue;
+        size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        std::string candidate = trimAscii(line.substr(0, t1));
+        std::string rest = line.substr(t1 + 1);
+        size_t t2 = rest.find('\t');
+        std::string code = asciiLower(trimAscii(
+            t2 == std::string::npos ? rest : rest.substr(0, t2)));
+        int32_t weight = 0;
+        if (t2 != std::string::npos) {
+            try { weight = std::stoi(trimAscii(rest.substr(t2 + 1))); }
+            catch (...) { weight = 0; }
+        }
+        if (candidate.empty() || !asciiAlphaOnly(code)) continue;
+        out.push_back({code, candidate, weight});
+        ++count;
+    }
+    return count;
+}
+
+static bool writeDictionary(const std::string& output,
+                            std::vector<RawEntry>& all,
+                            const char* label) {
+    std::unordered_map<std::string, std::vector<std::pair<std::string, int32_t>>> grp;
+    for (const auto& e : all) grp[e.pinyin].push_back({e.word, e.freq});
+    for (auto& kv : grp) {
+        auto& vec = kv.second;
+        std::unordered_map<std::string, int32_t> best;
+        for (const auto& p : vec) {
+            auto it = best.find(p.first);
+            if (it == best.end() || p.second > it->second) best[p.first] = p.second;
+        }
+        vec.clear();
+        for (const auto& p : best) vec.push_back(p);
+        std::stable_sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) {
+            return a.second > b.second;
+        });
+    }
+
+    std::vector<std::string> keys;
+    keys.reserve(grp.size());
+    for (const auto& kv : grp) keys.push_back(kv.first);
+    std::sort(keys.begin(), keys.end());
+
+    std::unordered_map<std::string, uint32_t> strMap;
+    std::vector<char> strPool;
+    auto intern = [&](const std::string& word) -> uint32_t {
+        auto it = strMap.find(word);
+        if (it != strMap.end()) return it->second;
+        uint32_t offset = static_cast<uint32_t>(strPool.size());
+        strPool.insert(strPool.end(), word.begin(), word.end());
+        strPool.push_back('\0');
+        strMap[word] = offset;
+        return offset;
+    };
+
+    std::vector<uint32_t> keyOffsets;
+    std::vector<uint32_t> keyStarts;
+    std::vector<uint32_t> keyCounts;
+    std::vector<DictFileEntry> entries;
+    std::vector<char> keyPool;
+    uint32_t maxKeyBytes = 0;
+    for (const auto& key : keys) {
+        keyOffsets.push_back(static_cast<uint32_t>(keyPool.size()));
+        keyPool.insert(keyPool.end(), key.begin(), key.end());
+        keyPool.push_back('\0');
+        keyStarts.push_back(static_cast<uint32_t>(entries.size()));
+        const auto& values = grp[key];
+        keyCounts.push_back(static_cast<uint32_t>(values.size()));
+        maxKeyBytes = (std::max)(maxKeyBytes, static_cast<uint32_t>(key.size()));
+        for (const auto& value : values) {
+            entries.push_back({intern(value.first), value.second});
+        }
+    }
+
+    const uint32_t kiOff = sizeof(DictFileHeader);
+    const uint32_t ksOff = kiOff + static_cast<uint32_t>(keyOffsets.size() * 4);
+    const uint32_t kcOff = ksOff + static_cast<uint32_t>(keyStarts.size() * 4);
+    const uint32_t eiOff = kcOff + static_cast<uint32_t>(keyCounts.size() * 4);
+    const uint32_t kpOff = eiOff + static_cast<uint32_t>(entries.size() * sizeof(DictFileEntry));
+    const uint32_t spOff = kpOff + static_cast<uint32_t>(keyPool.size());
+    const uint32_t total = spOff + static_cast<uint32_t>(strPool.size());
+
+    std::vector<uint8_t> buffer(total, 0);
+    DictFileHeader* header = reinterpret_cast<DictFileHeader*>(buffer.data());
+    memset(header, 0, sizeof(DictFileHeader));
+    header->magic = DICT_BIN_MAGIC;
+    header->version = 3;
+    header->total_file_size = total;
+    header->root_base = static_cast<uint32_t>(keys.size());
+    header->entry_count = static_cast<uint32_t>(entries.size());
+    header->string_pool_offset = spOff;
+    header->string_pool_size = static_cast<uint32_t>(strPool.size());
+    header->base_array_offset = kiOff;
+    header->check_array_offset = ksOff;
+    header->entry_offset_array_offset = kcOff;
+    header->entry_index_offset = eiOff;
+    header->reserved[0] = kpOff;
+    header->reserved[1] = static_cast<uint32_t>(keyPool.size());
+    header->reserved[2] = maxKeyBytes;
+
+    if (!keyOffsets.empty()) memcpy(buffer.data() + kiOff, keyOffsets.data(), keyOffsets.size() * 4);
+    if (!keyStarts.empty()) memcpy(buffer.data() + ksOff, keyStarts.data(), keyStarts.size() * 4);
+    if (!keyCounts.empty()) memcpy(buffer.data() + kcOff, keyCounts.data(), keyCounts.size() * 4);
+    if (!entries.empty()) memcpy(buffer.data() + eiOff, entries.data(), entries.size() * sizeof(DictFileEntry));
+    if (!keyPool.empty()) memcpy(buffer.data() + kpOff, keyPool.data(), keyPool.size());
+    if (!strPool.empty()) memcpy(buffer.data() + spOff, strPool.data(), strPool.size());
+
+    FILE* file = fopen(output.c_str(), "wb");
+    if (!file) {
+        fprintf(stderr, "ERROR: cannot create %s\n", output.c_str());
+        return false;
+    }
+    const bool ok = fwrite(buffer.data(), 1, total, file) == total;
+    fclose(file);
+    if (!ok) return false;
+    printf("%s: keys=%zu entries=%zu size=%u bytes\n", label, keys.size(), entries.size(), total);
+    return true;
+}
+
 std::string generatePinyin(const std::string& word, const CharPinyinMap& charMap) {
     auto chars = utf8SplitChars(word); if (chars.empty()) return "";
     std::string result;
@@ -98,13 +259,19 @@ int loadRimeFile(const std::string& fp, bool addAbbrev, bool buildCharMap,
 
 int main(int argc, char* argv[]) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: dict_compiler <indir> <out.bin> [--max-chars N] [--phrase-min-freq N] [--hotwords N]\n");
+        fprintf(stderr, "Usage: dict_compiler <indir> <out.bin> [--schema cn|en|mixed|mixed-csv] [--outdir DIR] [--max-chars N] [--phrase-min-freq N] [--hotwords N]\n");
         return 1;
     }
     std::string id = argv[1], op = argv[2];
     int hotCount = 0;
+    std::string schema = "cn";
+    std::string outDir;
     for (int i = 3; i < argc; ++i) {
-        if (strcmp(argv[i], "--max-chars") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--schema") == 0 && i + 1 < argc) {
+            schema = argv[++i];
+        } else if (strcmp(argv[i], "--outdir") == 0 && i + 1 < argc) {
+            outDir = argv[++i];
+        } else if (strcmp(argv[i], "--max-chars") == 0 && i + 1 < argc) {
             g_maxChars = atoi(argv[++i]); if (g_maxChars < 1) g_maxChars = 1;
         } else if (strcmp(argv[i], "--phrase-min-freq") == 0 && i + 1 < argc) {
             g_phraseMinFreq = atoi(argv[++i]); if (g_phraseMinFreq < 0) g_phraseMinFreq = 0;
@@ -113,6 +280,39 @@ int main(int argc, char* argv[]) {
         }
     }
     if (!id.empty() && id.back() != '\\' && id.back() != '/') id += '\\';
+    if (schema == "en" || schema == "mixed" || schema == "mixed-csv") {
+        if (schema == "mixed-csv") {
+            const char* names[] = {
+                "cn_en_abc.txt", "cn_en_double_pinyin.txt", "cn_en_flypy.txt",
+                "cn_en_jiajia.txt", "cn_en_mspy.txt", "cn_en_sogou.txt",
+                "cn_en_ziguang.txt"
+            };
+            for (const char* name : names) {
+                std::string base = name;
+                size_t dot = base.rfind('.');
+                if (dot != std::string::npos) base.resize(dot);
+                std::vector<RawEntry> entries;
+                int loaded = loadReverseTableFile(id + name, false, entries);
+                std::string target = outDir.empty() ? base + ".bin" : outDir + "\\" + base + ".bin";
+                if (!writeDictionary(target, entries, base.c_str())) return 1;
+                printf("  %s: %d source rows\n", name, loaded);
+            }
+            printf("Done.\n");
+            return 0;
+        }
+        std::vector<RawEntry> all;
+        if (schema == "en") {
+            loadReverseTableFile(id + "en.dict.yaml", true, all);
+            loadReverseTableFile(id + "en_ext.dict.yaml", true, all);
+        } else {
+            loadReverseTableFile(id + "cn_en.txt", false, all);
+        }
+        std::string target = op;
+        if (!outDir.empty()) {
+            target = outDir + (schema == "en" ? "\\en_dict.bin" : "\\cn_en.bin");
+        }
+        return writeDictionary(target, all, schema == "en" ? "en_dict" : "cn_en") ? 0 : 1;
+    }
     printf("Dict Compiler v3 (sorted array, max-chars=%d, phrase-min-freq=%d)\n",
            g_maxChars, g_phraseMinFreq);
 

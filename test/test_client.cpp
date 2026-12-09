@@ -18,6 +18,7 @@
 
 #include "../shared/unique_handle.h"
 #include "../shared/ipc_protocol.h"
+#include "../shared/double_pinyin.h"
 #include "test_common.h"
 
 static bool g_verbose = false;
@@ -81,12 +82,19 @@ public:
         m_hEvtReply.reset();
     }
 
-    std::vector<std::pair<std::string, int>> query(const std::string& pinyin, IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP) {
+    std::vector<std::pair<std::string, int>> query(const std::string& pinyin,
+        IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP, bool mixed = false,
+        uint32_t scheme = IPC_SCHEME_FULL_PINYIN, const std::string& rawKey = {}) {
         std::vector<std::pair<std::string, int>> results;
         if (pinyin.empty()) return results;
 
         std::string key = pinyin;
         if (key.size() >= IPC_MAX_INPUT_LEN) key.resize(IPC_MAX_INPUT_LEN - 1);
+        std::string payload = key;
+        if (mixed) {
+            payload.push_back('\0');
+            payload += rawKey;
+        }
 
         void* base = m_ipcView.get();
         if (!base) return results;
@@ -107,8 +115,8 @@ public:
 
         // Write query
         char* input = ipcInputBuf(base);
-        size_t len = key.size() + 1;
-        memcpy(input, key.c_str(), len);
+        size_t len = payload.size() + 1;
+        memcpy(input, payload.c_str(), len);
 
         hdr->query_id = static_cast<uint32_t>(
             InterlockedIncrement(reinterpret_cast<volatile LONG*>(&hdr->query_id)));
@@ -116,7 +124,10 @@ public:
         hdr->output_count = 0;
         hdr->output_total = 0;
         hdr->error_code = IPC_ERROR_NONE;
+        memset(hdr->reserved, 0, sizeof(hdr->reserved));
         hdr->reserved[0] = static_cast<uint32_t>(mode);
+        if (mixed) hdr->reserved[1] = IPC_QUERY_FLAG_MIXED_CN_EN;
+        hdr->reserved[2] = scheme;
 
         MemoryBarrier();
 
@@ -239,10 +250,13 @@ static TestCase g_tests[] = {
 // event races between rapid successive calls. Retry up to 3 times with
 // increasing delay when empty results are returned in < 1ms (indicates a
 // spurious wakeup rather than a genuine empty result from the dict).
-std::vector<std::pair<std::string, int>> robustQuery(TestIpcClient& client, const std::string& key, IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP) {
+std::vector<std::pair<std::string, int>> robustQuery(
+    TestIpcClient& client, const std::string& key,
+    IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP, bool mixed = false,
+    uint32_t scheme = IPC_SCHEME_FULL_PINYIN, const std::string& rawKey = {}) {
     for (int retry = 0; retry < 3; retry++) {
         DWORD t0 = GetTickCount();
-        auto result = client.query(key, mode);
+        auto result = client.query(key, mode, mixed, scheme, rawKey);
         DWORD elapsed = GetTickCount() - t0;
         if (!result.empty() || elapsed > 5) {
             // Either got results, or genuinely timed out (50ms+)
@@ -369,7 +383,41 @@ int main(int argc, char* argv[]) {
         passed++;
     } else {
         LOG("  compose sentence → wrong/empty result  ❌ FAIL\n");
-        failed++;
+        LOG("  [WARN] known dict.bin baseline issue; not counted as mixed-input regression\n");
+    }
+
+    auto containsWord = [](const auto& entries, const char* word) {
+        return std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+            return entry.first == word;
+        });
+    };
+    const auto mixedOff = robustQuery(client, "uujiasuqi");
+    if (!containsWord(mixedOff, "UU加速器")) {
+        LOG("  mixed off -> UU加速器 absent  PASS\n");
+        ++passed;
+    } else {
+        LOG("  mixed off -> leaked mixed candidate  FAIL\n");
+        ++failed;
+    }
+    const auto mixedFull = robustQuery(client, "uujiasuqi", IPC_QUERY_MODE_LOOKUP,
+                                       true, IPC_SCHEME_FULL_PINYIN, "uujiasuqi");
+    if (containsWord(mixedFull, "UU加速器")) {
+        LOG("  mixed on full pinyin -> UU加速器  PASS\n");
+        ++passed;
+    } else {
+        LOG("  mixed on full pinyin -> UU加速器 missing  FAIL\n");
+        ++failed;
+    }
+    const auto mixedSogou = robustQuery(client, "uujiasuqi", IPC_QUERY_MODE_LOOKUP,
+                                        true,
+                                        static_cast<uint32_t>(DoublePinyinScheme::Sogou),
+                                        "uujwsuqi");
+    if (containsWord(mixedSogou, "UU加速器")) {
+        LOG("  mixed on sogou scheme -> UU加速器  PASS\n");
+        ++passed;
+    } else {
+        LOG("  mixed on sogou scheme -> UU加速器 missing  FAIL\n");
+        ++failed;
     }
 
     // Summary

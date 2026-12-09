@@ -27,6 +27,7 @@
 #include "../shared/install_state.h"
 #include "pinyin_version.h"
 #include "../shared/runtime_paths.h"
+#include "../shared/double_pinyin.h"
 
 // ── Logging helper ──────────────────────────────────────────────────────
 // The service is started hidden by the installer and by Task Scheduler, so
@@ -310,6 +311,11 @@ public:
         }
         LOG("OK: Dictionary loaded (%zu states, %zu entries)",
             m_dictReader.stateCount(), m_dictReader.entryCount());
+        m_dataDir = dictBinPath;
+        const size_t slash = m_dataDir.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) m_dataDir.resize(slash + 1);
+        else m_dataDir.clear();
+        loadOptionalDictionarys();
 
         // Load hot word cache (e.g. dict_hotwords.bin)
         {
@@ -392,6 +398,12 @@ public:
         if (m_hEvtQuery.valid()) SetEvent(m_hEvtQuery.get());
         m_dictView.reset();
         m_dictMapping.reset();
+        for (auto& mixedView : m_schemeMixedView) mixedView.reset();
+        for (auto& mixedMapping : m_schemeMixedMapping) mixedMapping.reset();
+        m_fullMixedView.reset();
+        m_fullMixedMapping.reset();
+        m_enView.reset();
+        m_enMapping.reset();
         m_ipcView.reset();
         m_ipcMapping.reset();
         m_hEvtQuery.reset();
@@ -580,6 +592,17 @@ private:
         char* input = ipcInputBuf(base);
         input[IPC_MAX_INPUT_LEN - 1] = '\0';
         std::string query(input, strnlen(input, inputLen));
+        std::string rawSchemeKey;
+        const bool mixedEnabled = (hdr->reserved[1] & IPC_QUERY_FLAG_MIXED_CN_EN) != 0;
+        const uint32_t queryScheme = hdr->reserved[2];
+        if (mixedEnabled) {
+            const size_t canonicalLen = strnlen(input, inputLen);
+            if (canonicalLen + 1 < inputLen) {
+                rawSchemeKey.assign(input + canonicalLen + 1,
+                                    strnlen(input + canonicalLen + 1,
+                                            inputLen - canonicalLen - 1));
+            }
+        }
 
         if (!m_dictReader.isReady()) {
             hdr->error_code = IPC_ERROR_DICT_NOT_READY;
@@ -619,7 +642,30 @@ private:
             }
         } else {
             // Combined exact + prefix lookup (shared logic in BinaryDictReader::query)
-            sorted = m_dictReader.query(query, IPC_MAX_CANDIDATES);
+            std::unordered_map<std::string, int> exactMap;
+            uint32_t exactCount = 0;
+            const DictFileEntry* exact = m_dictReader.find(query, exactCount);
+            if (exact) {
+                for (uint32_t i = 0; i < exactCount; ++i) {
+                    const char* word = m_dictReader.getWord(exact[i].word_offset);
+                    if (!word || !word[0]) continue;
+                    auto& frequency = exactMap[word];
+                    frequency = (std::max)(frequency, exact[i].frequency);
+                }
+            }
+            std::vector<std::pair<std::string, int>> ordinaryExact(exactMap.begin(), exactMap.end());
+            std::stable_sort(ordinaryExact.begin(), ordinaryExact.end(),
+                [](const auto& a, const auto& b) { return a.second > b.second; });
+            std::unordered_set<std::string> exactWords;
+            for (const auto& item : ordinaryExact) exactWords.insert(item.first);
+            std::unordered_map<std::string, int> prefixMap;
+            m_dictReader.prefixSearch(query, prefixMap, 4, 0);
+            std::vector<std::pair<std::string, int>> ordinaryPrefix;
+            for (const auto& item : prefixMap) {
+                if (!exactWords.count(item.first)) ordinaryPrefix.push_back(item);
+            }
+            std::stable_sort(ordinaryPrefix.begin(), ordinaryPrefix.end(),
+                [](const auto& a, const auto& b) { return a.second > b.second; });
 
             // Augment with hot cache (fast prefix-matched multi-char words)
             if (m_hotCache.isLoaded()) {
@@ -627,13 +673,34 @@ private:
                 // Merge: add hot words not already in sorted, with frequencies
                 // from the hot cache. Hot cache entries are sorted by freq desc.
                 std::unordered_set<std::string> seen;
-                for (auto& s : sorted) seen.insert(s.first);
+                for (auto& s : ordinaryExact) seen.insert(s.first);
+                for (auto& s : ordinaryPrefix) seen.insert(s.first);
                 for (auto& h : hotResults) {
                     if (seen.insert(h.first).second) {
-                        sorted.push_back(h);
+                        ordinaryPrefix.push_back(h);
                     }
                 }
             }
+            if (mixedEnabled) {
+                std::unordered_set<std::string> seen;
+                for (const auto& item : ordinaryExact) seen.insert(item.first);
+                for (const auto& item : ordinaryPrefix) seen.insert(item.first);
+                MixedCandidates mixed = collectMixedCandidates(query, rawSchemeKey, queryScheme, seen);
+                sorted = std::move(ordinaryExact);
+                sorted.insert(sorted.end(), mixed.exact.begin(), mixed.exact.end());
+                sorted.insert(sorted.end(), ordinaryPrefix.begin(), ordinaryPrefix.end());
+                sorted.insert(sorted.end(), mixed.prefix.begin(), mixed.prefix.end());
+            } else {
+                sorted = std::move(ordinaryExact);
+                sorted.insert(sorted.end(), ordinaryPrefix.begin(), ordinaryPrefix.end());
+            }
+        }
+
+        if (mixedEnabled && queryMode == IPC_QUERY_MODE_EXACT) {
+            std::unordered_set<std::string> seen;
+            for (const auto& item : sorted) seen.insert(item.first);
+            MixedCandidates mixed = collectMixedCandidates(query, rawSchemeKey, queryScheme, seen);
+            sorted.insert(sorted.end(), mixed.exact.begin(), mixed.exact.end());
         }
 
         // Write to output buffer
@@ -669,10 +736,108 @@ private:
         }
     }
 
+    bool attachDictionary(const std::wstring& path, unique_handle& mapping,
+                          scoped_unmap& view, BinaryDictReader& reader,
+                          const char* label) {
+        unique_handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        if (!file.valid()) return false;
+        unique_handle newMapping(CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+        if (!newMapping.valid()) return false;
+        void* newView = MapViewOfFile(newMapping.get(), FILE_MAP_READ, 0, 0, 0);
+        if (!newView) return false;
+        if (!reader.attach(newView)) {
+            UnmapViewOfFile(newView);
+            return false;
+        }
+        view.reset(newView);
+        mapping.reset(newMapping.release());
+        LOG("OK: %s loaded (%zu states, %zu entries)", label,
+            reader.stateCount(), reader.entryCount());
+        return true;
+    }
+
+    void loadOptionalDictionarys() {
+        if (m_dataDir.empty()) return;
+        attachDictionary(pinyin_paths::JoinPath(m_dataDir, L"en_dict.bin"),
+                         m_enMapping, m_enView, m_enDict, "en_dict.bin");
+        attachDictionary(pinyin_paths::JoinPath(m_dataDir, L"cn_en.bin"),
+                         m_fullMixedMapping, m_fullMixedView, m_fullMixedDict, "cn_en.bin");
+        const wchar_t* names[kDoublePinyinSchemeCount] = {
+            L"cn_en_double_pinyin.bin", L"cn_en_flypy.bin", L"cn_en_mspy.bin",
+            L"cn_en_sogou.bin", L"cn_en_abc.bin", L"cn_en_jiajia.bin",
+            L"cn_en_ziguang.bin"
+        };
+        for (size_t i = 0; i < kDoublePinyinSchemeCount; ++i) {
+            attachDictionary(pinyin_paths::JoinPath(m_dataDir, names[i]),
+                             m_schemeMixedMapping[i], m_schemeMixedView[i],
+                             m_schemeMixedDict[i], "double-pinyin mixed");
+        }
+    }
+
+    struct MixedCandidates {
+        std::vector<std::pair<std::string, int>> exact;
+        std::vector<std::pair<std::string, int>> prefix;
+    };
+
+    MixedCandidates collectMixedCandidates(const std::string& canonical,
+                                           const std::string& rawKey,
+                                           uint32_t scheme,
+                                           const std::unordered_set<std::string>& excluded) {
+        MixedCandidates result;
+        std::unordered_set<std::string> seen;
+        for (const auto& item : excluded) seen.insert(item);
+
+        auto appendExactPrefix = [&](BinaryDictReader& reader, const std::string& key,
+                                     int exactTier, bool allowPrefix) {
+            if (!reader.isReady() || key.empty()) return;
+            uint32_t exactCount = 0;
+            const DictFileEntry* exact = reader.find(key, exactCount);
+            std::unordered_set<std::string> exactWords;
+            if (exact) {
+                for (uint32_t i = 0; i < exactCount; ++i) {
+                    const char* word = reader.getWord(exact[i].word_offset);
+                    if (word && word[0]) exactWords.insert(word);
+                }
+            }
+            auto values = allowPrefix ? reader.queryMixed(key, 8, 24)
+                                      : reader.queryExact(key, 8);
+            for (const auto& item : values) {
+                if (!seen.insert(item.first).second) continue;
+                const bool exactMatch = exactWords.count(item.first) != 0;
+                int score = exactMatch ? exactTier : 0;
+                if (item.second > 0) score += (std::min)(item.second, 1000);
+                auto& target = exactMatch ? result.exact : result.prefix;
+                target.push_back({item.first, score});
+            }
+        };
+
+        appendExactPrefix(m_enDict, canonical.empty() ? rawKey : canonical, 100000, false);
+        BinaryDictReader* mixedReader = nullptr;
+        if (scheme == IPC_SCHEME_FULL_PINYIN) mixedReader = &m_fullMixedDict;
+        else if (scheme < kDoublePinyinSchemeCount) mixedReader = &m_schemeMixedDict[scheme];
+        if (mixedReader) {
+            appendExactPrefix(*mixedReader,
+                              scheme == IPC_SCHEME_FULL_PINYIN ? canonical : rawKey,
+                              90000, true);
+        }
+        return result;
+    }
+
     // ── Members ─────────────────────────────────────────────────────────
     unique_handle    m_dictMapping;
     scoped_unmap     m_dictView;
     BinaryDictReader m_dictReader;
+    BinaryDictReader m_enDict;
+    BinaryDictReader m_fullMixedDict;
+    BinaryDictReader m_schemeMixedDict[kDoublePinyinSchemeCount];
+    unique_handle m_enMapping;
+    unique_handle m_fullMixedMapping;
+    unique_handle m_schemeMixedMapping[kDoublePinyinSchemeCount];
+    scoped_unmap m_enView;
+    scoped_unmap m_fullMixedView;
+    scoped_unmap m_schemeMixedView[kDoublePinyinSchemeCount];
+    std::wstring m_dataDir;
     HotWordCache     m_hotCache;      // Top-N frequent multi-char words
     unique_handle    m_ipcMapping;
     scoped_unmap     m_ipcView;
@@ -755,7 +920,20 @@ int wmain(int argc, wchar_t* argv[])
     const bool hotwordsMissing = GetFileAttributesW(hotwordsPath.c_str()) == INVALID_FILE_ATTRIBUTES;
     const bool versionMatches = DictionaryVersionMatchesCurrentBuild();
     const bool pendingReboot = HasPendingRebootInstallState();
-    const bool rebuildRequired = dictMissing || hotwordsMissing || !versionMatches || pendingReboot;
+    const wchar_t* optionalNames[] = {
+        L"en_dict.bin", L"cn_en.bin", L"cn_en_double_pinyin.bin", L"cn_en_flypy.bin",
+        L"cn_en_mspy.bin", L"cn_en_sogou.bin", L"cn_en_abc.bin", L"cn_en_jiajia.bin",
+        L"cn_en_ziguang.bin"
+    };
+    bool optionalMissing = false;
+    const std::wstring dataDir = pinyin_paths::GetPinyinDataDirectoryW();
+    for (const wchar_t* name : optionalNames) {
+        if (GetFileAttributesW(pinyin_paths::JoinPath(dataDir, name).c_str()) == INVALID_FILE_ATTRIBUTES) {
+            optionalMissing = true;
+            break;
+        }
+    }
+    const bool rebuildRequired = dictMissing || hotwordsMissing || optionalMissing || !versionMatches || pendingReboot;
     bool dictionaryVersionVerified = !rebuildRequired;
 
     if (pendingReboot) {
@@ -766,6 +944,8 @@ int wmain(int argc, wchar_t* argv[])
             LOG("dict.bin NOT FOUND, attempting auto-compile...");
         } else if (hotwordsMissing) {
             LOG("dict_hotwords.bin NOT FOUND, rebuilding dictionary and hotword cache...");
+        } else if (optionalMissing) {
+            LOG("Optional English/mixed dictionaries missing, rebuilding all dictionaries...");
         } else if (!versionMatches) {
             LOG("Dictionary version marker does not match %ls, rebuilding...", PINYINIME_VERSION);
         }
@@ -801,7 +981,43 @@ int wmain(int argc, wchar_t* argv[])
                 if (compileSucceeded) {
                     LOG("dict.bin compiled successfully");
                     LOG("dict_hotwords.bin compiled successfully");
-                    dictionaryVersionVerified = WriteDictionaryVersionMarker();
+                    const std::wstring dataDir = pinyin_paths::GetPinyinDataDirectoryW();
+                    const std::wstring enDir = dir + L"en_dicts";
+                    const std::wstring optionalCommands[] = {
+                        L"\"" + compilerPath + L"\" \"" + enDir + L"\" \"" +
+                            pinyin_paths::JoinPath(dataDir, L"en_dict.bin") +
+                            L"\" --schema en --outdir \"" + dataDir + L"\"",
+                        L"\"" + compilerPath + L"\" \"" + enDir + L"\" \"" +
+                            pinyin_paths::JoinPath(dataDir, L"cn_en.bin") +
+                            L"\" --schema mixed-csv --outdir \"" + dataDir + L"\"",
+                        L"\"" + compilerPath + L"\" \"" + enDir + L"\" \"" +
+                            pinyin_paths::JoinPath(dataDir, L"cn_en.bin") +
+                            L"\" --schema mixed --outdir \"" + dataDir + L"\""
+                    };
+                    bool optionalCompileSucceeded = true;
+                    for (const auto& optionalCommand : optionalCommands) {
+                        STARTUPINFOW oi = {}; oi.cb = sizeof(oi);
+                        oi.dwFlags = STARTF_USESHOWWINDOW; oi.wShowWindow = SW_HIDE;
+                        PROCESS_INFORMATION op = {};
+                        std::vector<wchar_t> ob(optionalCommand.begin(), optionalCommand.end());
+                        ob.push_back(L'\0');
+                        if (CreateProcessW(nullptr, ob.data(), nullptr, nullptr, FALSE,
+                                           CREATE_NO_WINDOW, nullptr, dir.c_str(), &oi, &op)) {
+                            CloseHandle(op.hThread);
+                            const DWORD optionalWait = WaitForSingleObject(op.hProcess, 120000);
+                            DWORD optionalExit = 1;
+                            if (optionalWait == WAIT_OBJECT_0) GetExitCodeProcess(op.hProcess, &optionalExit);
+                            if (optionalWait != WAIT_OBJECT_0 || optionalExit != 0) {
+                                optionalCompileSucceeded = false;
+                                LOG("Optional dictionary compile failed: %ls", optionalCommand.c_str());
+                            }
+                            CloseHandle(op.hProcess);
+                        } else {
+                            optionalCompileSucceeded = false;
+                            LOG("Failed to launch optional dictionary compiler (err=%lu)", GetLastError());
+                        }
+                    }
+                    dictionaryVersionVerified = optionalCompileSucceeded && WriteDictionaryVersionMarker();
                     if (!dictionaryVersionVerified) {
                         LOG("WARN: dictionary compile succeeded but version marker write failed; "
                             "pending install state will be retained");

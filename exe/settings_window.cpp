@@ -50,6 +50,7 @@ enum UiId : int {
     CandidateCountControl,
     ToggleHotkeyControl,
     ConversionControl,
+    MixedChineseEnglishControl,
     VerticalLayoutControl,
     ChinesePunctuationControl,
 
@@ -510,7 +511,7 @@ struct SettingsWindow::Impl {
     void BuildLayout() {
         controls.clear();
         const int width = S(720, dpi);
-        const int height = S(480, dpi);
+        const int height = S(520, dpi);
         closeRect = MakeRect(680, 10, 708, 38, dpi);
 
         const int navXs[] = {16, 16, 16, 16, 16};
@@ -521,7 +522,7 @@ struct SettingsWindow::Impl {
                        MakeRect(navXs[i], navYs[i], navXs[i] + 140, navYs[i] + 40, dpi), -1);
         }
 
-        const RECT content = MakeRect(188, 56, 704, 432, dpi);
+        const RECT content = MakeRect(188, 56, 704, 472, dpi);
         if (panel == GeneralPanel) {
             AddControl(InputModeControl, UiKind::Segment,
                        MakeRect(468, 142, 632, 174, dpi), panel);
@@ -536,6 +537,8 @@ struct SettingsWindow::Impl {
                        MakeRect(284, 358, 456, 390, dpi), panel);
             AddControl(ChinesePunctuationControl, UiKind::Switch,
                        MakeRect(476, 358, 660, 390, dpi), panel);
+            AddControl(MixedChineseEnglishControl, UiKind::Switch,
+                       MakeRect(224, 398, 452, 426, dpi), panel);
         } else if (panel == AppearancePanel) {
             AddControl(SkinControl, UiKind::Combo,
                        MakeRect(254, 278, 414, 308, dpi), panel);
@@ -745,6 +748,7 @@ struct SettingsWindow::Impl {
         switch (id) {
         case VerticalLayoutControl: return settings.verticalLayout;
         case ChinesePunctuationControl: return settings.chinesePunctuation;
+        case MixedChineseEnglishControl: return settings.mixedChineseEnglishInput;
         case ShowGearControl: return settings.showSettingsGear;
         case RoundedCornerControl: return settings.roundedCorner;
         case FuzzyZControl: return settings.fuzzyZ_Zh;
@@ -770,6 +774,7 @@ struct SettingsWindow::Impl {
         switch (id) {
         case VerticalLayoutControl: settings.verticalLayout = value; break;
         case ChinesePunctuationControl: settings.chinesePunctuation = value; break;
+        case MixedChineseEnglishControl: settings.mixedChineseEnglishInput = value; break;
         case ShowGearControl: settings.showSettingsGear = value; break;
         case RoundedCornerControl: settings.roundedCorner = value; break;
         case FuzzyZControl: settings.fuzzyZ_Zh = value; break;
@@ -795,6 +800,7 @@ struct SettingsWindow::Impl {
         switch (id) {
         case VerticalLayoutControl: return L"竖排候选框";
         case ChinesePunctuationControl: return L"中文标点";
+        case MixedChineseEnglishControl: return L"中英文混合输入";
         case ShowGearControl: return L"显示设置齿轮";
         case RoundedCornerControl: return L"圆角候选框";
         case FuzzyZControl: return L"z ↔ zh";
@@ -1111,7 +1117,7 @@ struct SettingsWindow::Impl {
                      MakeRect(430, 216, 632, 236, dpi), fontTiny, theme.muted,
                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        DrawCard(hdc, MakeRect(208, 250, 684, 400, dpi));
+        DrawCard(hdc, MakeRect(208, 250, 684, 440, dpi));
         DrawTextLine(hdc, L"候选与语言", MakeRect(224, 258, 450, 280, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"候选词数量", MakeRect(224, 282, 470, 312, dpi),
@@ -1215,17 +1221,17 @@ struct SettingsWindow::Impl {
     }
 
     void DrawStatusBar(HDC hdc) {
-        RECT line{S(0, dpi), S(439, dpi), S(720, dpi), S(440, dpi)};
+        RECT line{S(0, dpi), S(479, dpi), S(720, dpi), S(480, dpi)};
         HBRUSH lineBrush = CreateSolidBrush(theme.border);
         FillRect(hdc, &line, lineBrush);
         DeleteObject(lineBrush);
 
         Graphics graphics(hdc);
         graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-        FillCircle(graphics, MakeRect(18, 455, 26, 463, dpi), statusColor);
-        DrawTextLine(hdc, statusText, MakeRect(33, 444, 540, 478, dpi),
+        FillCircle(graphics, MakeRect(18, 495, 26, 503, dpi), statusColor);
+        DrawTextLine(hdc, statusText, MakeRect(33, 484, 540, 518, dpi),
                      fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        DrawTextLine(hdc, std::wstring(L"极简拼音输入法 ") + PINYINIME_VERSION, MakeRect(472, 444, 570, 478, dpi),
+        DrawTextLine(hdc, std::wstring(L"极简拼音输入法 ") + PINYINIME_VERSION, MakeRect(472, 484, 570, 518, dpi),
                      fontTiny, RGB(144, 157, 145), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -1269,23 +1275,23 @@ struct SettingsWindow::Impl {
     }
 
     void DrawWindow(HDC hdc) {
-        RECT client{0, 0, S(720, dpi), S(480, dpi)};
+        RECT client{0, 0, S(720, dpi), S(520, dpi)};
         HBRUSH background = CreateSolidBrush(theme.window);
         FillRect(hdc, &client, background);
         DeleteObject(background);
         DrawTitleBar(hdc);
 
         HBRUSH sidebarBrush = CreateSolidBrush(theme.sidebar);
-        RECT sidebar{0, S(44, dpi), S(172, dpi), S(440, dpi)};
+        RECT sidebar{0, S(44, dpi), S(172, dpi), S(480, dpi)};
         FillRect(hdc, &sidebar, sidebarBrush);
         DeleteObject(sidebarBrush);
 
         HBRUSH sidebarLineBrush = CreateSolidBrush(theme.border);
-        RECT sidebarLine{S(171, dpi), S(44, dpi), S(172, dpi), S(440, dpi)};
+        RECT sidebarLine{S(171, dpi), S(44, dpi), S(172, dpi), S(480, dpi)};
         FillRect(hdc, &sidebarLine, sidebarLineBrush);
         DeleteObject(sidebarLineBrush);
 
-        RECT content = MakeRect(188, 56, 704, 432, dpi);
+        RECT content = MakeRect(188, 56, 704, 472, dpi);
         Graphics graphics(hdc);
         graphics.SetSmoothingMode(SmoothingModeAntiAlias);
         FillRoundRect(graphics, content, S(12, dpi), theme.card);
@@ -1322,9 +1328,9 @@ struct SettingsWindow::Impl {
         const int width = std::max<int>(static_cast<int>(control->rect.right - control->rect.left), S(150, dpi));
         int left = control->rect.left;
         int top = control->rect.bottom + S(4, dpi);
-        if (top + height > S(432, dpi)) top = control->rect.top - height - S(4, dpi);
+        if (top + height > S(472, dpi)) top = control->rect.top - height - S(4, dpi);
         left = std::clamp(left, S(8, dpi), S(712, dpi) - width);
-        top = std::clamp(top, S(50, dpi), S(432, dpi) - height);
+        top = std::clamp(top, S(50, dpi), S(472, dpi) - height);
         popupRect = RECT{left, top, left + width, top + height};
         for (int i = 0; i < visible; ++i) {
             popupItemRects.push_back(RECT{
@@ -1595,6 +1601,7 @@ struct SettingsWindow::Impl {
             return;
         case VerticalLayoutControl:
         case ChinesePunctuationControl:
+        case MixedChineseEnglishControl:
         case ShowGearControl:
         case RoundedCornerControl:
         case FuzzyZControl:
@@ -2078,7 +2085,7 @@ void SettingsWindow::show(HINSTANCE instance, HWND parent, SettingsWindowCallbac
     self->dpi = dpi;
 
     const int width = S(720, dpi);
-    const int height = S(480, dpi);
+    const int height = S(520, dpi);
     HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW,
         kSettingsClass, kSettingsTitle, WS_POPUP | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, width, height,

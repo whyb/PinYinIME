@@ -23,6 +23,13 @@ int main(int argc, char* argv[]) {
     //   Without query: run built-in test suite
     const char* singleQuery = nullptr;
     int dictArg = 1;
+    if (argc >= 2 && (strchr(argv[1], '\\') || strchr(argv[1], '/'))) {
+        dictArg = 1;
+        if (argc >= 3) singleQuery = argv[2];
+    } else if (argc == 2 && strlen(argv[1]) <= 32) {
+        singleQuery = argv[1];
+        dictArg = 2;
+    }
     if (argc >= 2 && argv[1][0] != '\0' &&
         !(argv[1][0] >= 'A' && argv[1][0] <= 'Z') &&
         !(argv[1][0] >= 'a' && argv[1][0] <= 'z') == false) {

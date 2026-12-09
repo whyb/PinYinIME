@@ -42,6 +42,12 @@ public:
         Entry(const std::string& w, int f) : word(w), freq(f) {}
     };
 
+    struct MixedQuery {
+        bool enabled = false;
+        uint32_t scheme = IPC_SCHEME_FULL_PINYIN;
+        std::string rawSchemeKey;
+    };
+
     DictClient() = default;
 
     // ── Initialize: connect to the dict service ──────────────────────────
@@ -83,13 +89,18 @@ public:
     // Returns empty vector if key not found, service unreachable, or timeout.
 
     std::vector<Entry> find(const std::string& key) {
+        return find(key, MixedQuery{});
+    }
+
+    std::vector<Entry> find(const std::string& key, const MixedQuery& mixed) {
         std::vector<Entry> result;
 
         if (key.empty()) return result;
         ensureConnected();
         if (!m_ipc.isConnected()) return result;
 
-        auto candidates = m_ipc.query(key);
+        auto candidates = m_ipc.query(key, IPC_QUERY_MODE_LOOKUP, mixed.enabled,
+                                      mixed.scheme, mixed.rawSchemeKey);
         result.reserve(candidates.size());
         for (auto& c : candidates) {
             result.emplace_back(std::move(c.first), c.second);

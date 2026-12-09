@@ -179,6 +179,7 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
     const std::wstring installDir = NormalizeDirectory(installDirectory);
     const std::wstring compiler = pinyin_paths::JoinPath(installDir, L"dict_compiler.exe");
     const std::wstring cnDicts = pinyin_paths::JoinPath(installDir, L"cn_dicts");
+    const std::wstring enDicts = pinyin_paths::JoinPath(installDir, L"en_dicts");
     const std::wstring dict = pinyin_paths::GetPinyinDictPathW();
     const std::wstring hotwords = pinyin_paths::GetPinyinHotwordsPathW();
 
@@ -186,13 +187,8 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
         if (detail) *detail = L"无法创建 ProgramData\\PinyinIME";
         return false;
     }
-    if (DictionaryVersionMatches()) {
-        if (detail) *detail = L"词库已是最新版本，跳过编译";
-        AppendLog(L"Dictionary compile skipped: version matches");
-        return true;
-    }
-    if (!FileExists(compiler) || !DirectoryExists(cnDicts)) {
-        if (detail) *detail = L"安装目录缺少 dict_compiler.exe 或 cn_dicts";
+    if (!FileExists(compiler) || !DirectoryExists(cnDicts) || !DirectoryExists(enDicts)) {
+        if (detail) *detail = L"安装目录缺少 dict_compiler.exe、cn_dicts 或 en_dicts";
         return false;
     }
 
@@ -250,6 +246,31 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
         DeleteFileW(tempHotwords.c_str());
         CloseHandle(compileLock);
         if (detail) *detail = L"无法发布新词库，旧词库已保留";
+        return false;
+    }
+    const std::wstring mixedOut = pinyin_paths::GetPinyinDataDirectoryW();
+    const std::wstring mixedCommand = L"\"" + compiler + L"\" \"" + enDicts + L"\" \"" +
+        pinyin_paths::JoinPath(mixedOut, L"en_dict.bin") + L"\" --schema en --outdir \"" + mixedOut + L"\"";
+    ProcessResult mixed = RunProcessCapture(mixedCommand, installDir, 10 * 60 * 1000);
+    if (mixed.exitCode != 0) {
+        CloseHandle(compileLock);
+        if (detail) *detail = L"中英文混合词库编译失败";
+        return false;
+    }
+    const std::wstring allMixedCommand = L"\"" + compiler + L"\" \"" + enDicts + L"\" \"" +
+        pinyin_paths::JoinPath(mixedOut, L"cn_en.bin") + L"\" --schema mixed-csv --outdir \"" + mixedOut + L"\"";
+    ProcessResult mixedAll = RunProcessCapture(allMixedCommand, installDir, 10 * 60 * 1000);
+    if (mixedAll.exitCode != 0) {
+        CloseHandle(compileLock);
+        if (detail) *detail = L"中英文混合词库编译失败";
+        return false;
+    }
+    const std::wstring fullMixedCommand = L"\"" + compiler + L"\" \"" + enDicts + L"\" \"" +
+        pinyin_paths::JoinPath(mixedOut, L"cn_en.bin") + L"\" --schema mixed --outdir \"" + mixedOut + L"\"";
+    ProcessResult fullMixed = RunProcessCapture(fullMixedCommand, installDir, 10 * 60 * 1000);
+    if (fullMixed.exitCode != 0) {
+        CloseHandle(compileLock);
+        if (detail) *detail = L"中英文混合词库编译失败";
         return false;
     }
     CloseHandle(compileLock);

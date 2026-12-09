@@ -134,9 +134,13 @@ set_target_properties(PinyinIMETSF PROPERTIES
 # 复制词库到 DLL 输出目录
 add_custom_command(TARGET PinyinIMETSF POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:PinyinIMETSF>/cn_dicts"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:PinyinIMETSF>/en_dicts"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts"
         "$<TARGET_FILE_DIR:PinyinIMETSF>/cn_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_SOURCE_DIR}/rime-ice/en_dicts"
+        "$<TARGET_FILE_DIR:PinyinIMETSF>/en_dicts"
     COMMENT "Copying rime-ice dictionaries to DLL output..."
 )
 
@@ -195,9 +199,13 @@ endforeach()
 
 add_custom_command(TARGET PinyinIME POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:PinyinIME>/cn_dicts"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:PinyinIME>/en_dicts"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts"
         "$<TARGET_FILE_DIR:PinyinIME>/cn_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_SOURCE_DIR}/rime-ice/en_dicts"
+        "$<TARGET_FILE_DIR:PinyinIME>/en_dicts"
     ${PINYINIME_BATCH_COPY_COMMANDS}
     COMMENT "Copying rime-ice dictionaries and optional batch files to EXE output..."
 )
@@ -431,8 +439,8 @@ add_custom_target(installer_payload
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:dict_compiler>" "${PINYINIME_LOCAL_STAGE}/dict_compiler.exe"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMEUninstaller>" "${PINYINIME_LOCAL_STAGE}/uninstaller.exe"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts" "${PINYINIME_LOCAL_STAGE}/cn_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/rime-ice/en_dicts" "${PINYINIME_LOCAL_STAGE}/en_dicts"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${PINYINIME_OPENCC_RUNTIME}" "${PINYINIME_LOCAL_STAGE}/opencc"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/opencc/LICENSE" "${PINYINIME_LOCAL_STAGE}/OPENCC_LICENSE"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${PINYINIME_LOCAL_STAGE}/LICENSE"
     DEPENDS PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler PinyinIMEUninstaller opencc_runtime_resources
     COMMENT "Staging PinyinIME installer payload..."
@@ -800,6 +808,24 @@ add_custom_command(TARGET test_compose POST_BUILD
     COMMENT "Copying dict.bin for composition test..."
 )
 
+add_executable(test_mixed_perf
+    test/perf_mixed_ipc.cpp
+    shared/dict_binary.h
+    shared/ipc_protocol.h
+    shared/unique_handle.h
+)
+target_include_directories(test_mixed_perf PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+target_link_libraries(test_mixed_perf PRIVATE kernel32)
+set_target_properties(test_mixed_perf PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 # Incremental partial-tail candidate stability regression
 add_executable(test_candidate_stability
     test/test_candidate_stability.cpp
@@ -933,6 +959,11 @@ install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler Pinyin
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts/
     DESTINATION cn_dicts
     FILES_MATCHING PATTERN "*.dict.yaml"
+)
+
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/rime-ice/en_dicts/
+    DESTINATION en_dicts
+    FILES_MATCHING PATTERN "*.dict.yaml" PATTERN "*.txt"
 )
 
 if(PINYINIME_BATCH_FILES)

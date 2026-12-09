@@ -684,7 +684,18 @@ public:
         // 2. Exact + prefix dictionary lookup. Already-learned words are
         // skipped here but remain represented by the higher-priority entry
         // above, so learning an existing dictionary word now actually works.
-        auto entries = m_dict.find(lookup);
+        DictClient::MixedQuery mixed;
+        if (m_pSettings && m_pSettings->mixedChineseEnglishInput) {
+            mixed.enabled = true;
+            mixed.scheme = m_pSettings->inputMode == InputMode::DoublePinyin
+                ? static_cast<uint32_t>(m_pSettings->doublePinyinScheme)
+                : IPC_SCHEME_FULL_PINYIN;
+            mixed.rawSchemeKey = m_session.encodeWithExplicitBoundaries();
+            if (m_pSettings->inputMode == InputMode::FullPinyin) {
+                mixed.rawSchemeKey = DoublePinyin::NormalizeFullPinyin(mixed.rawSchemeKey);
+            }
+        }
+        auto entries = m_dict.find(lookup, mixed);
         for (const auto& entry : entries) {
             if (seen.insert(entry.word).second)
                 dictVec.push_back({entry.word, entry.freq});

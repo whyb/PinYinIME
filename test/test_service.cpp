@@ -21,6 +21,7 @@
 #include "../shared/ipc_protocol.h"
 #include "../shared/unique_handle.h"
 #include "test_common.h"
+#include "../shared/double_pinyin.h"
 
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -98,6 +99,40 @@ public:
         }
         LOG("[TestService] Dict loaded OK: %zu keys, %zu entries (find('ni')=%u)\n",
             m_dictReader.stateCount(), m_dictReader.entryCount(), tc);
+
+        const std::wstring path(dictPath);
+        const size_t slashPos = path.find_last_of(L"\\/");
+        m_dataDir = slashPos == std::wstring::npos ? std::wstring() : path.substr(0, slashPos + 1);
+        auto attach = [&](BinaryDictReader& reader, unique_handle& mapping,
+                          scoped_unmap& view, const wchar_t* name) {
+            const std::wstring filePath = m_dataDir + name;
+            HANDLE file = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return false;
+            HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            CloseHandle(file);
+            if (!map) return false;
+            void* mapped = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+            if (!mapped || !reader.attach(mapped)) {
+                if (mapped) UnmapViewOfFile(mapped);
+                CloseHandle(map);
+                return false;
+            }
+            view.reset(mapped);
+            mapping.reset(map);
+            return true;
+        };
+        attach(m_enDict, m_enMapping, m_enView, L"en_dict.bin");
+        attach(m_fullMixedDict, m_fullMixedMapping, m_fullMixedView, L"cn_en.bin");
+        const wchar_t* mixedNames[] = {
+            L"cn_en_double_pinyin.bin", L"cn_en_flypy.bin", L"cn_en_mspy.bin",
+            L"cn_en_sogou.bin", L"cn_en_abc.bin", L"cn_en_jiajia.bin",
+            L"cn_en_ziguang.bin"
+        };
+        for (size_t i = 0; i < kDoublePinyinSchemeCount; ++i) {
+            attach(m_schemeMixedDict[i], m_schemeMixedMapping[i],
+                   m_schemeMixedView[i], mixedNames[i]);
+        }
 
         // Load hot word cache
         {
@@ -241,6 +276,17 @@ private:
         char* input = ipcInputBuf(base);
         input[IPC_MAX_INPUT_LEN - 1] = '\0';
         std::string query(input, strnlen(input, inputLen));
+        std::string rawSchemeKey;
+        const bool mixedEnabled = (hdr->reserved[1] & IPC_QUERY_FLAG_MIXED_CN_EN) != 0;
+        const uint32_t mixedScheme = hdr->reserved[2];
+        if (mixedEnabled) {
+            const size_t canonicalLen = strnlen(input, inputLen);
+            if (canonicalLen + 1 < inputLen) {
+                rawSchemeKey.assign(input + canonicalLen + 1,
+                                    strnlen(input + canonicalLen + 1,
+                                            inputLen - canonicalLen - 1));
+            }
+        }
 
         const IpcQueryMode queryMode =
             static_cast<IpcQueryMode>(hdr->reserved[0]);
@@ -260,6 +306,22 @@ private:
                 for (auto& r : results) seen.insert(r.first);
                 for (auto& h : hotResults) {
                     if (seen.insert(h.first).second) results.push_back(h);
+                }
+            }
+            if (mixedEnabled) {
+                std::unordered_set<std::string> seen;
+                for (const auto& r : results) seen.insert(r.first);
+                auto append = [&](BinaryDictReader& reader, const std::string& key) {
+                    if (!reader.isReady() || key.empty()) return;
+                    for (const auto& item : reader.queryMixed(key, 8, 24)) {
+                        if (seen.insert(item.first).second) results.push_back(item);
+                    }
+                };
+                append(m_enDict, query);
+                if (mixedScheme == IPC_SCHEME_FULL_PINYIN) {
+                    append(m_fullMixedDict, query);
+                } else if (mixedScheme < kDoublePinyinSchemeCount) {
+                    append(m_schemeMixedDict[mixedScheme], rawSchemeKey);
                 }
             }
         }
@@ -297,6 +359,16 @@ private:
     unique_handle    m_dictMapping;
     scoped_unmap     m_dictView;
     BinaryDictReader m_dictReader;
+    BinaryDictReader m_enDict;
+    BinaryDictReader m_fullMixedDict;
+    BinaryDictReader m_schemeMixedDict[kDoublePinyinSchemeCount];
+    unique_handle m_enMapping;
+    unique_handle m_fullMixedMapping;
+    unique_handle m_schemeMixedMapping[kDoublePinyinSchemeCount];
+    scoped_unmap m_enView;
+    scoped_unmap m_fullMixedView;
+    scoped_unmap m_schemeMixedView[kDoublePinyinSchemeCount];
+    std::wstring m_dataDir;
     HotWordCache     m_hotCache;
     unique_handle    m_hIpcMapping;
     scoped_unmap     m_ipcView;

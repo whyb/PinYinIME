@@ -123,6 +123,15 @@ enum IpcQueryMode : uint32_t {
     IPC_QUERY_MODE_EXACT   = 2,
 };
 
+// reserved[1] is a bit mask so one request can carry the mixed-input state
+// without changing the more commonly used query mode field.
+enum IpcQueryFlags : uint32_t {
+    IPC_QUERY_FLAG_MIXED_CN_EN = 1u << 0,
+};
+
+// reserved[2]: 0..6 are DoublePinyinScheme; UINT32_MAX means full pinyin.
+constexpr uint32_t IPC_SCHEME_FULL_PINYIN = 0xFFFFFFFFu;
+
 // ── Error codes (written to IpcHeader::error_code when status==ERROR) ───
 
 enum IpcError : uint32_t {
@@ -167,7 +176,7 @@ static_assert(sizeof(IpcCandidate) == 8, "IpcCandidate must be 8 bytes");
 
 // ── Sizing constants (must follow IpcCandidate definition) ──────────────
 
-constexpr uint32_t IPC_MAX_INPUT_LEN     = 256;    // Max pinyin query length (UTF-8 bytes)
+constexpr uint32_t IPC_MAX_INPUT_LEN     = 512;    // canonical + NUL + raw scheme key
 constexpr uint32_t IPC_MAX_CANDIDATES    = 64;     // Max candidates per query
 constexpr uint32_t IPC_MAPPING_SIZE      = 65536;  // 64 KB total mapping
 constexpr uint32_t IPC_HEADER_SIZE       = 64;

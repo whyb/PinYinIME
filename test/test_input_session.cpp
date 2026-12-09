@@ -192,6 +192,21 @@ void TestBoundaryMigration() {
     ExpectEqual(session.displayText(), "ni'jin'tia", "projection rebuilds after end backspace");
 }
 
+void TestMixedEnglishProjection() {
+    InputSession session;
+    Type(session, "uujiasuqi");
+    ExpectEqual(session.rawInput(), "uujiasuqi", "mixed English raw input preserved");
+    ExpectEqual(session.displayText(), "uujiasuqi", "mixed English is displayed verbatim");
+    ExpectEqual(session.encodeWithExplicitBoundaries(), "uujiasuqi", "mixed English lookup key stays contiguous");
+
+    session.replaceRawInputForTest("nijintian", 9);
+    ExpectEqual(session.displayText(), "ni'jin'tian", "Chinese segmentation still works");
+    session.setInputMode(InputMode::DoublePinyin, DoublePinyinScheme::Flypy);
+    Type(session, "uujxsuqi");
+    ExpectEqual(session.displayText(), "nijintianuujxsuqi", "double-pinyin mixed input has no auto separators");
+    ExpectEqual(session.encodeWithExplicitBoundaries(), "nijintianuujxsuqi", "double-pinyin mixed raw key preserved");
+}
+
 void TestCursorBoundariesAndClear() {
     InputSession session;
     session.replaceRawInputForTest("xian", 2);
@@ -232,6 +247,7 @@ int main() {
     TestPartialTail();
     TestDoublePinyinDisplayIsRawOnly();
     TestBoundaryMigration();
+    TestMixedEnglishProjection();
     TestCursorBoundariesAndClear();
 
     if (g_failures != 0) {
