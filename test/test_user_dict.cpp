@@ -173,6 +173,10 @@ void ProbeLiveEngineForVerification(const char* keys) {
     }
     for (const char* p = keys; *p; ++p) {
         engine.addChar(*p);
+        // The production input arrives at human key-repeat speed. A short
+        // pause prevents this diagnostic from racing through IPC queries and
+        // consuming replies after the client's 50 ms timeout.
+        Sleep(20);
         std::printf("%s:", engine.rawInput().c_str());
         for (std::size_t i = 0; i < engine.m_candidates.size() && i < 5; ++i) {
             std::printf(" %s", engine.m_candidates[i].text.c_str());
@@ -184,6 +188,7 @@ void ProbeLiveEngineForVerification(const char* keys) {
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--probe-live") {
         ProbeLiveEngineForVerification(argc > 2 ? argv[2] : "woweilen");
+        return 0;
     }
 
     char tempRoot[MAX_PATH]{};

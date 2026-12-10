@@ -162,12 +162,38 @@ void TestExplicitBoundaryConstrainsGraph() {
     }
 }
 
+void TestPredictiveCompletionSurvivesFullQuota() {
+    LatticeResult lattice;
+    for (int i = 0; i < 32; ++i) {
+        CandidateMeta ordinary;
+        ordinary.text = "候选" + std::to_string(i);
+        ordinary.type = CandidateType::FullSentence;
+        ordinary.consumed_raw = {0, 4, true};
+        ordinary.consumed_syllable = {0, 1, true};
+        ordinary.score.total_score = 100.0 - i;
+        ordinary.score.path_score = ordinary.score.total_score;
+        ordinary.score.token_count = 2;
+        lattice.full_sentence.push_back(std::move(ordinary));
+    }
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("目标词", 10, 4, 2, false));
+
+    const auto candidates = CandidateAssembler::Assemble(
+        std::move(lattice), {}, 24, 12, 48);
+    Expect(std::any_of(candidates.begin(), candidates.end(),
+                       [](const CandidateMeta& candidate) {
+                           return candidate.text == "目标词";
+                       }),
+           "predictive completion survives the ordinary full-candidate quota");
+}
+
 } // namespace
 
 int main() {
     TestNijintianPrefixes();
     TestXianPathsArePreserved();
     TestExplicitBoundaryConstrainsGraph();
+    TestPredictiveCompletionSurvivesFullQuota();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d lattice decoder test(s) failed\n", g_failures);
         return 1;

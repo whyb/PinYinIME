@@ -20,13 +20,15 @@ public:
         int frequency,
         std::size_t raw_length,
         std::size_t syllable_count,
-        bool exact_word);
+        bool exact_word,
+        bool continuation_match = false);
 
     static CandidateMeta MakeComposedCompletion(
         const std::string& text,
         std::size_t rank,
         std::size_t raw_length,
-        std::size_t syllable_count);
+        std::size_t syllable_count,
+        bool continuation_match = false);
 
     static std::vector<CandidateMeta> Assemble(
         LatticeResult lattice,

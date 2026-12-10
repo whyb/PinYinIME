@@ -99,6 +99,7 @@ public:
     std::string m_lastStableLookup;
     std::string m_lastStableLeadingText;
     bool m_lastCandidateWasComplete = false;
+    bool m_lastCandidateWasPredictive = false;
     void setSettings(PinyinSettings* p) {
         const bool modeChanged =
             !p ||
@@ -495,6 +496,7 @@ public:
         m_lastStableLookup.clear();
         m_lastStableLeadingText.clear();
         m_lastCandidateWasComplete = false;
+        m_lastCandidateWasPredictive = false;
     }
 
     void rememberCandidateState(
@@ -507,6 +509,9 @@ public:
         m_lastCandidateLeadingText =
             m_candidates.empty() ? std::string() : m_candidates.front().text;
         m_lastCandidateWasComplete = completeKey;
+        m_lastCandidateWasPredictive =
+            !m_candidates.empty() &&
+            m_candidates.front().score.predictive_completion;
         if (completeKey) {
             m_lastStableLookup = lookup;
             m_lastStableLeadingText = m_lastCandidateLeadingText;
@@ -870,6 +875,8 @@ public:
         const std::string previousStableLeadingText = m_lastStableLeadingText;
         const std::size_t previousRawLength = m_lastCandidateRawLength;
         const bool previousCandidateWasComplete = m_lastCandidateWasComplete;
+        const bool previousCandidateWasPredictive =
+            m_lastCandidateWasPredictive;
 
         m_dict.trySwapBackground();  // 检查后台词库是否加载完成
         m_candidates.clear();
@@ -915,7 +922,7 @@ public:
             lookup.compare(0, previousLookup.size(), previousLookup) == 0 &&
             rawLength >= previousRawLength;
         const std::string continuationAnchor = appendCompatible
-            ? (previousCandidateWasComplete
+            ? (previousCandidateWasComplete || previousCandidateWasPredictive
                 ? previousLeadingText
                 : previousStableLeadingText)
             : std::string();
@@ -950,24 +957,10 @@ public:
             }
         }
 
-        // 2. A complete key keeps true exact words ahead of prefix
-        // completions. Incomplete keys rank their combined query results as
-        // input completions below.
-        if (completeKey) {
-            auto exactEntries = m_dict.findExact(lookup);
-            m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
-                                     m_dict.lastQuerySucceeded();
-            for (const auto& entry : exactEntries) {
-                if (seen.insert(entry.word).second)
-                    dictVec.push_back({entry.word, entry.freq});
-                exactWords.insert(entry.word);
-            }
-        }
-
-        // 3. Exact + prefix dictionary lookup also supplies partial-input
-        // completions. Already-learned words are
-        // skipped here but remain represented by the higher-priority entry
-        // above, so learning an existing dictionary word now actually works.
+        // 2. Exact + prefix dictionary lookup is the primary source for both
+        // complete and incomplete keys. Running it before the auxiliary exact
+        // lookup prevents a missed IPC reply from discarding useful prefix
+        // completions on a complete-but-not-yet-exact input key.
         DictClient::MixedQuery mixed;
         if (m_pSettings && m_pSettings->mixedChineseEnglishInput) {
             mixed.enabled = true;
@@ -985,6 +978,21 @@ public:
         for (const auto& entry : entries) {
             if (seen.insert(entry.word).second)
                 dictVec.push_back({entry.word, entry.freq});
+        }
+
+        // 3. On a complete key, classify exact matches as high-confidence
+        // single-token candidates. The combined query above already returns
+        // them first; this auxiliary query only adds metadata and fills in
+        // exact entries if the primary query missed them.
+        if (completeKey) {
+            auto exactEntries = m_dict.findExact(lookup);
+            m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
+                                     m_dict.lastQuerySucceeded();
+            for (const auto& entry : exactEntries) {
+                exactWords.insert(entry.word);
+                if (seen.insert(entry.word).second)
+                    dictVec.push_back({entry.word, entry.freq});
+            }
         }
 
         // 4. Fuzzy pinyin variants — penalized fallback only.
@@ -1017,9 +1025,10 @@ public:
                 return entries;
             });
 
-        // 6. Compose unfinished tails into full-span predictions. During
-        // append, only extensions of the last stable word are admitted so a
-        // speculative completion cannot shorten an already-leading phrase.
+        // 6. Compose unfinished tails into full-span predictions. The previous
+        // stable segmentation receives a small ranking bonus below, but it is
+        // not a hard gate: a stronger whole-word completion may use a different
+        // segmentation once newly typed letters make it competitive.
         std::vector<std::pair<std::string, int>> composedVec;
         if (incompleteTail || lookup.size() >= 8 || dictVec.empty()) {
             auto composed = m_dict.compose(lookup);
@@ -1029,6 +1038,11 @@ public:
                 [](const auto& a, const auto& b) { return a.freq > b.freq; });
             for (auto& p : composed) {
                 if (!seen.insert(p.word).second) continue;
+                // Sentence composition is more speculative than a direct
+                // dictionary key. Keep it anchored to the current leading
+                // phrase so a weak cross-boundary composition cannot replace a
+                // word the user has already seen. Direct dictionary prefix
+                // completions remain eligible and are ranked below.
                 if (!continuationAnchor.empty() &&
                     p.word.rfind(continuationAnchor, 0) != 0) {
                     continue;
@@ -1041,16 +1055,27 @@ public:
         inputCompletions.reserve(dictVec.size() + composedVec.size());
         for (const auto& entry : dictVec) {
             const bool exactWord = exactWords.count(entry.first) != 0;
-            if (!exactWord && !continuationAnchor.empty() &&
-                entry.first.rfind(continuationAnchor, 0) != 0) {
-                continue;
-            }
-            inputCompletions.push_back(CandidateAssembler::MakeInputCompletion(
-                entry.first, entry.second, rawLength, syllableCount, exactWord));
+            const bool continuationMatch =
+                !continuationAnchor.empty() &&
+                entry.first.rfind(continuationAnchor, 0) == 0;
+            CandidateMeta completion = CandidateAssembler::MakeInputCompletion(
+                entry.first, entry.second, rawLength, syllableCount, exactWord,
+                continuationMatch);
+            completion.score.continuation_exact =
+                !continuationAnchor.empty() && entry.first == continuationAnchor;
+            inputCompletions.push_back(std::move(completion));
         }
         for (std::size_t i = 0; i < composedVec.size(); ++i) {
-            inputCompletions.push_back(CandidateAssembler::MakeComposedCompletion(
-                composedVec[i].first, i, rawLength, syllableCount));
+            const bool continuationMatch =
+                !continuationAnchor.empty() &&
+                composedVec[i].first.rfind(continuationAnchor, 0) == 0;
+            CandidateMeta completion = CandidateAssembler::MakeComposedCompletion(
+                composedVec[i].first, i, rawLength, syllableCount,
+                continuationMatch);
+            completion.score.continuation_exact =
+                !continuationAnchor.empty() &&
+                composedVec[i].first == continuationAnchor;
+            inputCompletions.push_back(std::move(completion));
         }
         lattice.full_sentence.insert(
             lattice.full_sentence.end(),
@@ -1090,12 +1115,13 @@ public:
         ContextModel::Apply(
             fallback, m_session.contextState(), m_lookupKey);
 
-        m_candidates = CandidateAssembler::Assemble(
+        std::vector<CandidateMeta> assembled = CandidateAssembler::Assemble(
             std::move(lattice),
             std::move(fallback),
             24,
             16,
             48);
+        m_candidates = std::move(assembled);
         rememberCandidateState(
             lookup, rawLength, completeKey, appendCompatible);
         if (!m_dictQueriesSucceeded) {

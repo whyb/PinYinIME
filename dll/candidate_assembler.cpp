@@ -77,7 +77,8 @@ CandidateMeta CandidateAssembler::MakeInputCompletion(
     int frequency,
     std::size_t raw_length,
     std::size_t syllable_count,
-    bool exact_word) {
+    bool exact_word,
+    bool continuation_match) {
     CandidateMeta candidate;
     candidate.text = text;
     candidate.type = CandidateType::FullSentence;
@@ -90,9 +91,19 @@ CandidateMeta CandidateAssembler::MakeInputCompletion(
     candidate.score.system_frequency = frequency;
     candidate.score.system_frequency_score =
         std::log1p(static_cast<double>((std::max)(1, frequency)));
-    candidate.score.path_score = candidate.score.system_frequency_score;
+    // Completion is useful before the final syllable is typed, but Rime-style
+    // incomplete candidates carry a small quality penalty. A previous stable
+    // segmentation is only a tie-breaking hint; it must never hide a stronger
+    // whole-word completion from another segmentation.
+    constexpr double kIncompletePenalty = 0.25;
+    constexpr double kContinuationBonus = 0.1;
+    candidate.score.path_score =
+        candidate.score.system_frequency_score -
+        (exact_word ? 0.0 : kIncompletePenalty) +
+        (continuation_match ? kContinuationBonus : 0.0);
     candidate.score.total_score = candidate.score.path_score;
     candidate.score.token_count = exact_word ? 1 : 2;
+    candidate.score.predictive_completion = !exact_word;
     candidate.stable_id = MakeStableCandidateId(
         candidate.type,
         candidate.text,
@@ -105,7 +116,8 @@ CandidateMeta CandidateAssembler::MakeComposedCompletion(
     const std::string& text,
     std::size_t rank,
     std::size_t raw_length,
-    std::size_t syllable_count) {
+    std::size_t syllable_count,
+    bool continuation_match) {
     CandidateMeta candidate;
     candidate.text = text;
     candidate.type = CandidateType::FullSentence;
@@ -115,10 +127,13 @@ CandidateMeta CandidateAssembler::MakeComposedCompletion(
     candidate.consumed_syllable.begin = 0;
     candidate.consumed_syllable.end = syllable_count;
     candidate.consumed_syllable.valid = syllable_count > 0;
+    constexpr double kContinuationBonus = 0.1;
     candidate.score.path_score =
-        0.5 - static_cast<double>(rank) * 0.0001;
+        0.5 - static_cast<double>(rank) * 0.0001 +
+        (continuation_match ? kContinuationBonus : 0.0);
     candidate.score.total_score = candidate.score.path_score;
     candidate.score.token_count = 2;
+    candidate.score.predictive_completion = true;
     candidate.stable_id = MakeStableCandidateId(
         candidate.type,
         candidate.text,
@@ -138,6 +153,30 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
         AddBest(full, std::move(candidate));
     }
     std::vector<CandidateMeta> full_list = Materialize(full);
+
+    // Keep the strongest predictive completion out of the ordinary lattice
+    // quota. A high-frequency word that completes the current input should not
+    // disappear merely because the decoder produced many shorter paths first.
+    CandidateMeta protected_completion;
+    bool has_protected_completion = false;
+    const auto completion_it = std::max_element(
+        full_list.begin(), full_list.end(),
+        [](const CandidateMeta& left, const CandidateMeta& right) {
+            if (left.score.predictive_completion !=
+                right.score.predictive_completion) {
+                return !left.score.predictive_completion;
+            }
+            if (left.score.total_score != right.score.total_score) {
+                return left.score.total_score < right.score.total_score;
+            }
+            return left.score.user_frequency < right.score.user_frequency;
+        });
+    if (completion_it != full_list.end() &&
+        completion_it->score.predictive_completion) {
+        protected_completion = std::move(*completion_it);
+        full_list.erase(completion_it);
+        has_protected_completion = true;
+    }
     std::sort(full_list.begin(), full_list.end(),
         [](const CandidateMeta& left, const CandidateMeta& right) {
             if (left.score.token_count != right.score.token_count) {
@@ -175,13 +214,20 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
         ordered_full.push_back(std::move(full_list[i]));
     }
     full_list = std::move(ordered_full);
-    if (full_list.size() > max_full) {
-        full_list.resize(max_full);
+    const std::size_t normal_full_limit =
+        has_protected_completion && max_full > 0 ? max_full - 1 : max_full;
+    if (full_list.size() > normal_full_limit) {
+        full_list.resize(normal_full_limit);
     }
 
-    const std::size_t full_syllable_limit =
+    const std::size_t normal_syllable_limit =
         full_list.empty() ? std::numeric_limits<std::size_t>::max()
                           : full_list.front().consumed_syllable.end;
+    const std::size_t full_syllable_limit =
+        has_protected_completion
+            ? (std::min)(normal_syllable_limit,
+                         protected_completion.consumed_syllable.end)
+            : normal_syllable_limit;
     const std::string full_anchor =
         full_list.empty() ? std::string() : full_list.front().text;
     const bool has_exact_full_word = std::any_of(
@@ -340,8 +386,18 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
         exact_full_words.push_back(std::move(composed_full_sentences.front()));
         composed_full_sentences.erase(composed_full_sentences.begin());
     }
-
+    const bool protected_leads =
+        has_protected_completion &&
+        (protected_completion.score.continuation_exact ||
+         exact_full_words.empty() ||
+         exact_full_words.front().score.predictive_completion);
+    std::vector<CandidateMeta> protected_completion_list;
+    if (has_protected_completion) {
+        protected_completion_list.push_back(std::move(protected_completion));
+    }
+    if (protected_leads) append(protected_completion_list);
     append(exact_full_words);
+    if (!protected_leads) append(protected_completion_list);
     append(prefix_list);
     append(composed_full_sentences);
     append(fallback);

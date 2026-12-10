@@ -14,6 +14,8 @@
 #include "../dll/lattice_decoder.h"
 #include "../dll/syllable_graph.h"
 #include "../shared/dict_binary.h"
+#include "../shared/ipc_protocol.h"
+#include "../shared/pinyin_syllables.h"
 #include "test_common.h"
 
 namespace {
@@ -112,6 +114,29 @@ std::vector<CandidateMeta> DecodeIncremental(
     return CandidateAssembler::Assemble(lattice, {}, 24, 16, 48);
 }
 
+std::vector<CandidateMeta> DecodeWithInputCompletions(
+    const BinaryDictReader& reader,
+    const std::string& key) {
+    SyllableGraph graph = SyllableGraph::Build(key, key.size(), {}, true);
+    LatticeResult lattice = LatticeDecoder::Decode(
+        graph,
+        24,
+        64,
+        [&reader](const std::string& lookup) {
+            return LookupExact(reader, lookup);
+        });
+
+    const auto segments = pinyin_syllables::Segment(key);
+    const std::size_t syllable_count =
+        (std::max)(static_cast<std::size_t>(1), segments.size());
+    for (const auto& entry : reader.query(key, IPC_MAX_CANDIDATES)) {
+        lattice.full_sentence.push_back(
+            CandidateAssembler::MakeInputCompletion(
+                entry.first, entry.second, key.size(), syllable_count, false));
+    }
+    return CandidateAssembler::Assemble(std::move(lattice), {}, 24, 16, 48);
+}
+
 void PrintFirst(const char* key, const std::vector<CandidateMeta>& candidates) {
     std::printf("%s:", key);
     const std::size_t count = (std::min)(candidates.size(), static_cast<std::size_t>(10));
@@ -155,9 +180,11 @@ int main() {
     const auto nijintian = Decode(reader, "nijintian");
     const auto xian = Decode(reader, "xian");
     const auto shangwu = Decode(reader, "shangwu");
+    const auto shangwut = DecodeWithInputCompletions(reader, "shangwut");
     PrintFirst("nijintian", nijintian);
     PrintFirst("xian", xian);
     PrintFirst("shangwu", shangwu);
+    PrintFirst("shangwut", shangwut);
 
     bool ok = true;
     auto require = [&ok](bool condition, const char* message) {
@@ -220,6 +247,8 @@ int main() {
     require(IndexOf(xian, "先") < IndexOf(xian, "西安") &&
             IndexOf(xian, "西安") < IndexOf(xian, "现"),
             "xian boundary ordering regressed");
+    require(IndexOf(shangwut, "商务谈判") < IndexOf(shangwut, "商务"),
+            "whole-word completion must precede a shorter prefix");
 
     InputSession session;
     session.replaceRawInputForTest("nijintian", 9);
