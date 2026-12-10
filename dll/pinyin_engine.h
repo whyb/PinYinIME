@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <fstream>
 #include <deque>
+#include <list>
 #include <iterator>
 #include <set>
 #include <algorithm>
@@ -61,8 +62,33 @@ public:
     static constexpr int USER_WEIGHT_LEGACY_MAX = 4000;
     static constexpr int USER_WEIGHT_DECAY_DIVISOR = 4;
     PinyinSettings* m_pSettings = nullptr;
-    // Per-keystroke cache: avoids redundant IPC queries for same syllable
-    std::unordered_map<std::string, std::vector<DictClient::Entry>> m_sylCache;
+    struct SyllableCacheStats {
+        std::uint64_t hits = 0;
+        std::uint64_t misses = 0;
+        std::uint64_t revalidations = 0;
+        std::uint64_t stale_hits = 0;
+        std::uint64_t stores = 0;
+        std::uint64_t rejected_failures = 0;
+        std::uint64_t evictions = 0;
+        std::uint64_t clears = 0;
+        std::size_t entries = 0;
+        std::size_t bytes = 0;
+    };
+    struct SyllableCacheEntry {
+        std::vector<DictClient::Entry> entries;
+        std::uint64_t queryEpoch = 0;
+        std::size_t bytes = 0;
+        std::list<std::string>::iterator lru;
+    };
+    // Engine-local, cross-session cache for canonical syllable lookups.
+    // User-dictionary entries are merged at query time and are not cached here.
+    std::unordered_map<std::string, SyllableCacheEntry> m_sylCache;
+    std::list<std::string> m_sylCacheLru;
+    std::size_t m_sylCacheBytes = 0;
+    std::uint64_t m_sylCacheFailedEpoch = 0;
+    SyllableCacheStats m_sylCacheStats;
+    static constexpr std::size_t SYLLABLE_CACHE_MAX_ENTRIES = 2048;
+    static constexpr std::size_t SYLLABLE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
     // Bounded exact-input candidate snapshots for fast Backspace restore.
     std::unordered_map<std::string, std::vector<CandidateMeta>> m_candidateCache;
     std::deque<std::string> m_candidateCacheOrder;
@@ -87,6 +113,18 @@ public:
             resetContinuationState();
         }
         if (modeChanged && m_session.hasInput()) UpdateCandidatesFromEdit();
+    }
+
+    const SyllableCacheStats& syllableCacheStats() const {
+        return m_sylCacheStats;
+    }
+
+    static constexpr std::size_t syllableCacheMaxEntries() {
+        return SYLLABLE_CACHE_MAX_ENTRIES;
+    }
+
+    static constexpr std::size_t syllableCacheMaxBytes() {
+        return SYLLABLE_CACHE_MAX_BYTES;
     }
 
     InputSession& session() { return m_session; }
@@ -129,6 +167,7 @@ public:
         m_incrementalDecoder.reset();
         clearCandidateCache();
         resetContinuationState();
+        clearSyllableCache();
     }
 
     static bool readUserDictFile(const std::string& path, UserDict& out) {
@@ -517,6 +556,16 @@ public:
         return m_session.encodeWithExplicitBoundaries();
     }
 
+    void clearSyllableCache() {
+        if (!m_sylCache.empty()) ++m_sylCacheStats.clears;
+        m_sylCache.clear();
+        m_sylCacheLru.clear();
+        m_sylCacheBytes = 0;
+        m_sylCacheFailedEpoch = 0;
+        m_sylCacheStats.entries = 0;
+        m_sylCacheStats.bytes = 0;
+    }
+
     std::vector<std::pair<std::string,int>> getTopCandidates(const std::string& syl, int n) {
         m_dict.trySwapBackground();
         std::vector<std::pair<std::string,int>> result;
@@ -532,16 +581,56 @@ public:
             }
         }
 
+        const std::vector<DictClient::Entry>* cachedEntries = nullptr;
         auto cacheIt = m_sylCache.find(syl);
-        if (cacheIt != m_sylCache.end()) {
-            for (const auto& entry : cacheIt->second) {
-                if (seen.insert(entry.word).second) result.push_back({entry.word, entry.freq});
+        if (cacheIt == m_sylCache.end()) {
+            ++m_sylCacheStats.misses;
+            if (m_dict.isReady() &&
+                m_dict.dataEpoch() != m_sylCacheFailedEpoch) {
+                auto entries = m_dict.find(syl);
+                if (m_dict.lastQuerySucceeded()) {
+                    m_sylCacheFailedEpoch = 0;
+                    cachedEntries = StoreSyllableCacheEntry(
+                        syl, std::move(entries));
+                } else {
+                    m_sylCacheFailedEpoch = m_dict.dataEpoch();
+                    ++m_sylCacheStats.rejected_failures;
+                }
+            } else {
+                ++m_sylCacheStats.rejected_failures;
+            }
+        } else if (cacheIt->second.queryEpoch != m_dict.dataEpoch()) {
+            ++m_sylCacheStats.revalidations;
+            if (m_dict.isReady() &&
+                m_dict.dataEpoch() != m_sylCacheFailedEpoch) {
+                auto entries = m_dict.find(syl);
+                if (m_dict.lastQuerySucceeded()) {
+                    m_sylCacheFailedEpoch = 0;
+                    cachedEntries = StoreSyllableCacheEntry(
+                        syl, std::move(entries));
+                } else {
+                    m_sylCacheFailedEpoch = m_dict.dataEpoch();
+                    ++m_sylCacheStats.rejected_failures;
+                    ++m_sylCacheStats.stale_hits;
+                    cachedEntries = &cacheIt->second.entries;
+                    TouchSyllableCache(cacheIt);
+                }
+            } else {
+                ++m_sylCacheStats.stale_hits;
+                cachedEntries = &cacheIt->second.entries;
+                TouchSyllableCache(cacheIt);
             }
         } else {
-            auto entries = m_dict.find(syl);
-            m_sylCache[syl] = entries;
-            for (const auto& entry : entries) {
-                if (seen.insert(entry.word).second) result.push_back({entry.word, entry.freq});
+            ++m_sylCacheStats.hits;
+            cachedEntries = &cacheIt->second.entries;
+            TouchSyllableCache(cacheIt);
+        }
+
+        if (cachedEntries) {
+            for (const auto& entry : *cachedEntries) {
+                if (seen.insert(entry.word).second) {
+                    result.push_back({entry.word, entry.freq});
+                }
             }
         }
 
@@ -784,7 +873,6 @@ public:
 
         m_dict.trySwapBackground();  // 检查后台词库是否加载完成
         m_candidates.clear();
-        m_sylCache.clear();  // Reset per-keystroke syllable cache
         m_pageIndex = 0;
         if (!m_session.hasInput()) {
             m_lookupKey.clear();
@@ -1018,6 +1106,71 @@ public:
     }
 
 private:
+    static std::size_t EstimateSyllableCacheBytes(
+        const std::string& key,
+        const std::vector<DictClient::Entry>& entries) {
+        std::size_t bytes = sizeof(SyllableCacheEntry) +
+                            key.capacity() + 64;
+        bytes += entries.capacity() * sizeof(DictClient::Entry);
+        for (const auto& entry : entries) {
+            bytes += entry.word.capacity();
+        }
+        return bytes;
+    }
+
+    void TouchSyllableCache(
+        std::unordered_map<std::string, SyllableCacheEntry>::iterator it) {
+        if (it->second.lru == m_sylCacheLru.end()) return;
+        m_sylCacheLru.splice(
+            m_sylCacheLru.begin(), m_sylCacheLru, it->second.lru);
+    }
+
+    void TrimSyllableCache() {
+        while (!m_sylCacheLru.empty() &&
+               (m_sylCache.size() > SYLLABLE_CACHE_MAX_ENTRIES ||
+                m_sylCacheBytes > SYLLABLE_CACHE_MAX_BYTES)) {
+            const std::string victim = m_sylCacheLru.back();
+            auto it = m_sylCache.find(victim);
+            if (it != m_sylCache.end()) {
+                m_sylCacheBytes -= it->second.bytes;
+                m_sylCache.erase(it);
+                ++m_sylCacheStats.evictions;
+            }
+            m_sylCacheLru.pop_back();
+        }
+        m_sylCacheStats.entries = m_sylCache.size();
+        m_sylCacheStats.bytes = m_sylCacheBytes;
+    }
+
+    const std::vector<DictClient::Entry>* StoreSyllableCacheEntry(
+        const std::string& key,
+        std::vector<DictClient::Entry> entries) {
+        auto it = m_sylCache.find(key);
+        if (it == m_sylCache.end()) {
+            auto inserted = m_sylCache.emplace(
+                key, SyllableCacheEntry{});
+            it = inserted.first;
+            it->second.lru = m_sylCacheLru.insert(
+                m_sylCacheLru.begin(), key);
+        } else {
+            m_sylCacheBytes -= it->second.bytes;
+            TouchSyllableCache(it);
+        }
+
+        it->second.entries = std::move(entries);
+        it->second.queryEpoch = m_dict.dataEpoch();
+        it->second.bytes = EstimateSyllableCacheBytes(
+            key, it->second.entries);
+        m_sylCacheBytes += it->second.bytes;
+        ++m_sylCacheStats.stores;
+        TrimSyllableCache();
+
+        auto stored = m_sylCache.find(key);
+        return stored == m_sylCache.end()
+            ? nullptr
+            : &stored->second.entries;
+    }
+
     void HandleEditEvent() {
         if (!m_session.hasInput()) {
             m_lookupKey.clear();
