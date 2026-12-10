@@ -9,6 +9,7 @@
 #include "../dll/candidate_assembler.h"
 #include "../dll/composition_controller.h"
 #include "../dll/context_model.h"
+#include "../dll/incremental_decoder.h"
 #include "../dll/input_session.h"
 #include "../dll/lattice_decoder.h"
 #include "../dll/syllable_graph.h"
@@ -82,6 +83,35 @@ std::vector<CandidateMeta> Decode(
     return CandidateAssembler::Assemble(std::move(lattice), {}, 24, 16, 48);
 }
 
+std::vector<LexiconEntry> LookupExact(
+    const BinaryDictReader& reader,
+    const std::string& key) {
+    std::vector<LexiconEntry> entries;
+    uint32_t count = 0;
+    const DictFileEntry* found = reader.find(key, count);
+    if (!found || count == 0) return entries;
+    const uint32_t limit = (std::min)(count, 64u);
+    entries.reserve(limit);
+    for (uint32_t i = 0; i < limit; ++i) {
+        const char* word = reader.getWord(found[i].word_offset);
+        if (!word || word[0] == '\0') continue;
+        entries.push_back({word, found[i].frequency, 0});
+    }
+    return entries;
+}
+
+std::vector<CandidateMeta> DecodeIncremental(
+    IncrementalDecoder& decoder,
+    const BinaryDictReader& reader,
+    const std::string& key) {
+    const LatticeResult lattice = decoder.decode(
+        key, key.size(), {}, true, 1,
+        [&reader](const std::string& lookup) {
+            return LookupExact(reader, lookup);
+        });
+    return CandidateAssembler::Assemble(lattice, {}, 24, 16, 48);
+}
+
 void PrintFirst(const char* key, const std::vector<CandidateMeta>& candidates) {
     std::printf("%s:", key);
     const std::size_t count = (std::min)(candidates.size(), static_cast<std::size_t>(10));
@@ -124,8 +154,10 @@ int main() {
 
     const auto nijintian = Decode(reader, "nijintian");
     const auto xian = Decode(reader, "xian");
+    const auto shangwu = Decode(reader, "shangwu");
     PrintFirst("nijintian", nijintian);
     PrintFirst("xian", xian);
+    PrintFirst("shangwu", shangwu);
 
     bool ok = true;
     auto require = [&ok](bool condition, const char* message) {
@@ -154,6 +186,40 @@ int main() {
             "missing 线 on xian path");
     require(Contains(xian, "西安", CandidateType::FullSentence, 4, 2),
             "missing 西安 on xi+an path");
+
+    const char* const expectedShangwuWords[] = {
+        "上午", "商务", "尚无", "尚武", "晌午"
+    };
+    for (std::size_t i = 0; i < std::size(expectedShangwuWords); ++i) {
+        const std::size_t index = IndexOf(shangwu, expectedShangwuWords[i]);
+        require(index == i, "shangwu exact full words must lead the candidate list");
+        const CandidateMeta* candidate = FindCandidate(shangwu, expectedShangwuWords[i]);
+        require(candidate != nullptr, "missing shangwu exact full word");
+        if (candidate) {
+            require(candidate->type == CandidateType::FullSentence,
+                    "shangwu exact word must be a full sentence candidate");
+            require(candidate->score.token_count == 1,
+                    "shangwu exact word must be a single dictionary token");
+            require(candidate->consumed_raw.end == 7,
+                    "shangwu exact word must consume the full raw input");
+            require(candidate->consumed_syllable.end == 2,
+                    "shangwu exact word must consume both syllables");
+        }
+    }
+    const std::size_t shangPrefixIndex = IndexOf(shangwu, "上");
+    require(shangPrefixIndex < shangwu.size(), "missing shang prefix for shangwu");
+    for (const char* word : expectedShangwuWords) {
+        require(IndexOf(shangwu, word) < shangPrefixIndex,
+                "shangwu exact full words must precede partial prefixes");
+    }
+
+    require(IndexOf(nijintian, "你今天") < IndexOf(nijintian, "你"),
+            "nijintian full sentence must still lead its prefix");
+    require(IndexOf(nijintian, "你") < IndexOf(nijintian, "你进"),
+            "nijintian prefix ordering regressed");
+    require(IndexOf(xian, "先") < IndexOf(xian, "西安") &&
+            IndexOf(xian, "西安") < IndexOf(xian, "现"),
+            "xian boundary ordering regressed");
 
     InputSession session;
     session.replaceRawInputForTest("nijintian", 9);
@@ -199,6 +265,38 @@ int main() {
             xianSession.replaceRawInputForTest("shi", 3);
             const auto shi = Decode(reader, "shi");
             require(!shi.empty(), "new input after full commit should decode normally");
+        }
+    }
+
+    IncrementalDecoder progressiveDecoder;
+    const std::string progressive = "yinyongdedaima";
+    for (std::size_t length = 1; length <= progressive.size(); ++length) {
+        const std::string key = progressive.substr(0, length);
+        const auto candidates = DecodeIncremental(progressiveDecoder, reader, key);
+        IncrementalDecoder coldDecoder;
+        const auto coldCandidates = DecodeIncremental(coldDecoder, reader, key);
+        require(candidates.size() == coldCandidates.size(),
+                "progressive decode size differs from cold decode");
+        if (candidates.size() == coldCandidates.size()) {
+            for (std::size_t i = 0; i < candidates.size(); ++i) {
+                require(candidates[i].text == coldCandidates[i].text &&
+                        candidates[i].stable_id == coldCandidates[i].stable_id,
+                        "progressive decode differs from cold decode");
+            }
+        }
+        if (key.size() >= 7) {
+            require(!candidates.empty(), "progressive input lost every candidate");
+            if (!candidates.empty()) {
+                if (candidates.front().text.rfind("引用", 0) != 0) {
+                    std::fprintf(stderr, "  key=%s first=%s tokens=%d\n",
+                                 key.c_str(), candidates.front().text.c_str(),
+                                 candidates.front().score.token_count);
+                }
+                require(candidates.front().text.rfind("引用", 0) == 0,
+                        "progressive input lost the already-leading 引用 path");
+                require(candidates.front().text.rfind("因用", 0) != 0,
+                        "progressive input regressed to character concatenation");
+            }
         }
     }
 

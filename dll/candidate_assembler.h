@@ -15,6 +15,19 @@ public:
         int frequency,
         std::size_t raw_length);
 
+    static CandidateMeta MakeInputCompletion(
+        const std::string& text,
+        int frequency,
+        std::size_t raw_length,
+        std::size_t syllable_count,
+        bool exact_word);
+
+    static CandidateMeta MakeComposedCompletion(
+        const std::string& text,
+        std::size_t rank,
+        std::size_t raw_length,
+        std::size_t syllable_count);
+
     static std::vector<CandidateMeta> Assemble(
         LatticeResult lattice,
         std::vector<CandidateMeta> fallback,

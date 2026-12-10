@@ -41,6 +41,11 @@ std::vector<CandidateMeta> Materialize(
     return result;
 }
 
+bool StartsWith(const std::string& value, const std::string& prefix) {
+    return value.size() >= prefix.size() &&
+           value.compare(0, prefix.size(), prefix) == 0;
+}
+
 } // namespace
 
 CandidateMeta CandidateAssembler::MakeFallback(
@@ -59,6 +64,61 @@ CandidateMeta CandidateAssembler::MakeFallback(
     candidate.score.path_score = candidate.score.system_frequency_score;
     candidate.score.total_score = candidate.score.path_score;
     candidate.score.token_count = 1;
+    candidate.stable_id = MakeStableCandidateId(
+        candidate.type,
+        candidate.text,
+        candidate.consumed_raw,
+        candidate.consumed_syllable);
+    return candidate;
+}
+
+CandidateMeta CandidateAssembler::MakeInputCompletion(
+    const std::string& text,
+    int frequency,
+    std::size_t raw_length,
+    std::size_t syllable_count,
+    bool exact_word) {
+    CandidateMeta candidate;
+    candidate.text = text;
+    candidate.type = CandidateType::FullSentence;
+    candidate.consumed_raw.begin = 0;
+    candidate.consumed_raw.end = raw_length;
+    candidate.consumed_raw.valid = raw_length > 0;
+    candidate.consumed_syllable.begin = 0;
+    candidate.consumed_syllable.end = syllable_count;
+    candidate.consumed_syllable.valid = syllable_count > 0;
+    candidate.score.system_frequency = frequency;
+    candidate.score.system_frequency_score =
+        std::log1p(static_cast<double>((std::max)(1, frequency)));
+    candidate.score.path_score = candidate.score.system_frequency_score;
+    candidate.score.total_score = candidate.score.path_score;
+    candidate.score.token_count = exact_word ? 1 : 2;
+    candidate.stable_id = MakeStableCandidateId(
+        candidate.type,
+        candidate.text,
+        candidate.consumed_raw,
+        candidate.consumed_syllable);
+    return candidate;
+}
+
+CandidateMeta CandidateAssembler::MakeComposedCompletion(
+    const std::string& text,
+    std::size_t rank,
+    std::size_t raw_length,
+    std::size_t syllable_count) {
+    CandidateMeta candidate;
+    candidate.text = text;
+    candidate.type = CandidateType::FullSentence;
+    candidate.consumed_raw.begin = 0;
+    candidate.consumed_raw.end = raw_length;
+    candidate.consumed_raw.valid = raw_length > 0;
+    candidate.consumed_syllable.begin = 0;
+    candidate.consumed_syllable.end = syllable_count;
+    candidate.consumed_syllable.valid = syllable_count > 0;
+    candidate.score.path_score =
+        0.5 - static_cast<double>(rank) * 0.0001;
+    candidate.score.total_score = candidate.score.path_score;
+    candidate.score.token_count = 2;
     candidate.stable_id = MakeStableCandidateId(
         candidate.type,
         candidate.text,
@@ -122,6 +182,13 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
     const std::size_t full_syllable_limit =
         full_list.empty() ? std::numeric_limits<std::size_t>::max()
                           : full_list.front().consumed_syllable.end;
+    const std::string full_anchor =
+        full_list.empty() ? std::string() : full_list.front().text;
+    const bool has_exact_full_word = std::any_of(
+        full_list.begin(), full_list.end(),
+        [](const CandidateMeta& candidate) {
+            return candidate.score.token_count == 1;
+        });
 
     std::unordered_map<std::string, CandidateMeta> prefixes;
     for (CandidateMeta& candidate : lattice.prefixes) {
@@ -163,11 +230,42 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
     }
     std::sort(boundaries.begin(), boundaries.end());
     std::unordered_set<std::size_t> used_indices;
-    for (std::size_t boundary : boundaries) {
+    std::vector<std::size_t> ordered_boundaries = boundaries;
+    if (!has_exact_full_word) {
+        std::reverse(ordered_boundaries.begin(), ordered_boundaries.end());
+    }
+    for (std::size_t boundary : ordered_boundaries) {
         const auto& indices = by_boundary[boundary];
         if (indices.empty()) continue;
-        ordered_prefixes.push_back(std::move(prefix_list[indices.front()]));
-        used_indices.insert(indices.front());
+        std::size_t best = indices.front();
+        for (std::size_t candidateIndex : indices) {
+            const CandidateMeta& candidate = prefix_list[candidateIndex];
+            const CandidateMeta& current = prefix_list[best];
+            const bool candidateAnchored =
+                !full_anchor.empty() && StartsWith(full_anchor, candidate.text);
+            const bool currentAnchored =
+                !full_anchor.empty() && StartsWith(full_anchor, current.text);
+            if (candidateAnchored != currentAnchored) {
+                if (candidateAnchored) best = candidateIndex;
+                continue;
+            }
+            if (candidate.score.token_count != current.score.token_count) {
+                if (candidate.score.token_count < current.score.token_count) {
+                    best = candidateIndex;
+                }
+                continue;
+            }
+            if (candidate.score.total_score != current.score.total_score) {
+                if (candidate.score.total_score > current.score.total_score) {
+                    best = candidateIndex;
+                }
+                continue;
+            }
+            if (candidate.text < current.text) best = candidateIndex;
+        }
+        if (used_indices.count(best)) continue;
+        ordered_prefixes.push_back(std::move(prefix_list[best]));
+        used_indices.insert(best);
     }
 
     const std::string anchor_prefix = ordered_prefixes.empty()
@@ -222,20 +320,30 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
             result.push_back(std::move(candidate));
         }
     };
-    if (!full_list.empty()) {
-        std::vector<CandidateMeta> first_full;
-        first_full.push_back(std::move(full_list.front()));
-        append(first_full);
-    }
-    append(prefix_list);
-    if (full_list.size() > 1) {
-        std::vector<CandidateMeta> remaining_full;
-        remaining_full.reserve(full_list.size() - 1);
-        for (std::size_t i = 1; i < full_list.size(); ++i) {
-            remaining_full.push_back(std::move(full_list[i]));
+    // Single-token full-span candidates are exact dictionary words. Keep the
+    // complete word tier ahead of partial prefixes so a complete pinyin key is
+    // not interrupted by single-character prefixes. Multi-token candidates are
+    // sentence compositions; only their best representative keeps the legacy
+    // lead when no exact whole-input word exists.
+    std::vector<CandidateMeta> exact_full_words;
+    std::vector<CandidateMeta> composed_full_sentences;
+    exact_full_words.reserve(full_list.size());
+    composed_full_sentences.reserve(full_list.size());
+    for (CandidateMeta& candidate : full_list) {
+        if (candidate.score.token_count == 1) {
+            exact_full_words.push_back(std::move(candidate));
+        } else {
+            composed_full_sentences.push_back(std::move(candidate));
         }
-        append(remaining_full);
     }
+    if (exact_full_words.empty() && !composed_full_sentences.empty()) {
+        exact_full_words.push_back(std::move(composed_full_sentences.front()));
+        composed_full_sentences.erase(composed_full_sentences.begin());
+    }
+
+    append(exact_full_words);
+    append(prefix_list);
+    append(composed_full_sentences);
     append(fallback);
     return result;
 }

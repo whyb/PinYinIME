@@ -83,6 +83,7 @@ set(DLL_SOURCES
     dll/input_session.cpp
     dll/syllable_graph.cpp
     dll/lattice_decoder.cpp
+    dll/incremental_decoder.cpp
     dll/candidate_assembler.cpp
     dll/composition_controller.cpp
     dll/context_model.cpp
@@ -100,6 +101,7 @@ set(DLL_HEADERS
     dll/candidate_meta.h
     dll/syllable_graph.h
     dll/lattice_decoder.h
+    dll/incremental_decoder.h
     dll/candidate_assembler.h
     dll/composition_controller.h
     dll/context_model.h
@@ -577,12 +579,14 @@ add_executable(test_double_pinyin
     dll/input_session.cpp
     dll/syllable_graph.cpp
     dll/lattice_decoder.cpp
+    dll/incremental_decoder.cpp
     dll/candidate_assembler.cpp
     dll/composition_controller.cpp
     dll/context_model.cpp
     dll/candidate_meta.h
     dll/syllable_graph.h
     dll/lattice_decoder.h
+    dll/incremental_decoder.h
     dll/candidate_assembler.h
     dll/composition_controller.h
     dll/context_model.h
@@ -657,6 +661,34 @@ set_target_properties(test_lattice_decoder PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
+# Incremental decoder equivalence and cross-boundary long-word tests
+add_executable(test_incremental_decoder
+    test/test_incremental_decoder.cpp
+    dll/incremental_decoder.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/incremental_decoder.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/candidate_assembler.h
+    dll/candidate_meta.h
+    shared/pinyin_syllables.h
+)
+
+target_include_directories(test_incremental_decoder PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+set_target_properties(test_incremental_decoder PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 # Partial commit controller, confirmed context and lightweight reranking tests
 add_executable(test_partial_commit
     test/test_partial_commit.cpp
@@ -716,6 +748,7 @@ add_executable(test_prefix_candidates_dict
     dll/input_session.cpp
     dll/syllable_graph.cpp
     dll/lattice_decoder.cpp
+    dll/incremental_decoder.cpp
     dll/candidate_assembler.cpp
     dll/composition_controller.cpp
     dll/context_model.cpp
@@ -723,6 +756,7 @@ add_executable(test_prefix_candidates_dict
     dll/candidate_meta.h
     dll/syllable_graph.h
     dll/lattice_decoder.h
+    dll/incremental_decoder.h
     dll/candidate_assembler.h
     dll/composition_controller.h
     dll/context_model.h
@@ -863,12 +897,14 @@ add_executable(test_user_dict
     dll/input_session.cpp
     dll/syllable_graph.cpp
     dll/lattice_decoder.cpp
+    dll/incremental_decoder.cpp
     dll/candidate_assembler.cpp
     dll/composition_controller.cpp
     dll/context_model.cpp
     dll/candidate_meta.h
     dll/syllable_graph.h
     dll/lattice_decoder.h
+    dll/incremental_decoder.h
     dll/candidate_assembler.h
     dll/composition_controller.h
     dll/context_model.h

@@ -62,6 +62,7 @@ public:
         } else {
             OutputDebugStringA("[DictClient] Service not ready; continuing without blocking\n");
         }
+        if (m_ipc.isConnected()) ++m_dataEpoch;
         m_lastConnectAttempt = GetTickCount64();
     }
 
@@ -69,6 +70,7 @@ public:
 
     void shutdown() {
         m_ipc.disconnect();
+        ++m_dataEpoch;
         m_lastConnectAttempt = 0;
     }
 
@@ -101,6 +103,7 @@ public:
 
         auto candidates = m_ipc.query(key, IPC_QUERY_MODE_LOOKUP, mixed.enabled,
                                       mixed.scheme, mixed.rawSchemeKey);
+        if (!m_ipc.lastQuerySucceeded()) ++m_dataEpoch;
         result.reserve(candidates.size());
         for (auto& c : candidates) {
             result.emplace_back(std::move(c.first), c.second);
@@ -115,6 +118,7 @@ public:
         if (!m_ipc.isConnected()) return result;
 
         auto candidates = m_ipc.query(key, IPC_QUERY_MODE_EXACT);
+        if (!m_ipc.lastQuerySucceeded()) ++m_dataEpoch;
         result.reserve(candidates.size());
         for (auto& c : candidates) {
             result.emplace_back(std::move(c.first), c.second);
@@ -134,6 +138,7 @@ public:
         if (!m_ipc.isConnected()) return result;
 
         auto candidates = m_ipc.compose(key);
+        if (!m_ipc.lastQuerySucceeded()) ++m_dataEpoch;
         result.reserve(candidates.size());
         for (auto& c : candidates) {
             result.emplace_back(std::move(c.first), c.second);
@@ -159,6 +164,7 @@ public:
         if (!m_ipc.isConnected()) return;
 
         auto candidates = m_ipc.query(prefix);
+        if (!m_ipc.lastQuerySucceeded()) ++m_dataEpoch;
         for (auto& c : candidates) {
             auto it = out.find(c.first);
             if (it == out.end() || c.second > it->second) {
@@ -173,6 +179,9 @@ public:
         return m_ipc.isConnected();
     }
 
+    bool lastQuerySucceeded() const { return m_ipc.lastQuerySucceeded(); }
+    std::uint64_t dataEpoch() const { return m_dataEpoch; }
+
 private:
     void ensureConnected() {
         if (m_ipc.isConnected()) return;
@@ -183,11 +192,13 @@ private:
         }
         m_lastConnectAttempt = now;
         if (IpcClient::isServiceReady() && m_ipc.connect()) {
+            ++m_dataEpoch;
             OutputDebugStringA("[DictClient] Reconnected to dict service\n");
         }
     }
 
     static constexpr ULONGLONG kConnectRetryIntervalMs = 1000;
     IpcClient m_ipc;
+    std::uint64_t m_dataEpoch = 1;
     ULONGLONG m_lastConnectAttempt = 0;
 };

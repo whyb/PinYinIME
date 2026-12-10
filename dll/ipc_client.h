@@ -106,9 +106,14 @@ public:
         m_hEvtReply.reset();
         m_connected = false;
         m_consecutiveTimeouts = 0;
+        m_lastQuerySucceeded = false;
     }
 
     bool isConnected() const { return m_connected; }
+
+    // True only when the last query received a valid service reply. An empty
+    // result with a valid reply is distinguishable from timeout/disconnect.
+    bool lastQuerySucceeded() const { return m_lastQuerySucceeded; }
 
     // ── Query the dictionary service ────────────────────────────────────
     //
@@ -132,6 +137,7 @@ public:
         uint32_t scheme = IPC_SCHEME_FULL_PINYIN,
         const std::string& rawSchemeKey = {}) {
         std::vector<std::pair<std::string, int>> results;
+        m_lastQuerySucceeded = false;
 
         if (!m_connected || pinyin.empty()) {
             return results;
@@ -245,13 +251,15 @@ public:
 
         // ── Read the results ────────────────────────────────────────────
         uint32_t replyStatus = hdr->status;
-        if (replyStatus != IPC_STATUS_REPLY_READY) {
-            // Protocol error
+        if (replyStatus != IPC_STATUS_REPLY_READY ||
+            hdr->error_code != IPC_ERROR_NONE) {
+            // Protocol/service error
             InterlockedExchange(reinterpret_cast<volatile LONG*>(&hdr->status),
                                 IPC_STATUS_IDLE);
             return results;
         }
 
+        m_lastQuerySucceeded = true;
         uint32_t count = hdr->output_count;
         if (count > IPC_MAX_CANDIDATES) {
             count = IPC_MAX_CANDIDATES;  // Defensive clamp
@@ -370,6 +378,7 @@ private:
 
     // ── State ───────────────────────────────────────────────────────────
     bool          m_connected            = false;
+    bool          m_lastQuerySucceeded  = false;
     IpcNamespace  m_namespaceUsed        = IpcNamespace::Global;
     int           m_consecutiveTimeouts  = 0;     // For reconnection detection
 };

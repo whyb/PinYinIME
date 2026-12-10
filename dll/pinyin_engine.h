@@ -15,6 +15,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <fstream>
+#include <deque>
+#include <iterator>
+#include <set>
 #include <algorithm>
 #include "dict_client.h"
 #include "input_session.h"
@@ -23,6 +26,7 @@
 #include "composition_controller.h"
 #include "context_model.h"
 #include "lattice_decoder.h"
+#include "incremental_decoder.h"
 #include "syllable_graph.h"
 #include "../shared/pinyin_settings.h"
 #include "../shared/double_pinyin.h"
@@ -40,6 +44,9 @@ public:
     DictClient m_dict;
     UserDict m_userDict;
     UserDict m_userDictPersisted;
+    std::uint64_t m_userDictEpoch = 0;
+    bool m_dictQueriesSucceeded = true;
+    IncrementalDecoder m_incrementalDecoder;
     // InputSession is the single source of truth for raw input, cursor,
     // explicit boundaries, display projection and generation.
     InputSession m_session;
@@ -56,6 +63,16 @@ public:
     PinyinSettings* m_pSettings = nullptr;
     // Per-keystroke cache: avoids redundant IPC queries for same syllable
     std::unordered_map<std::string, std::vector<DictClient::Entry>> m_sylCache;
+    // Bounded exact-input candidate snapshots for fast Backspace restore.
+    std::unordered_map<std::string, std::vector<CandidateMeta>> m_candidateCache;
+    std::deque<std::string> m_candidateCacheOrder;
+    static constexpr std::size_t CANDIDATE_CACHE_LIMIT = 256;
+    std::string m_lastCandidateLookup;
+    std::string m_lastCandidateLeadingText;
+    std::size_t m_lastCandidateRawLength = 0;
+    std::string m_lastStableLookup;
+    std::string m_lastStableLeadingText;
+    bool m_lastCandidateWasComplete = false;
     void setSettings(PinyinSettings* p) {
         const bool modeChanged =
             !p ||
@@ -64,6 +81,11 @@ public:
         m_pSettings = p;
         if (!m_pSettings) return;
         m_session.setInputMode(m_pSettings->inputMode, m_pSettings->doublePinyinScheme);
+        if (modeChanged) {
+            m_incrementalDecoder.reset();
+            clearCandidateCache();
+            resetContinuationState();
+        }
         if (modeChanged && m_session.hasInput()) UpdateCandidatesFromEdit();
     }
 
@@ -104,6 +126,9 @@ public:
 
     void shutdown() {
         m_dict.shutdown();
+        m_incrementalDecoder.reset();
+        clearCandidateCache();
+        resetContinuationState();
     }
 
     static bool readUserDictFile(const std::string& path, UserDict& out) {
@@ -158,6 +183,9 @@ public:
         }
         m_userDict = std::move(loaded);
         normalizeUserDict();
+        ++m_userDictEpoch;
+        clearCandidateCache();
+        resetContinuationState();
         m_userDictPersisted = m_userDict;
         m_userDictDirty = false;
     }
@@ -298,6 +326,10 @@ public:
             m_userDict = merged;
             m_userDictPersisted = merged;
             m_userDictDirty = false;
+            ++m_userDictEpoch;
+            m_incrementalDecoder.reset();
+            clearCandidateCache();
+            resetContinuationState();
         }
 
         CloseHandle(saveLock);
@@ -327,10 +359,130 @@ public:
                 existing->second + USER_WEIGHT_INCREMENT);
         }
         normalizeUserEntries(entries);
+        ++m_userDictEpoch;
         m_userDictDirty = true;
+        clearCandidateCache();
     }
+
+    std::string makeCandidateCacheKey(const std::string& lookup) const {
+        std::uint32_t policy = 0;
+        if (m_pSettings) {
+            policy |= m_pSettings->mixedChineseEnglishInput ? (1u << 0) : 0u;
+            policy |= m_pSettings->fuzzyZ_Zh ? (1u << 1) : 0u;
+            policy |= m_pSettings->fuzzyC_Ch ? (1u << 2) : 0u;
+            policy |= m_pSettings->fuzzyS_Sh ? (1u << 3) : 0u;
+            policy |= m_pSettings->fuzzyN_L ? (1u << 4) : 0u;
+            policy |= m_pSettings->fuzzyF_H ? (1u << 5) : 0u;
+            policy |= m_pSettings->fuzzyR_L ? (1u << 6) : 0u;
+            policy |= m_pSettings->fuzzyAn_Ang ? (1u << 7) : 0u;
+            policy |= m_pSettings->fuzzyEn_Eng ? (1u << 8) : 0u;
+            policy |= m_pSettings->fuzzyIn_Ing ? (1u << 9) : 0u;
+            policy |= m_pSettings->fuzzyHuang_Wang ? (1u << 10) : 0u;
+        }
+        const ContextState& context = m_session.contextState();
+        std::vector<std::pair<std::string, double>> sortedHints(
+            context.continuation_hints.begin(), context.continuation_hints.end());
+        std::sort(sortedHints.begin(), sortedHints.end(),
+            [](const auto& left, const auto& right) { return left.first < right.first; });
+        std::string contextHints;
+        for (const auto& hint : sortedHints) {
+            contextHints += hint.first + "=" + std::to_string(hint.second) + ";";
+        }
+        return m_session.encodeWithExplicitBoundaries() + "|" + lookup + "|" +
+               std::to_string(static_cast<int>(m_session.inputMode())) + "|" +
+               std::to_string(static_cast<int>(m_session.doublePinyinScheme())) + "|" +
+               std::to_string(m_userDictEpoch) + "|" +
+               std::to_string(m_dict.dataEpoch()) + "|" +
+               std::to_string(m_session.commitGeneration()) + "|" +
+               std::to_string(policy) + "|" + context.confirmed_text + "|" +
+               context.continuation_raw_key + "|" + contextHints;
+    }
+
+    std::uint64_t decoderVersion() const {
+        return m_userDictEpoch ^
+               (m_dict.dataEpoch() * 1099511628211ull);
+    }
+    std::set<std::size_t> decoderBoundaries() const {
+        if (!m_pSettings || m_pSettings->inputMode != InputMode::DoublePinyin) {
+            return m_session.explicitBoundaries();
+        }
+        // InputSession stores boundaries in raw double-pinyin positions; the
+        // decoder consumes canonical full-pinyin positions. Map each complete
+        // raw prefix through the same double-pinyin decoder used for the key.
+        std::set<std::size_t> canonical;
+        const std::string raw = m_session.rawInput();
+        for (std::size_t boundary : m_session.explicitBoundaries()) {
+            if (boundary == 0 || boundary > raw.size()) continue;
+            std::string prefixKey;
+            if (DoublePinyin::TryDecodeBest(
+                    raw.substr(0, boundary),
+                    m_pSettings->doublePinyinScheme,
+                    prefixKey)) {
+                canonical.insert(prefixKey.size());
+            }
+        }
+        return canonical;
+    }
+
+    bool restoreCachedCandidates(const std::string& key) {
+        auto it = m_candidateCache.find(key);
+        if (it == m_candidateCache.end()) return false;
+        m_candidates = it->second;
+        return true;
+    }
+
+    void storeCachedCandidates(const std::string& key) {
+        if (key.empty()) return;
+        if (m_candidateCache.find(key) == m_candidateCache.end()) {
+            if (m_candidateCache.size() >= CANDIDATE_CACHE_LIMIT) {
+                const std::string oldest = m_candidateCacheOrder.front();
+                m_candidateCacheOrder.pop_front();
+                m_candidateCache.erase(oldest);
+            }
+            m_candidateCacheOrder.push_back(key);
+        }
+        m_candidateCache[key] = m_candidates;
+    }
+
+    void clearCandidateCache() {
+        m_candidateCache.clear();
+        m_candidateCacheOrder.clear();
+    }
+
+    void resetContinuationState() {
+        m_lastCandidateLookup.clear();
+        m_lastCandidateLeadingText.clear();
+        m_lastCandidateRawLength = 0;
+        m_lastStableLookup.clear();
+        m_lastStableLeadingText.clear();
+        m_lastCandidateWasComplete = false;
+    }
+
+    void rememberCandidateState(
+        const std::string& lookup,
+        std::size_t rawLength,
+        bool completeKey,
+        bool appendCompatible) {
+        m_lastCandidateLookup = lookup;
+        m_lastCandidateRawLength = rawLength;
+        m_lastCandidateLeadingText =
+            m_candidates.empty() ? std::string() : m_candidates.front().text;
+        m_lastCandidateWasComplete = completeKey;
+        if (completeKey) {
+            m_lastStableLookup = lookup;
+            m_lastStableLeadingText = m_lastCandidateLeadingText;
+        } else if (!appendCompatible) {
+            m_lastStableLookup.clear();
+            m_lastStableLeadingText.clear();
+        }
+    }
+
     void clear() {
         m_session.clear();
+        m_incrementalDecoder.reset();
+        clearCandidateCache();
+        resetContinuationState();
+        m_dictQueriesSucceeded = true;
         m_lookupKey.clear();
         m_candidates.clear();
         m_pageIndex = 0;
@@ -624,12 +776,19 @@ public:
     }
 
     void UpdateCandidatesFromEdit() {
+        const std::string previousLookup = m_lastCandidateLookup;
+        const std::string previousLeadingText = m_lastCandidateLeadingText;
+        const std::string previousStableLeadingText = m_lastStableLeadingText;
+        const std::size_t previousRawLength = m_lastCandidateRawLength;
+        const bool previousCandidateWasComplete = m_lastCandidateWasComplete;
+
         m_dict.trySwapBackground();  // 检查后台词库是否加载完成
         m_candidates.clear();
         m_sylCache.clear();  // Reset per-keystroke syllable cache
         m_pageIndex = 0;
         if (!m_session.hasInput()) {
             m_lookupKey.clear();
+            resetContinuationState();
             return;
         }
 
@@ -640,20 +799,55 @@ public:
             if (!DoublePinyin::TryDecodeBest(
                     m_session.encodeWithExplicitBoundaries(),
                     m_pSettings->doublePinyinScheme, m_lookupKey)) {
+                resetContinuationState();
                 return;
             }
         } else {
             m_lookupKey = DoublePinyin::NormalizeFullPinyin(m_session.rawInput());
         }
-        if (m_lookupKey.empty()) return;
+        if (m_lookupKey.empty()) {
+            resetContinuationState();
+            return;
+        }
         const std::string& lookup = m_lookupKey;
+        const std::size_t rawLength = m_session.rawInput().size();
+        const std::vector<pinyin_syllables::SyllableSegment> segments =
+            pinyin_syllables::Segment(lookup);
+        const std::size_t syllableCount = (std::max)(
+            static_cast<std::size_t>(1), segments.size());
+        const bool completeKey =
+            !segments.empty() &&
+            std::all_of(segments.begin(), segments.end(),
+                [](const auto& segment) { return segment.complete; });
+        const bool incompleteTail =
+            !segments.empty() && !segments.back().complete;
+        const bool appendCompatible =
+            !previousLookup.empty() &&
+            lookup.size() >= previousLookup.size() &&
+            lookup.compare(0, previousLookup.size(), previousLookup) == 0 &&
+            rawLength >= previousRawLength;
+        const std::string continuationAnchor = appendCompatible
+            ? (previousCandidateWasComplete
+                ? previousLeadingText
+                : previousStableLeadingText)
+            : std::string();
 
-        // The IPC service returns results in exact-first-then-prefix order
-        // (BinaryDictReader::query). We preserve that order — don't re-sort
-        // by frequency or prefix results with higher freq would overtake
-        // exact matches (e.g. "年" from "nian" before "你" for "ni").
+        m_dictQueriesSucceeded = true;
+        const std::string candidateCacheKey = makeCandidateCacheKey(lookup);
+        if (!appendCompatible && m_dict.isReady() &&
+            restoreCachedCandidates(candidateCacheKey)) {
+            rememberCandidateState(
+                lookup, rawLength, completeKey, appendCompatible);
+            return;
+        }
+
+        // The service returns exact-first-then-prefix order. Complete keys
+        // track exact words separately; incomplete keys rerank completion
+        // results by frequency and the last stable phrase.
         std::unordered_set<std::string> seen;
         std::vector<std::pair<std::string,int>> dictVec;
+        std::vector<std::pair<std::string,int>> fuzzyVec;
+        std::unordered_set<std::string> exactWords;
 
         // 1. Learned choices for this exact pinyin key lead the page. Their
         // weight is independent from dictionary frequency, so it cannot be
@@ -661,12 +855,29 @@ public:
         auto uit = m_userDict.find(lookup);
         if (uit != m_userDict.end()) {
             for (const auto& entry : uit->second) {
-                if (seen.insert(entry.first).second)
+                if (seen.insert(entry.first).second) {
                     dictVec.push_back({entry.first, entry.second});
+                    exactWords.insert(entry.first);
+                }
             }
         }
 
-        // 2. Exact + prefix dictionary lookup. Already-learned words are
+        // 2. A complete key keeps true exact words ahead of prefix
+        // completions. Incomplete keys rank their combined query results as
+        // input completions below.
+        if (completeKey) {
+            auto exactEntries = m_dict.findExact(lookup);
+            m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
+                                     m_dict.lastQuerySucceeded();
+            for (const auto& entry : exactEntries) {
+                if (seen.insert(entry.word).second)
+                    dictVec.push_back({entry.word, entry.freq});
+                exactWords.insert(entry.word);
+            }
+        }
+
+        // 3. Exact + prefix dictionary lookup also supplies partial-input
+        // completions. Already-learned words are
         // skipped here but remain represented by the higher-priority entry
         // above, so learning an existing dictionary word now actually works.
         DictClient::MixedQuery mixed;
@@ -681,35 +892,86 @@ public:
             }
         }
         auto entries = m_dict.find(lookup, mixed);
+        m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
+                                 m_dict.lastQuerySucceeded();
         for (const auto& entry : entries) {
             if (seen.insert(entry.word).second)
                 dictVec.push_back({entry.word, entry.freq});
         }
 
-        // 3. Fuzzy pinyin variants — penalized, appended at end
+        // 4. Fuzzy pinyin variants — penalized fallback only.
         auto fuzzyVariants = getFuzzyVariants(lookup);
         for (auto& fv : fuzzyVariants) {
             auto fe = m_dict.find(fv);
+            m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
+                                     m_dict.lastQuerySucceeded();
             for (auto& p : fe) {
                 if (seen.insert(p.word).second)
-                    dictVec.push_back({p.word, (std::max)(1, p.freq / 3)});
+                    fuzzyVec.push_back({p.word, (std::max)(1, p.freq / 3)});
             }
         }
 
-        // 4. Sentence composition for long or otherwise unproductive queries.
-        // Compose scores are internal ordering hints, not real dictionary
-        // frequencies, so they must not replace normal candidate frequencies.
-        if (lookup.size() >= 8 || dictVec.empty()) {
+        // 5. Stateful decoder + lattice path. Decode before speculative
+        // fallback sources so the next keystroke can reuse its checkpoints;
+        // compose/DP remain in the candidate union for quality parity.
+        const bool raw_aligned =
+            !m_pSettings || m_pSettings->inputMode != InputMode::DoublePinyin;
+        LatticeResult lattice = m_incrementalDecoder.decode(
+            lookup,
+            rawLength,
+            decoderBoundaries(),
+            raw_aligned,
+            decoderVersion(),
+            [this](const std::string& key) {
+                auto entries = lookupExactForLattice(key);
+                m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
+                                         m_dict.lastQuerySucceeded();
+                return entries;
+            });
+
+        // 6. Compose unfinished tails into full-span predictions. During
+        // append, only extensions of the last stable word are admitted so a
+        // speculative completion cannot shorten an already-leading phrase.
+        std::vector<std::pair<std::string, int>> composedVec;
+        if (incompleteTail || lookup.size() >= 8 || dictVec.empty()) {
             auto composed = m_dict.compose(lookup);
+            m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
+                                     m_dict.lastQuerySucceeded();
             std::stable_sort(composed.begin(), composed.end(),
                 [](const auto& a, const auto& b) { return a.freq > b.freq; });
             for (auto& p : composed) {
-                if (seen.insert(p.word).second)
-                    dictVec.push_back({p.word, 1});
+                if (!seen.insert(p.word).second) continue;
+                if (!continuationAnchor.empty() &&
+                    p.word.rfind(continuationAnchor, 0) != 0) {
+                    continue;
+                }
+                composedVec.push_back({std::move(p.word), p.freq});
             }
         }
 
-        // 5. DP segmentation combinations (appended after all dict results)
+        std::vector<CandidateMeta> inputCompletions;
+        inputCompletions.reserve(dictVec.size() + composedVec.size());
+        for (const auto& entry : dictVec) {
+            const bool exactWord = exactWords.count(entry.first) != 0;
+            if (!exactWord && !continuationAnchor.empty() &&
+                entry.first.rfind(continuationAnchor, 0) != 0) {
+                continue;
+            }
+            inputCompletions.push_back(CandidateAssembler::MakeInputCompletion(
+                entry.first, entry.second, rawLength, syllableCount, exactWord));
+        }
+        for (std::size_t i = 0; i < composedVec.size(); ++i) {
+            inputCompletions.push_back(CandidateAssembler::MakeComposedCompletion(
+                composedVec[i].first, i, rawLength, syllableCount));
+        }
+        lattice.full_sentence.insert(
+            lattice.full_sentence.end(),
+            std::make_move_iterator(inputCompletions.begin()),
+            std::make_move_iterator(inputCompletions.end()));
+
+        // 7. Legacy DP segmentation remains in the candidate union. Until
+        // the lattice is proven to be a strict superset of every legacy
+        // candidate source, it must not be skipped based on a single hit.
         std::vector<std::pair<std::string,int>> dpVec;
         if (lookup.size() >= 3) {
             auto segs = segmentPinyin(lookup);
@@ -722,33 +984,15 @@ public:
             }
         }
 
-        // Decoder + lattice path: generate structured full-sentence and prefix
-        // candidates before appending legacy fallback candidates.
-        const bool raw_aligned =
-            !m_pSettings || m_pSettings->inputMode != InputMode::DoublePinyin;
-        const SyllableGraph graph = SyllableGraph::Build(
-            lookup,
-            m_session.rawInput().size(),
-            m_session.explicitBoundaries(),
-            raw_aligned);
-        LatticeResult lattice = LatticeDecoder::Decode(
-            graph,
-            24,
-            64,
-            [this](const std::string& key) {
-                return lookupExactForLattice(key);
-            });
-
         std::vector<CandidateMeta> fallback;
-        fallback.reserve(dictVec.size() + dpVec.size());
-        const std::size_t raw_length = m_session.rawInput().size();
-        for (const auto& entry : dictVec) {
+        fallback.reserve(fuzzyVec.size() + dpVec.size());
+        for (const auto& entry : fuzzyVec) {
             fallback.push_back(CandidateAssembler::MakeFallback(
-                entry.first, entry.second, raw_length));
+                entry.first, entry.second, rawLength));
         }
         for (const auto& entry : dpVec) {
             fallback.push_back(CandidateAssembler::MakeFallback(
-                entry.first, entry.second, raw_length));
+                entry.first, entry.second, rawLength));
         }
 
         ContextModel::Apply(
@@ -764,6 +1008,13 @@ public:
             24,
             16,
             48);
+        rememberCandidateState(
+            lookup, rawLength, completeKey, appendCompatible);
+        if (!m_dictQueriesSucceeded) {
+            m_incrementalDecoder.reset();
+        } else {
+            storeCachedCandidates(makeCandidateCacheKey(lookup));
+        }
     }
 
 private:
@@ -772,6 +1023,7 @@ private:
             m_lookupKey.clear();
             m_candidates.clear();
             m_pageIndex = 0;
+            resetContinuationState();
             return;
         }
         UpdateCandidatesFromEdit();

@@ -36,7 +36,156 @@ CandidateMeta Candidate(const char* text, int frequency) {
 
 }  // namespace
 
-int main() {
+
+void TestEngineCandidateSnapshotBackspace() {
+    PinyinEngine engine;
+    engine.m_userDict["ni"] = {{"你", 100000}};
+    engine.m_userDict["jin"] = {{"进", 80000}};
+    engine.m_userDict["nijin"] = {{"你进", 100000}};
+    engine.m_userDict["tian"] = {{"天", 80000}};
+    engine.m_userDict["nijintian"] = {{"你今天", 100000}};
+    engine.m_userDictEpoch = 1;
+
+    engine.session().replaceRawInputForTest("nijin", 5);
+    engine.updateCandidates();
+    const auto before = engine.m_candidates;
+    if (before.empty()) {
+        std::fprintf(stderr, "FAIL: user-dict lattice produced no base candidates\n");
+        std::exit(1);
+    }
+
+    engine.addChar('t');
+    engine.addChar('i');
+    engine.addChar('a');
+    engine.addChar('n');
+    for (int i = 0; i < 4; ++i) engine.backspace();
+
+    if (engine.rawInput() != "nijin") {
+        std::fprintf(stderr, "FAIL: incremental test did not restore raw input\n");
+        std::exit(1);
+    }
+    if (engine.m_candidates.size() != before.size()) {
+        std::fprintf(stderr, "FAIL: candidate snapshot size was not restored\n");
+        std::exit(1);
+    }
+    for (std::size_t i = 0; i < before.size(); ++i) {
+        if (engine.m_candidates[i].text != before[i].text ||
+            engine.m_candidates[i].stable_id != before[i].stable_id) {
+            std::fprintf(stderr, "FAIL: candidate snapshot order was not restored\n");
+            std::exit(1);
+        }
+    }
+}
+
+void TestExactWordPrefixSurvivesIncrementalInput() {
+    PinyinEngine engine;
+    engine.m_userDict = {
+        {"yin", {{"因", 900000}}},
+        {"yong", {{"用", 800000}}},
+        {"de", {{"的", 1000000}}},
+        {"da", {{"大", 700000}}},
+        {"dai", {{"带", 600000}}},
+        {"ma", {{"码", 500000}}},
+        {"yinyong", {{"引用", 500000}}},
+        {"yinyongde", {{"引用的", 100000}}},
+        {"daima", {{"代码", 400000}}},
+    };
+    engine.m_userDictEpoch = 1;
+
+    const std::string typed = "yinyongdedaima";
+    for (std::size_t i = 0; i < typed.size(); ++i) {
+        engine.addChar(typed[i]);
+        if (i + 1 < 7) continue;
+        if (engine.m_candidates.empty()) {
+            std::fprintf(stderr, "FAIL: no candidates at progressive prefix %s\n",
+                         engine.rawInput().c_str());
+            std::exit(1);
+        }
+        const std::string& first = engine.m_candidates.front().text;
+        if (first.rfind("引用", 0) != 0 || first.rfind("因用", 0) == 0) {
+            std::fprintf(stderr,
+                         "FAIL: progressive prefix %s ranked %s first\n",
+                         engine.rawInput().c_str(), first.c_str());
+            std::exit(1);
+        }
+        const std::string raw = engine.rawInput();
+        const char* expected = nullptr;
+        if (raw == "yinyongde") expected = "引用的";
+        else if (raw == "yinyongded") expected = "引用的";
+        else if (raw == "yinyongdeda") expected = "引用的大";
+        else if (raw == "yinyongdedai") expected = "引用的带";
+        else if (raw == "yinyongdedaim") expected = "引用的带";
+        else if (raw == "yinyongdedaima") expected = "引用的代码";
+        const bool prefixAllowed = raw == "yinyongdedaim";
+        const bool matches = expected &&
+            (prefixAllowed
+                ? first.rfind(expected, 0) == 0
+                : first == expected);
+        if (expected && !matches) {
+            std::fprintf(stderr, "FAIL: progressive prefix %s ranked %s, expected %s\n",
+                         raw.c_str(), first.c_str(), expected);
+            std::exit(1);
+        }
+    }
+}
+
+void TestProgressiveCandidateDoesNotShorten() {
+    PinyinEngine engine;
+    engine.m_userDict = {
+        {"w", {{"我", 100000}}},
+        {"wo", {{"我", 100000}}},
+        {"wowe", {{"我为", 100000}}},
+        {"wowei", {{"我为", 100000}}},
+        {"weile", {{"为了", 100000}}},
+        {"woweile", {{"我为了", 100000}}},
+    };
+    engine.m_userDictEpoch = 1;
+
+    std::string previous;
+    const std::string keys = "woweilen";
+    for (char key : keys) {
+        engine.addChar(key);
+        if (engine.m_candidates.empty()) {
+            std::fprintf(stderr, "FAIL: no progressive candidate at %s\n",
+                         engine.rawInput().c_str());
+            std::exit(1);
+        }
+        const std::string& current = engine.m_candidates.front().text;
+        if (!previous.empty() && current != previous &&
+            current.size() < previous.size() &&
+            previous.rfind(current, 0) == 0) {
+            std::fprintf(stderr,
+                         "FAIL: candidate shortened from %s to %s at %s\n",
+                         previous.c_str(), current.c_str(),
+                         engine.rawInput().c_str());
+            std::exit(1);
+        }
+        previous = current;
+    }
+}
+
+void ProbeLiveEngineForVerification(const char* keys) {
+    PinyinEngine engine;
+    engine.m_dict.init();
+    if (!engine.m_dict.isReady()) {
+        std::printf("live service probe skipped\n");
+        return;
+    }
+    for (const char* p = keys; *p; ++p) {
+        engine.addChar(*p);
+        std::printf("%s:", engine.rawInput().c_str());
+        for (std::size_t i = 0; i < engine.m_candidates.size() && i < 5; ++i) {
+            std::printf(" %s", engine.m_candidates[i].text.c_str());
+        }
+        std::printf("\n");
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--probe-live") {
+        ProbeLiveEngineForVerification(argc > 2 ? argv[2] : "woweilen");
+    }
+
     char tempRoot[MAX_PATH]{};
     if (GetTempPathA(MAX_PATH, tempRoot) == 0) return 1;
     const std::string testRoot = std::string(tempRoot) +
@@ -175,6 +324,10 @@ int main() {
                      baselineWeight, mergedWeight, baselineWeight + 2000);
         return Fail("concurrent learned weights were not merged");
     }
+
+    TestEngineCandidateSnapshotBackspace();
+    TestExactWordPrefixSurvivesIncrementalInput();
+    TestProgressiveCandidateDoesNotShorten();
 
     PinyinEngine partial;
     partial.m_lookupKey = "nijintian";
