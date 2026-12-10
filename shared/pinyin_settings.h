@@ -7,7 +7,6 @@
 #include <unordered_map>
 #include <fstream>
 #include <sstream>
-#include <algorithm>
 #include "double_pinyin.h"
 #include "utf_utils.h"
 
@@ -47,19 +46,6 @@ struct PinyinSettings {
     // === 语言 ===
     ChineseConversion conversion = ChineseConversion::None;
     bool mixedChineseEnglishInput = false;
-
-    // === 高速连续输入/删除降级 ===
-    // 仅当 composition 长度达到底线且最近同类事件间隔中位数低于阈值时，
-    // 临时跳过完整词库查询/转换/重排；停顿后自动恢复完整候选流程。
-    bool highSpeedDegradationEnabled = true;
-    int highSpeedLengthThreshold = 8;
-    int highSpeedWindowSize = 5;
-    int highSpeedInputDecisionCount = 3;
-    int highSpeedBackspaceDecisionCount = 4;
-    int highSpeedFrequencyThresholdMs = 60;
-    int highSpeedBackspaceFrequencyThresholdMs = 60;
-    int highSpeedInputResumeDelayMs = 100;
-    int highSpeedBackspaceResumeDelayMs = 140;
 
     // === 外观 (默认 亮色 墨绿主题) ===
     COLORREF bgColor     = RGB(0xF0, 0xF5, 0xF0);  // 淡绿背景
@@ -129,18 +115,6 @@ struct PinyinSettings {
         conversion = ChineseConversion::None;
         mixedChineseEnglishInput = false;
 
-        // New high-speed degradation fields fall back to their struct defaults
-        // when an older settings file omits them.
-        highSpeedDegradationEnabled = true;
-        highSpeedLengthThreshold = 8;
-        highSpeedWindowSize = 5;
-        highSpeedInputDecisionCount = 3;
-        highSpeedBackspaceDecisionCount = 4;
-        highSpeedFrequencyThresholdMs = 60;
-        highSpeedBackspaceFrequencyThresholdMs = 60;
-        highSpeedInputResumeDelayMs = 100;
-        highSpeedBackspaceResumeDelayMs = 140;
-
         std::ifstream fin(path);
         if (!fin.is_open()) return false;
 
@@ -170,15 +144,6 @@ struct PinyinSettings {
             else if (key == "conversion") conversion = chineseConversionFromConfig(val);
             else if (key == "useTraditional") conversion = val == "1" ? ChineseConversion::OpenCCStandard : ChineseConversion::None;
             else if (key == "mixedChineseEnglishInput") mixedChineseEnglishInput = (val == "1" || val == "true");
-            else if (key == "highSpeedDegradationEnabled") highSpeedDegradationEnabled = boolOrDefault(val, true);
-            else if (key == "highSpeedLengthThreshold") highSpeedLengthThreshold = safeStoi(val, 8);
-            else if (key == "highSpeedWindowSize") highSpeedWindowSize = safeStoi(val, 5);
-            else if (key == "highSpeedInputDecisionCount") highSpeedInputDecisionCount = safeStoi(val, 3);
-            else if (key == "highSpeedBackspaceDecisionCount") highSpeedBackspaceDecisionCount = safeStoi(val, 4);
-            else if (key == "highSpeedFrequencyThresholdMs") highSpeedFrequencyThresholdMs = safeStoi(val, 60);
-            else if (key == "highSpeedBackspaceFrequencyThresholdMs") highSpeedBackspaceFrequencyThresholdMs = safeStoi(val, 60);
-            else if (key == "highSpeedInputResumeDelayMs") highSpeedInputResumeDelayMs = safeStoi(val, 100);
-            else if (key == "highSpeedBackspaceResumeDelayMs") highSpeedBackspaceResumeDelayMs = safeStoi(val, 140);
             else if (key == "bgColor") bgColor = (COLORREF)safeStoul(val, RGB(0xF0,0xF5,0xF0));
             else if (key == "borderColor") borderColor = (COLORREF)safeStoul(val, RGB(0x96,0xC6,0x96));
             else if (key == "textColor") textColor = (COLORREF)safeStoul(val, RGB(0x28,0x3D,0x28));
@@ -226,15 +191,6 @@ struct PinyinSettings {
             fout << "doublePinyinScheme=" << doublePinyinSchemeToConfig(doublePinyinScheme) << "\n";
             fout << "conversion=" << chineseConversionToConfig(conversion) << "\n";
             fout << "mixedChineseEnglishInput=" << (mixedChineseEnglishInput ? 1 : 0) << "\n";
-            fout << "highSpeedDegradationEnabled=" << (highSpeedDegradationEnabled ? 1 : 0) << "\n";
-            fout << "highSpeedLengthThreshold=" << highSpeedLengthThreshold << "\n";
-            fout << "highSpeedWindowSize=" << highSpeedWindowSize << "\n";
-            fout << "highSpeedInputDecisionCount=" << highSpeedInputDecisionCount << "\n";
-            fout << "highSpeedBackspaceDecisionCount=" << highSpeedBackspaceDecisionCount << "\n";
-            fout << "highSpeedFrequencyThresholdMs=" << highSpeedFrequencyThresholdMs << "\n";
-            fout << "highSpeedBackspaceFrequencyThresholdMs=" << highSpeedBackspaceFrequencyThresholdMs << "\n";
-            fout << "highSpeedInputResumeDelayMs=" << highSpeedInputResumeDelayMs << "\n";
-            fout << "highSpeedBackspaceResumeDelayMs=" << highSpeedBackspaceResumeDelayMs << "\n";
             fout << "bgColor=" << (unsigned long)bgColor << "\n";
             fout << "borderColor=" << (unsigned long)borderColor << "\n";
             fout << "textColor=" << (unsigned long)textColor << "\n";
@@ -338,12 +294,6 @@ struct PinyinSettings {
         return value == "1" || value == "true" || value == "True" || value == "TRUE";
     }
 
-    static bool boolOrDefault(const std::string& value, bool defaultValue) {
-        if (value == "1" || value == "true" || value == "True" || value == "TRUE") return true;
-        if (value == "0" || value == "false" || value == "False" || value == "FALSE") return false;
-        return defaultValue;
-    }
-
     void applyConfigValue(const std::string& key, const std::string& val) {
         auto safeStoul = [](const std::string& s, unsigned long def = 0) -> unsigned long {
             try { return std::stoul(s); } catch (...) { return def; }
@@ -358,15 +308,6 @@ struct PinyinSettings {
         else if (key == "conversion") conversion = chineseConversionFromConfig(val);
         else if (key == "useTraditional") conversion = boolValue(val) ? ChineseConversion::OpenCCStandard : ChineseConversion::None;
         else if (key == "mixedChineseEnglishInput") mixedChineseEnglishInput = boolValue(val);
-        else if (key == "highSpeedDegradationEnabled") highSpeedDegradationEnabled = boolOrDefault(val, true);
-        else if (key == "highSpeedLengthThreshold") highSpeedLengthThreshold = safeStoi(val, 8);
-        else if (key == "highSpeedWindowSize") highSpeedWindowSize = safeStoi(val, 5);
-        else if (key == "highSpeedInputDecisionCount") highSpeedInputDecisionCount = safeStoi(val, 3);
-        else if (key == "highSpeedBackspaceDecisionCount") highSpeedBackspaceDecisionCount = safeStoi(val, 4);
-        else if (key == "highSpeedFrequencyThresholdMs") highSpeedFrequencyThresholdMs = safeStoi(val, 60);
-        else if (key == "highSpeedBackspaceFrequencyThresholdMs") highSpeedBackspaceFrequencyThresholdMs = safeStoi(val, 60);
-        else if (key == "highSpeedInputResumeDelayMs") highSpeedInputResumeDelayMs = safeStoi(val, 100);
-        else if (key == "highSpeedBackspaceResumeDelayMs") highSpeedBackspaceResumeDelayMs = safeStoi(val, 140);
         else if (key == "bgColor") bgColor = (COLORREF)safeStoul(val, RGB(0xF0,0xF5,0xF0));
         else if (key == "borderColor") borderColor = (COLORREF)safeStoul(val, RGB(0x96,0xC6,0x96));
         else if (key == "textColor") textColor = (COLORREF)safeStoul(val, RGB(0x28,0x3D,0x28));
@@ -404,15 +345,6 @@ struct PinyinSettings {
         doublePinyinScheme = DoublePinyinScheme::Natural;
         conversion = ChineseConversion::None;
         mixedChineseEnglishInput = false;
-        highSpeedDegradationEnabled = true;
-        highSpeedLengthThreshold = 8;
-        highSpeedWindowSize = 5;
-        highSpeedInputDecisionCount = 3;
-        highSpeedBackspaceDecisionCount = 4;
-        highSpeedFrequencyThresholdMs = 60;
-        highSpeedBackspaceFrequencyThresholdMs = 60;
-        highSpeedInputResumeDelayMs = 100;
-        highSpeedBackspaceResumeDelayMs = 140;
 
         std::ifstream fin(path);
         if (!fin.is_open()) return false;
@@ -461,15 +393,6 @@ struct PinyinSettings {
             fout << "  \"doublePinyinScheme\": \"" << jsonEscape(doublePinyinSchemeToConfig(doublePinyinScheme)) << "\",\n";
             fout << "  \"conversion\": \"" << chineseConversionToConfig(conversion) << "\",\n";
             fout << "  \"mixedChineseEnglishInput\": " << (mixedChineseEnglishInput ? "true" : "false") << ",\n";
-            fout << "  \"highSpeedDegradationEnabled\": " << (highSpeedDegradationEnabled ? "true" : "false") << ",\n";
-            fout << "  \"highSpeedLengthThreshold\": " << highSpeedLengthThreshold << ",\n";
-            fout << "  \"highSpeedWindowSize\": " << highSpeedWindowSize << ",\n";
-            fout << "  \"highSpeedInputDecisionCount\": " << highSpeedInputDecisionCount << ",\n";
-            fout << "  \"highSpeedBackspaceDecisionCount\": " << highSpeedBackspaceDecisionCount << ",\n";
-            fout << "  \"highSpeedFrequencyThresholdMs\": " << highSpeedFrequencyThresholdMs << ",\n";
-            fout << "  \"highSpeedBackspaceFrequencyThresholdMs\": " << highSpeedBackspaceFrequencyThresholdMs << ",\n";
-            fout << "  \"highSpeedInputResumeDelayMs\": " << highSpeedInputResumeDelayMs << ",\n";
-            fout << "  \"highSpeedBackspaceResumeDelayMs\": " << highSpeedBackspaceResumeDelayMs << ",\n";
             fout << "  \"bgColor\": " << (unsigned long)bgColor << ",\n";
             fout << "  \"borderColor\": " << (unsigned long)borderColor << ",\n";
             fout << "  \"textColor\": " << (unsigned long)textColor << ",\n";
@@ -515,35 +438,6 @@ struct PinyinSettings {
             return false;
         }
         return true;
-    }
-
-    struct HighSpeedConfigValues {
-        bool enabled;
-        int lengthThreshold;
-        int windowSize;
-        int inputDecisionCount;
-        int backspaceDecisionCount;
-        int frequencyThresholdMs;
-        int backspaceFrequencyThresholdMs;
-        int inputResumeDelayMs;
-        int backspaceResumeDelayMs;
-    };
-
-    // Single source of truth for the effective high-speed values used by the
-    // DLL and settings UI. Raw values remain available for diagnostics.
-    HighSpeedConfigValues effectiveHighSpeedConfig() const {
-        const int window = std::clamp(highSpeedWindowSize, 1, 32);
-        return HighSpeedConfigValues{
-            highSpeedDegradationEnabled,
-            std::clamp(highSpeedLengthThreshold, 1, 100000),
-            window,
-            std::clamp(highSpeedInputDecisionCount, 1, window),
-            std::clamp(highSpeedBackspaceDecisionCount, 1, window),
-            std::clamp(highSpeedFrequencyThresholdMs, 1, 10000),
-            std::clamp(highSpeedBackspaceFrequencyThresholdMs, 1, 10000),
-            std::clamp(highSpeedInputResumeDelayMs, 1, 10000),
-            std::clamp(highSpeedBackspaceResumeDelayMs, 1, 10000),
-        };
     }
 
     bool loadFromFile(const std::string& path) {

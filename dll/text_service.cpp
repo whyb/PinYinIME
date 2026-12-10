@@ -604,9 +604,6 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     m_candidateWin.m_onThemeChanged = [this]() {
         updateLangBarIcon();
     };
-    m_candidateWin.m_onResumeRequested = [this]() {
-        return resumeHighSpeedCandidates();
-    };
     OutputDebugStringA("[PinyinIME] Candidate window created\n");
 
     // ── 1. 注册 KeyEventSink ──
@@ -726,10 +723,8 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
 
 
     // 销毁候选窗口
-    cancelHighSpeedResumeTimer();
     m_candidateWin.m_onCandidateClick = nullptr;
     m_candidateWin.m_onThemeChanged = nullptr;
-    m_candidateWin.m_onResumeRequested = nullptr;
     m_candidateWin.hide();
     m_candidateWin.destroy();
     OutputDebugStringA("[PinyinIME] Deactivate complete\n");
@@ -1068,15 +1063,10 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
             m_engine.backspace();
             if (!m_engine.hasInput()) {
                 // 缓冲区删空: 结束组合, 隐藏候选窗
-                cancelHighSpeedResumeTimer();
                 cancelComposition();
                 hideCandidateWindow();
             } else {
-                // 缓冲区非空: 组合文本立即通过异步编辑会话更新；候选栏在
-                // 降级期间保持旧页，停顿后由恢复定时器一次性刷新。
-                m_engine.IsHighSpeedDegraded()
-                    ? scheduleHighSpeedResumeTimer()
-                    : cancelHighSpeedResumeTimer();
+                // 缓冲区非空: 组合文本与候选栏通过异步编辑会话立即更新。
                 showCandidateWindow();
                 requestCompositionUpdate(pContext);
             }
@@ -1094,13 +1084,9 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
             m_candidateNavigationActive = false;
             m_engine.deleteForward();
             if (!m_engine.hasInput()) {
-                cancelHighSpeedResumeTimer();
                 cancelComposition();
                 hideCandidateWindow();
             } else {
-                m_engine.IsHighSpeedDegraded()
-                    ? scheduleHighSpeedResumeTimer()
-                    : cancelHighSpeedResumeTimer();
                 showCandidateWindow();
                 requestCompositionUpdate(pContext);
             }
@@ -1110,11 +1096,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     }
 
     // ── 数字键 1-9: 选择候选 ──
-    if (vk >= '1' && vk <= '9' && m_engine.hasInput()) {
-        m_engine.ForceResumeHighSpeedCandidates();
-        cancelHighSpeedResumeTimer();
-        showCandidateWindow();
-    }
     if (vk >= '1' && vk <= '9' && !m_engine.m_candidates.empty()) {
         int idx = (int)(vk - '1');
         handleKeyCommit(idx);
@@ -1123,11 +1104,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     }
 
     // ── 空格: 确认当前选中的候选 ──
-    if (vk == VK_SPACE && m_engine.hasInput()) {
-        m_engine.ForceResumeHighSpeedCandidates();
-        cancelHighSpeedResumeTimer();
-        showCandidateWindow();
-    }
     if (vk == VK_SPACE && !m_engine.m_candidates.empty()) {
         int selIdx = m_candidateWin.m_selectedIndex;
         // 确保选中索引在有效范围内
@@ -1186,8 +1162,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
             } else if (m_engine.rawCursor() < m_engine.rawInput().size()) {
                 moved = m_engine.moveRight();
             } else {
-                m_engine.ForceResumeHighSpeedCandidates();
-                cancelHighSpeedResumeTimer();
                 if (!m_engine.m_candidates.empty()) {
                     m_candidateNavigationActive = true;
                     m_candidateWin.m_selectedIndex = 0;
@@ -1297,9 +1271,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     if (vk == VK_OEM_1 && shouldHandleDoublePinyinSemicolon()) {
         m_candidateNavigationActive = false;
         m_engine.addChar(';');
-        m_engine.IsHighSpeedDegraded()
-            ? scheduleHighSpeedResumeTimer()
-            : cancelHighSpeedResumeTimer();
         showCandidateWindow();
 
         if (pContext) {
@@ -1326,10 +1297,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     // If the candidate window is open, commit the selected candidate first,
     // then append the punctuation (e.g. "nihao" + ";" → "你好；").
     if (useChinesePunctuation) {
-        if (m_engine.hasInput()) {
-            m_engine.ForceResumeHighSpeedCandidates();
-            cancelHighSpeedResumeTimer();
-        }
         bool shiftDown2 = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
                           m_shiftToggle.shiftDown;
         if (commitChinesePunctuation(vk, shiftDown2)) {
@@ -1348,9 +1315,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         char c = (char)(vk + 32);
         m_candidateNavigationActive = false;
         m_engine.addChar(c);
-        m_engine.IsHighSpeedDegraded()
-            ? scheduleHighSpeedResumeTimer()
-            : cancelHighSpeedResumeTimer();
         showCandidateWindow();
 
         // 开始或扩展 TSF 组合 (内联显示拼音)
@@ -1375,10 +1339,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     }
 
     // ── 其他键: 自动提交当前选中的候选 ──
-    if (m_engine.hasInput()) {
-        m_engine.ForceResumeHighSpeedCandidates();
-        cancelHighSpeedResumeTimer();
-    }
     if (m_engine.hasInput() && !m_engine.m_candidates.empty()) {
         int selIdx = m_candidateWin.m_selectedIndex;
         int pageCount = (int)m_engine.getPageCandidates().size();
@@ -1409,7 +1369,6 @@ STDMETHODIMP CPinyinTextService::OnSetFocus(BOOL fForeground) {
     } else {
         // 失去焦点: 取消组合 + 隐藏候选窗口 + 清除位置缓存
         m_shiftToggle = ShiftToggleState{};
-        cancelHighSpeedResumeTimer();
         if (m_engine.hasInput()) {
             m_engine.clear();
         }
@@ -1433,7 +1392,6 @@ STDMETHODIMP CPinyinTextService::OnCompositionTerminated(TfEditCookie, ITfCompos
         m_pComposition->Release();
         m_pComposition = nullptr;
         m_bComposing = false;
-        cancelHighSpeedResumeTimer();
         m_candidateWin.m_hasTsfCaretPos = false;
         m_candidateWin.m_hasPreCompCaretPos = false;
         m_engine.clear();
@@ -1571,7 +1529,6 @@ HRESULT CPinyinTextService::setChineseMode(bool chineseMode) {
 void CPinyinTextService::applyChineseModeTransition(bool chineseMode) {
     if (!chineseMode) {
         // 切英文：结束当前组合，丢弃未提交拼音，隐藏候选窗。
-        cancelHighSpeedResumeTimer();
         if ((m_bComposing && m_pendingAction != ACT_COMMIT) ||
             m_pendingAction == ACT_START ||
             m_pendingAction == ACT_UPDATE) {
@@ -1586,7 +1543,6 @@ void CPinyinTextService::applyChineseModeTransition(bool chineseMode) {
     }
 
     // 切中文：只进入中文输入状态，不创建/显示候选窗。
-    cancelHighSpeedResumeTimer();
     m_engine.clear();
     m_pendingStripQuote = false;
     m_candidateWin.m_hasTsfCaretPos = false;
@@ -1973,10 +1929,6 @@ cleanup:
 }
 
 bool CPinyinTextService::commitChinesePunctuation(DWORD vk, bool shift) {
-    if (m_engine.hasInput() && m_engine.IsHighSpeedDegraded()) {
-        m_engine.ForceResumeHighSpeedCandidates();
-        cancelHighSpeedResumeTimer();
-    }
     const ChinesePunctuationChoice choice = ResolveChinesePunctuation(
         vk, shift, m_nextDoubleQuoteOpen, m_nextSingleQuoteOpen);
     if (!choice) return false;
@@ -2170,18 +2122,6 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
         }
     }
 
-    if (svc->m_pendingAction == CPinyinTextService::ACT_UPDATE) {
-        if (svc->m_engine.IsHighSpeedDegraded()) {
-            // The resume timer fires only after the pause. A delayed edit
-            // session from the burst must not rebuild candidates early.
-            svc->cancelHighSpeedResumeTimer();
-            svc->scheduleHighSpeedResumeTimer();
-        } else {
-            svc->cancelHighSpeedResumeTimer();
-            svc->m_engine.ResumeHighSpeedDeferredCandidates();
-        }
-    }
-
     // 处理 START / UPDATE composition (使用 edit session 内获取的 context)
     if (!partialCommitHandled && m_requestedAction == CPinyinTextService::ACT_START) {
         if (pContext) {
@@ -2238,92 +2178,13 @@ bool CPinyinTextService::shouldHandleDoublePinyinSemicolon() {
 
 void CPinyinTextService::showCandidateWindow() {
     if (!m_candidateWin.m_hwnd) return;
-    if (m_engine.IsHighSpeedDegraded()) {
-        // Keep the last complete page (or its placeholder), but follow the
-        // caret so the inline composition never hides behind it.
-        if (m_candidateWin.m_visible) {
-            m_candidateWin.followCaret();
-        } else {
-            m_candidateWin.show(
-                m_engine.getDisplayCandidates(), m_engine.m_pageIndex);
-        }
-        return;
-    }
-    // An ACT_UPDATE after a burst can see the guard already left degradation.
-    // Rebuild one complete page before showing, then let the normal edit path
-    // continue. This covers the last key that ended the burst.
-    if (m_engine.HasStaleCandidateResults() && m_engine.hasInput()) {
-        m_engine.ResumeHighSpeedDeferredCandidates();
-    }
-    m_candidateWin.show(
-        m_engine.getDisplayCandidates(),
-        m_engine.m_pageIndex);
+    m_candidateWin.show(m_engine.getPageCandidates(), m_engine.m_pageIndex);
 }
 
 void CPinyinTextService::hideCandidateWindow() {
-    cancelHighSpeedResumeTimer();
     if (m_candidateWin.m_hwnd) {
         m_candidateWin.hide();
     }
-}
-
-void CPinyinTextService::scheduleHighSpeedResumeTimer() {
-    if (!m_candidateWin.m_hwnd) {
-        // Activation can lag behind the first key event. Keep the guard's
-        // pending state; the next show/edit-session call will arm it.
-        return;
-    }
-    const int delay = m_engine.PendingHighSpeedResumeMs();
-    if (delay <= 0) return;
-    // Re-arm on every keystroke; the guard has already reset its deadline.
-    // There is only ever one resume timer per text service instance.
-    UINT_PTR timerId = m_candidateWin.m_resumeTimerId;
-    if (!timerId) {
-        // CandidateWindow's WM_TIMER handler owns this field, which lets the
-        // window kill exactly the timer it is handling.
-        timerId = kHighSpeedResumeTimerId;
-        m_candidateWin.m_resumeTimerId = timerId;
-    }
-    SetTimer(m_candidateWin.m_hwnd, timerId,
-             static_cast<UINT>(delay), nullptr);
-}
-
-void CPinyinTextService::cancelHighSpeedResumeTimer() {
-    if (m_candidateWin.m_hwnd && m_candidateWin.m_resumeTimerId) {
-        KillTimer(m_candidateWin.m_hwnd, m_candidateWin.m_resumeTimerId);
-    }
-    m_candidateWin.m_resumeTimerId = 0;
-}
-
-bool CPinyinTextService::resumeHighSpeedCandidates() {
-    if (!m_engine.ResumeHighSpeedDeferredCandidates()) {
-        if (m_engine.IsHighSpeedDegraded()) {
-            // The timer can fire a hair before the stored deadline. Re-arm
-            // instead of dropping the resume opportunity.
-            scheduleHighSpeedResumeTimer();
-        }
-        return false;
-    }
-    cancelHighSpeedResumeTimer();
-    if (!m_engine.hasInput()) {
-        hideCandidateWindow();
-        return true;
-    }
-    showCandidateWindow();
-
-    // Trigger one more edit session so the candidate window re-anchors to the
-    // latest TSF caret after the full page has been rebuilt.
-    ITfDocumentMgr* pDocMgr = nullptr;
-    if (m_pThreadMgr &&
-        SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
-        ITfContext* pContext = nullptr;
-        if (SUCCEEDED(pDocMgr->GetTop(&pContext)) && pContext) {
-            requestCompositionUpdate(pContext);
-            pContext->Release();
-        }
-        pDocMgr->Release();
-    }
-    return true;
 }
 
 void CPinyinTextService::requestCompositionUpdate(ITfContext* pContext) {
@@ -2360,15 +2221,6 @@ bool CPinyinTextService::requestPartialCommit(const CommitPlan& plan) {
 }
 
 void CPinyinTextService::handleKeyCommit(int candidateIndex) {
-    if (m_engine.IsHighSpeedDegraded()) {
-        // Never commit from a page computed for an earlier composition. The
-        // first explicit action refreshes the page and lets the user press
-        // again to confirm the now-correct first candidate.
-        m_engine.ForceResumeHighSpeedCandidates();
-        cancelHighSpeedResumeTimer();
-        showCandidateWindow();
-        return;
-    }
     const std::optional<CommitPlan> plan =
         m_engine.prepareCandidateCommit(candidateIndex);
     if (plan && plan->partial) {

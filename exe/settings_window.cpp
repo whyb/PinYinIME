@@ -42,7 +42,6 @@ enum UiId : int {
     NavGeneral = 100,
     NavAppearance,
     NavFuzzy,
-    NavAdvanced,
     NavAbout,
 
     InputModeControl = 200,
@@ -81,21 +80,8 @@ enum UiId : int {
     PageTabControl,
     PageBracketControl,
 
-    OpenKeyboardSettingsControl = 600,
-    UninstallApplicationControl,
-
-    AboutAuthorControl = 700,
+    AboutAuthorControl = 600,
     AboutProjectControl,
-
-    HighSpeedEnabledControl = 800,
-    HighSpeedLengthControl,
-    HighSpeedWindowControl,
-    HighSpeedInputDecisionControl,
-    HighSpeedBackspaceDecisionControl,
-    HighSpeedFrequencyControl,
-    HighSpeedBackspaceFrequencyControl,
-    HighSpeedInputResumeControl,
-    HighSpeedBackspaceResumeControl,
 
     RestoreDefaultsControl
 };
@@ -106,8 +92,6 @@ enum class UiKind {
     Combo,
     Switch,
     Button,
-    PrimaryButton,
-    DangerButton,
     ColorButton,
     Link
 };
@@ -317,7 +301,7 @@ std::vector<std::wstring> PreviewCandidates(ChineseConversion conversion) {
 } // namespace
 
 struct SettingsWindow::Impl {
-    enum { GeneralPanel, AppearancePanel, FuzzyPanel, AdvancedPanel, AboutPanel };
+    enum { GeneralPanel, AppearancePanel, FuzzyPanel, AboutPanel };
 
     HINSTANCE instance = nullptr;
     HWND hwnd = nullptr;
@@ -524,10 +508,10 @@ struct SettingsWindow::Impl {
         const int height = S(520, dpi);
         closeRect = MakeRect(680, 10, 708, 38, dpi);
 
-        const int navXs[] = {16, 16, 16, 16, 16};
-        const int navYs[] = {80, 130, 180, 230, 280};
-        const UiId navIds[] = {NavGeneral, NavAppearance, NavFuzzy, NavAdvanced, NavAbout};
-        for (int i = 0; i < 5; ++i) {
+        const int navXs[] = {16, 16, 16, 16};
+        const int navYs[] = {80, 130, 180, 230};
+        const UiId navIds[] = {NavGeneral, NavAppearance, NavFuzzy, NavAbout};
+        for (int i = 0; i < 4; ++i) {
             AddControl(navIds[i], UiKind::Nav,
                        MakeRect(navXs[i], navYs[i], navXs[i] + 140, navYs[i] + 40, dpi), -1);
         }
@@ -601,30 +585,6 @@ struct SettingsWindow::Impl {
                        MakeRect(406, 352, 578, 382, dpi), panel);
             AddControl(PageTabControl, UiKind::Switch,
                        MakeRect(224, 384, 396, 414, dpi), panel);
-        } else if (panel == AdvancedPanel) {
-            const bool performanceDisabled = !settings.highSpeedDegradationEnabled;
-            AddControl(HighSpeedEnabledControl, UiKind::Switch,
-                       MakeRect(320, 256, 492, 284, dpi), panel);
-            AddControl(HighSpeedLengthControl, UiKind::Combo,
-                       MakeRect(332, 286, 454, 312, dpi), panel, performanceDisabled);
-            AddControl(HighSpeedWindowControl, UiKind::Combo,
-                       MakeRect(550, 286, 668, 312, dpi), panel, performanceDisabled);
-            AddControl(HighSpeedInputDecisionControl, UiKind::Combo,
-                       MakeRect(332, 316, 454, 342, dpi), panel, performanceDisabled);
-            AddControl(HighSpeedBackspaceDecisionControl, UiKind::Combo,
-                       MakeRect(550, 316, 668, 342, dpi), panel, performanceDisabled);
-            AddControl(HighSpeedFrequencyControl, UiKind::Combo,
-                       MakeRect(332, 346, 454, 372, dpi), panel, performanceDisabled);
-            AddControl(HighSpeedBackspaceFrequencyControl, UiKind::Combo,
-                       MakeRect(550, 346, 668, 372, dpi), panel, performanceDisabled);
-            AddControl(HighSpeedInputResumeControl, UiKind::Combo,
-                       MakeRect(332, 376, 454, 402, dpi), panel, performanceDisabled);
-            AddControl(HighSpeedBackspaceResumeControl, UiKind::Combo,
-                       MakeRect(550, 376, 668, 402, dpi), panel, performanceDisabled);
-            AddControl(OpenKeyboardSettingsControl, UiKind::PrimaryButton,
-                       MakeRect(486, 166, 658, 202, dpi), panel);
-            AddControl(UninstallApplicationControl, UiKind::DangerButton,
-                       MakeRect(486, 206, 658, 238, dpi), panel);
         } else {
             AddControl(AboutAuthorControl, UiKind::Link,
                        MakeRect(330, 236, 562, 258, dpi), panel);
@@ -664,10 +624,10 @@ struct SettingsWindow::Impl {
     }
 
     void DrawNav(HDC hdc) {
-        const wchar_t* labels[] = {L"常规输入", L"外观与词库", L"模糊音与翻页", L"教程", L"关于"};
-        const wchar_t* icons[] = {L"1", L"2", L"3", L"4", L"5"};
-        const UiId ids[] = {NavGeneral, NavAppearance, NavFuzzy, NavAdvanced, NavAbout};
-        for (int i = 0; i < 5; ++i) {
+        const wchar_t* labels[] = {L"常规输入", L"外观与词库", L"模糊音与翻页", L"关于"};
+        const wchar_t* icons[] = {L"1", L"2", L"3", L"4"};
+        const UiId ids[] = {NavGeneral, NavAppearance, NavFuzzy, NavAbout};
+        for (int i = 0; i < 4; ++i) {
             const UiControl* control = FindControl(ids[i]);
             if (!control) continue;
             const bool selected = panel == i;
@@ -720,22 +680,6 @@ struct SettingsWindow::Impl {
             return settings.fontName;
         case FontSizeControl:
             return std::to_wstring(settings.fontSize) + L" px";
-        case HighSpeedLengthControl:
-            return std::to_wstring(settings.highSpeedLengthThreshold) + L" 字符";
-        case HighSpeedWindowControl:
-            return std::to_wstring(settings.highSpeedWindowSize) + L" 次";
-        case HighSpeedInputDecisionControl:
-            return std::to_wstring(settings.highSpeedInputDecisionCount) + L" 次";
-        case HighSpeedBackspaceDecisionControl:
-            return std::to_wstring(settings.highSpeedBackspaceDecisionCount) + L" 次";
-        case HighSpeedFrequencyControl:
-            return std::to_wstring(settings.highSpeedFrequencyThresholdMs) + L" ms";
-        case HighSpeedBackspaceFrequencyControl:
-            return std::to_wstring(settings.highSpeedBackspaceFrequencyThresholdMs) + L" ms";
-        case HighSpeedInputResumeControl:
-            return std::to_wstring(settings.highSpeedInputResumeDelayMs) + L" ms";
-        case HighSpeedBackspaceResumeControl:
-            return std::to_wstring(settings.highSpeedBackspaceResumeDelayMs) + L" ms";
         default:
             return L"";
         }
@@ -762,27 +706,6 @@ struct SettingsWindow::Impl {
             result = fonts;
         } else if (id == FontSizeControl) {
             for (int size = 12; size <= 36; ++size) result.push_back(std::to_wstring(size) + L" px");
-        } else if (id == HighSpeedLengthControl) {
-            for (int value = 4; value <= 32; ++value)
-                result.push_back(std::to_wstring(value) + L" 字符");
-        } else if (id == HighSpeedWindowControl) {
-            for (int value = 2; value <= 12; ++value)
-                result.push_back(std::to_wstring(value) + L" 次");
-        } else if (id == HighSpeedInputDecisionControl ||
-                   id == HighSpeedBackspaceDecisionControl) {
-            const int window = std::clamp(settings.highSpeedWindowSize, 2, 12);
-            for (int value = 1; value <= window; ++value)
-                result.push_back(std::to_wstring(value) + L" 次");
-        } else if (id == HighSpeedFrequencyControl ||
-                   id == HighSpeedBackspaceFrequencyControl) {
-            for (int value = 20; value <= 200; value += 5)
-                result.push_back(std::to_wstring(value) + L" ms");
-        } else if (id == HighSpeedInputResumeControl) {
-            for (int value = 40; value <= 300; value += 10)
-                result.push_back(std::to_wstring(value) + L" ms");
-        } else if (id == HighSpeedBackspaceResumeControl) {
-            for (int value = 60; value <= 400; value += 10)
-                result.push_back(std::to_wstring(value) + L" ms");
         }
         return result;
     }
@@ -805,24 +728,6 @@ struct SettingsWindow::Impl {
         }
         case FontSizeControl:
             return std::clamp(settings.fontSize, 12, 36) - 12;
-        case HighSpeedLengthControl:
-            return std::clamp(settings.highSpeedLengthThreshold, 4, 32) - 4;
-        case HighSpeedWindowControl:
-            return std::clamp(settings.highSpeedWindowSize, 2, 12) - 2;
-        case HighSpeedInputDecisionControl:
-            return std::clamp(settings.highSpeedInputDecisionCount, 1,
-                              std::clamp(settings.highSpeedWindowSize, 2, 12)) - 1;
-        case HighSpeedBackspaceDecisionControl:
-            return std::clamp(settings.highSpeedBackspaceDecisionCount, 1,
-                              std::clamp(settings.highSpeedWindowSize, 2, 12)) - 1;
-        case HighSpeedFrequencyControl:
-            return (std::clamp(settings.highSpeedFrequencyThresholdMs, 20, 200) - 20) / 5;
-        case HighSpeedBackspaceFrequencyControl:
-            return (std::clamp(settings.highSpeedBackspaceFrequencyThresholdMs, 20, 200) - 20) / 5;
-        case HighSpeedInputResumeControl:
-            return (std::clamp(settings.highSpeedInputResumeDelayMs, 40, 300) - 40) / 10;
-        case HighSpeedBackspaceResumeControl:
-            return (std::clamp(settings.highSpeedBackspaceResumeDelayMs, 60, 400) - 60) / 10;
         default:
             return 0;
         }
@@ -850,7 +755,6 @@ struct SettingsWindow::Impl {
         case PageCommaPeriodControl: return settings.enableCommaPeriodPage;
         case PageTabControl: return settings.enableTabPage;
         case PageBracketControl: return settings.enableBracketPage;
-        case HighSpeedEnabledControl: return settings.highSpeedDegradationEnabled;
         default: return false;
         }
     }
@@ -877,7 +781,6 @@ struct SettingsWindow::Impl {
         case PageCommaPeriodControl: settings.enableCommaPeriodPage = value; break;
         case PageTabControl: settings.enableTabPage = value; break;
         case PageBracketControl: settings.enableBracketPage = value; break;
-        case HighSpeedEnabledControl: settings.highSpeedDegradationEnabled = value; break;
         default: break;
         }
     }
@@ -904,7 +807,6 @@ struct SettingsWindow::Impl {
         case PageCommaPeriodControl: return L", / .";
         case PageTabControl: return L"Tab / Shift+Tab";
         case PageBracketControl: return L"[ / ]";
-        case HighSpeedEnabledControl: return L"高速连续输入降级";
         default: return L"";
         }
     }
@@ -1023,19 +925,10 @@ struct SettingsWindow::Impl {
         RECT rect = control.rect;
         const bool hovered = hoverId == control.id;
         const bool pressed = pressedId == control.id;
-        const bool primary = control.kind == UiKind::PrimaryButton;
-        const bool danger = control.kind == UiKind::DangerButton;
-        const bool solidDanger = control.id == UninstallApplicationControl;
-        COLORREF fill = primary ? theme.accent :
-            solidDanger ? theme.danger : danger ? theme.dangerSoft : RGB(255, 255, 255);
-        COLORREF border = primary ? theme.accent :
-            solidDanger ? theme.danger : danger ? RGB(226, 178, 178) : theme.borderStrong;
-        COLORREF text = primary || solidDanger ? RGB(255, 255, 255) : danger ? theme.danger : theme.text;
-        if (hovered) {
-            fill = primary ? theme.accentHover :
-                solidDanger ? MixColor(theme.danger, RGB(255, 255, 255), 12) :
-                danger ? RGB(252, 227, 227) : RGB(247, 251, 247);
-        }
+        COLORREF fill = RGB(255, 255, 255);
+        COLORREF border = theme.borderStrong;
+        COLORREF text = theme.text;
+        if (hovered) fill = RGB(247, 251, 247);
         if (pressed) {
             fill = MixColor(fill, RGB(0, 0, 0), 10);
             OffsetRect(&rect, 0, S(1, dpi));
@@ -1049,9 +942,7 @@ struct SettingsWindow::Impl {
         DrawTextLine(hdc, control.id == RestoreDefaultsControl ? L"恢复默认" :
                           control.id == ManageDictionaryControl ? L"用户词典" :
                           control.id == FuzzySelectAllControl ? L"全选" :
-                          control.id == FuzzyClearAllControl ? L"清空" :
-                          control.id == OpenKeyboardSettingsControl ? L"打开键盘设置" :
-                          control.id == UninstallApplicationControl ? L"卸载此输入法" : L"",
+                          control.id == FuzzyClearAllControl ? L"清空" : L"",
                      rect, fontBold, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         if (focusId == control.id) {
             RECT focus = rect;
@@ -1115,9 +1006,7 @@ struct SettingsWindow::Impl {
         case UiKind::Segment: DrawSegment(hdc, control); break;
         case UiKind::Combo: DrawCombo(hdc, control); break;
         case UiKind::Switch: DrawSwitch(hdc, control); break;
-        case UiKind::Button:
-        case UiKind::PrimaryButton:
-        case UiKind::DangerButton: DrawButton(hdc, control); break;
+        case UiKind::Button: DrawButton(hdc, control); break;
         case UiKind::ColorButton: DrawColorButton(hdc, control); break;
         case UiKind::Link: DrawLink(hdc, control); break;
         case UiKind::Nav: break;
@@ -1289,39 +1178,6 @@ struct SettingsWindow::Impl {
                      fontSmall, theme.text, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
-    void DrawAdvancedPanel(HDC hdc) {
-        DrawSectionHeader(hdc, L"教程与性能",
-                          L"切换输入法；高速连续输入时暂缓候选计算，停顿后自动恢复");
-        DrawCard(hdc, MakeRect(208, 112, 684, 240, dpi));
-        DrawTextLine(hdc, L"切换到当前输入法", MakeRect(224, 126, 450, 152, dpi),
-                     fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"1. 打开“设置 → 时间和语言 → 输入 → 高级键盘设置”。",
-                     MakeRect(224, 154, 460, 178, dpi), fontSmall, theme.muted,
-                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        DrawTextLine(hdc, L"2. 将“极简拼音输入法”设为默认，或使用 Win+Space 切换。",
-                     MakeRect(224, 178, 460, 202, dpi), fontSmall, theme.muted,
-                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        DrawCard(hdc, MakeRect(208, 248, 684, 420, dpi));
-        DrawTextLine(hdc, L"候选计算性能", MakeRect(224, 256, 312, 284, dpi),
-                     fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"长度", MakeRect(224, 286, 328, 312, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"窗口", MakeRect(460, 286, 544, 312, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"输入判定", MakeRect(224, 316, 328, 342, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"退格判定", MakeRect(460, 316, 544, 342, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"输入阈值", MakeRect(224, 346, 328, 372, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"退格阈值", MakeRect(460, 346, 544, 372, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"输入恢复", MakeRect(224, 376, 328, 402, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"退格恢复", MakeRect(460, 376, 544, 402, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    }
-
     void DrawStatusBar(HDC hdc) {
         RECT line{S(0, dpi), S(479, dpi), S(720, dpi), S(480, dpi)};
         HBRUSH lineBrush = CreateSolidBrush(theme.border);
@@ -1333,7 +1189,7 @@ struct SettingsWindow::Impl {
         FillCircle(graphics, MakeRect(18, 495, 26, 503, dpi), statusColor);
         DrawTextLine(hdc, statusText, MakeRect(33, 484, 540, 518, dpi),
                      fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        DrawTextLine(hdc, std::wstring(L"极简拼音输入法 ") + PINYINIME_VERSION, MakeRect(472, 484, 570, 518, dpi),
+        DrawTextLine(hdc, std::wstring(L"极简拼音输入法 ") + PINYINIME_VERSION, MakeRect(480, 484, 696, 518, dpi),
                      fontTiny, RGB(144, 157, 145), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -1403,7 +1259,6 @@ struct SettingsWindow::Impl {
         if (panel == GeneralPanel) DrawGeneralPanel(hdc);
         else if (panel == AppearancePanel) DrawAppearancePanel(hdc);
         else if (panel == FuzzyPanel) DrawFuzzyPanel(hdc);
-        else if (panel == AdvancedPanel) DrawAdvancedPanel(hdc);
         else DrawAboutPanel(hdc);
 
         for (const auto& control : controls) {
@@ -1598,34 +1453,6 @@ struct SettingsWindow::Impl {
         case FontSizeControl:
             if (index >= 0 && index <= 24) settings.fontSize = index + 12;
             break;
-        case HighSpeedLengthControl:
-            settings.highSpeedLengthThreshold = std::clamp(index, 0, 28) + 4;
-            break;
-        case HighSpeedWindowControl:
-            settings.highSpeedWindowSize = std::clamp(index, 0, 10) + 2;
-            settings.highSpeedInputDecisionCount =
-                std::min(settings.highSpeedInputDecisionCount, settings.highSpeedWindowSize);
-            settings.highSpeedBackspaceDecisionCount =
-                std::min(settings.highSpeedBackspaceDecisionCount, settings.highSpeedWindowSize);
-            break;
-        case HighSpeedInputDecisionControl:
-            settings.highSpeedInputDecisionCount = index + 1;
-            break;
-        case HighSpeedBackspaceDecisionControl:
-            settings.highSpeedBackspaceDecisionCount = index + 1;
-            break;
-        case HighSpeedFrequencyControl:
-            settings.highSpeedFrequencyThresholdMs = index * 5 + 20;
-            break;
-        case HighSpeedBackspaceFrequencyControl:
-            settings.highSpeedBackspaceFrequencyThresholdMs = index * 5 + 20;
-            break;
-        case HighSpeedInputResumeControl:
-            settings.highSpeedInputResumeDelayMs = index * 10 + 40;
-            break;
-        case HighSpeedBackspaceResumeControl:
-            settings.highSpeedBackspaceResumeDelayMs = index * 10 + 60;
-            break;
         default:
             return;
         }
@@ -1650,20 +1477,13 @@ struct SettingsWindow::Impl {
             return;
         }
         if (id == SkinControl || id == DoubleSchemeControl || id == CandidateCountControl ||
-            id == ToggleHotkeyControl || id == FontNameControl || id == FontSizeControl ||
-            id == HighSpeedLengthControl || id == HighSpeedWindowControl ||
-            id == HighSpeedInputDecisionControl || id == HighSpeedBackspaceDecisionControl ||
-            id == HighSpeedFrequencyControl || id == HighSpeedBackspaceFrequencyControl ||
-            id == HighSpeedInputResumeControl || id == HighSpeedBackspaceResumeControl) {
+            id == ToggleHotkeyControl || id == FontNameControl || id == FontSizeControl) {
             int count = static_cast<int>(ComboItems(id).size());
             if (count <= 0) return;
             int next = ComboSelectedIndex(id) + (delta > 0 ? 1 : -1);
             if (next < 0) next = count - 1;
             if (next >= count) next = 0;
             ApplyComboIndex(id, next);
-            // Decision counts are bounded by the window size; rebuild so both
-            // dropdowns reflect the updated choices immediately.
-            if (id == HighSpeedWindowControl) BuildLayout();
             return;
         }
         if (control->kind == UiKind::Switch) {
@@ -1710,12 +1530,10 @@ struct SettingsWindow::Impl {
         case NavGeneral:
         case NavAppearance:
         case NavFuzzy:
-        case NavAdvanced:
         case NavAbout:
             panel = id == NavGeneral ? GeneralPanel :
                     id == NavAppearance ? AppearancePanel :
-                    id == NavFuzzy ? FuzzyPanel :
-                    id == NavAdvanced ? AdvancedPanel : AboutPanel;
+                    id == NavFuzzy ? FuzzyPanel : AboutPanel;
             focusId = id;
             CloseDropdown();
             BuildLayout();
@@ -1731,14 +1549,6 @@ struct SettingsWindow::Impl {
         case SkinControl:
         case FontNameControl:
         case FontSizeControl:
-        case HighSpeedLengthControl:
-        case HighSpeedWindowControl:
-        case HighSpeedInputDecisionControl:
-        case HighSpeedBackspaceDecisionControl:
-        case HighSpeedFrequencyControl:
-        case HighSpeedBackspaceFrequencyControl:
-        case HighSpeedInputResumeControl:
-        case HighSpeedBackspaceResumeControl:
             OpenDropdown(id);
             return;
         case CustomColorControl:
@@ -1764,9 +1574,7 @@ struct SettingsWindow::Impl {
         case PageCommaPeriodControl:
         case PageTabControl:
         case PageBracketControl:
-        case HighSpeedEnabledControl:
             SetSwitch(id, !IsSwitchOn(id));
-            if (id == HighSpeedEnabledControl) BuildLayout();
             OnSettingChanged();
             return;
         case FuzzySelectAllControl:
@@ -1792,43 +1600,6 @@ struct SettingsWindow::Impl {
         case AboutProjectControl:
             ShellExecuteW(hwnd, L"open", L"https://github.com/whyb/PinYinIME", nullptr, nullptr, SW_SHOWNORMAL);
             return;
-        case OpenKeyboardSettingsControl:
-            ShellExecuteW(hwnd, L"open", L"ms-settings:keyboard-advanced",
-                          nullptr, nullptr, SW_SHOWNORMAL);
-            statusText = L"已打开高级键盘设置";
-            statusColor = theme.accent;
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return;
-        case UninstallApplicationControl: {
-            if (MessageBoxW(hwnd, L"确认要卸载极简拼音输入法吗？\n\n将启动独立卸载程序继续操作。",
-                    L"确认卸载", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
-                return;
-            }
-            const std::wstring installDir = pinyin_paths::ModuleDirectoryW();
-            const std::wstring uninstaller = pinyin_paths::JoinPath(installDir, L"uninstaller.exe");
-            if (GetFileAttributesW(uninstaller.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                MessageBoxW(hwnd, L"找不到 uninstaller.exe，请重新安装后再卸载。",
-                            L"无法卸载", MB_OK | MB_ICONERROR);
-                return;
-            }
-            PersistNow();
-            SHELLEXECUTEINFOW execute = { sizeof(execute) };
-            execute.fMask = SEE_MASK_NOCLOSEPROCESS;
-            execute.lpVerb = L"open";
-            execute.lpFile = uninstaller.c_str();
-            execute.lpDirectory = installDir.c_str();
-            execute.nShow = SW_SHOWNORMAL;
-            if (!ShellExecuteExW(&execute)) {
-                MessageBoxW(hwnd, L"无法启动卸载程序。", L"卸载失败", MB_OK | MB_ICONERROR);
-                return;
-            }
-            if (execute.hProcess) CloseHandle(execute.hProcess);
-            HWND owner = parent;
-            DestroyWindow(hwnd);
-            if (owner) PostMessageW(owner, WM_CLOSE, 0, 0);
-            else PostQuitMessage(0);
-            return;
-        }
         case RestoreDefaultsControl:
             if (MessageBoxW(hwnd, L"将所有设置恢复为默认值？", L"恢复默认",
                             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
@@ -1852,7 +1623,6 @@ struct SettingsWindow::Impl {
         order.push_back(NavGeneral);
         order.push_back(NavAppearance);
         order.push_back(NavFuzzy);
-        order.push_back(NavAdvanced);
         order.push_back(NavAbout);
         for (const auto& control : controls) {
             if (control.kind != UiKind::Nav && control.id != RestoreDefaultsControl &&

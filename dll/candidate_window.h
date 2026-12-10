@@ -41,8 +41,6 @@ public:
     std::function<void(int)> m_onCandidateClick;
     std::function<void()> m_onThemeChanged;
     std::function<std::wstring(const std::wstring&)> m_convertForDisplay;
-    std::function<bool()> m_onResumeRequested;
-    UINT_PTR m_resumeTimerId = 0;
     ULONGLONG m_themeRefreshDeadline = 0;
     int m_selectedIndex = 0;  // 当前选中的候选词索引 (相对当前页)
     int m_surfaceWidth = 0;
@@ -121,9 +119,6 @@ public:
     }
 
     void destroy() {
-        if (m_hwnd && m_resumeTimerId) {
-            KillTimer(m_hwnd, m_resumeTimerId);
-        }
         if (m_hwnd) {
             KillTimer(m_hwnd, kThemeRefreshTimerId);
         }
@@ -131,7 +126,6 @@ public:
         releaseSurface();
         if (m_hwnd) { DestroyWindow(m_hwnd); m_hwnd = nullptr; }
         m_onCandidateClick = nullptr;
-        m_onResumeRequested = nullptr;
         m_visible = false;
         m_settingsBtnRect = {};
         m_gearHovered = false;
@@ -556,18 +550,6 @@ public:
             }
             self->m_themeRefreshDeadline = 0;
             if (self->m_onThemeChanged) self->m_onThemeChanged();
-            return 0;
-        }
-        if (msg == WM_TIMER && self && self->m_resumeTimerId &&
-            wp == self->m_resumeTimerId) {
-            // The text service owns the actual resume deadline. Kill this
-            // tick first; if the deadline moved, the callback re-arms it.
-            // Never redraw the stale page here: that would repeat
-            // OpenCC/formatting work on every timer tick during a burst.
-            KillTimer(hwnd, wp);
-            if (self->m_onResumeRequested) {
-                self->m_onResumeRequested();
-            }
             return 0;
         }
         if (msg == WM_ERASEBKGND) return TRUE;

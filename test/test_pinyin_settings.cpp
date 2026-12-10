@@ -17,42 +17,6 @@ bool WriteFile(const std::string& path, const char* text) {
     return out.good();
 }
 
-bool IsHighSpeedDefault(const PinyinSettings& settings) {
-    return settings.highSpeedDegradationEnabled &&
-           settings.highSpeedLengthThreshold == 8 &&
-           settings.highSpeedWindowSize == 5 &&
-           settings.highSpeedInputDecisionCount == 3 &&
-           settings.highSpeedBackspaceDecisionCount == 4 &&
-           settings.highSpeedFrequencyThresholdMs == 60 &&
-           settings.highSpeedBackspaceFrequencyThresholdMs == 60 &&
-           settings.highSpeedInputResumeDelayMs == 100 &&
-           settings.highSpeedBackspaceResumeDelayMs == 140;
-}
-
-void SetHighSpeedNonDefaults(PinyinSettings& settings) {
-    settings.highSpeedDegradationEnabled = false;
-    settings.highSpeedLengthThreshold = 10;
-    settings.highSpeedWindowSize = 6;
-    settings.highSpeedInputDecisionCount = 4;
-    settings.highSpeedBackspaceDecisionCount = 5;
-    settings.highSpeedFrequencyThresholdMs = 75;
-    settings.highSpeedBackspaceFrequencyThresholdMs = 65;
-    settings.highSpeedInputResumeDelayMs = 120;
-    settings.highSpeedBackspaceResumeDelayMs = 150;
-}
-
-bool IsHighSpeedNonDefault(const PinyinSettings& settings) {
-    return !settings.highSpeedDegradationEnabled &&
-           settings.highSpeedLengthThreshold == 10 &&
-           settings.highSpeedWindowSize == 6 &&
-           settings.highSpeedInputDecisionCount == 4 &&
-           settings.highSpeedBackspaceDecisionCount == 5 &&
-           settings.highSpeedFrequencyThresholdMs == 75 &&
-           settings.highSpeedBackspaceFrequencyThresholdMs == 65 &&
-           settings.highSpeedInputResumeDelayMs == 120 &&
-           settings.highSpeedBackspaceResumeDelayMs == 150;
-}
-
 }  // namespace
 
 int main() {
@@ -79,7 +43,6 @@ int main() {
     }
 
     PinyinSettings oldSettings;
-    SetHighSpeedNonDefaults(oldSettings);
     if (!oldSettings.loadFromFile(oldPath)) {
         std::fprintf(stderr, "FAIL: load old config\n");
         ++failures;
@@ -111,10 +74,6 @@ int main() {
             std::fprintf(stderr, "FAIL: old settings were not preserved\n");
             ++failures;
         }
-        if (!IsHighSpeedDefault(oldSettings)) {
-            std::fprintf(stderr, "FAIL: missing high-speed settings must use defaults\n");
-            ++failures;
-        }
     }
 
     PinyinSettings saved;
@@ -128,7 +87,6 @@ int main() {
     saved.fuzzyHuang_Wang = true;
     saved.enablePageUpDown = false;
     saved.mixedChineseEnglishInput = true;
-    SetHighSpeedNonDefaults(saved);
     if (!saved.saveToFile(newPath)) {
         std::fprintf(stderr, "FAIL: save new config\n");
         ++failures;
@@ -155,10 +113,6 @@ int main() {
             std::fprintf(stderr, "FAIL: mixed input INI round-trip\n");
             ++failures;
         }
-        if (!IsHighSpeedNonDefault(loaded)) {
-            std::fprintf(stderr, "FAIL: high-speed settings INI round-trip\n");
-            ++failures;
-        }
     }
 
     PinyinSettings jsonSettings;
@@ -173,19 +127,10 @@ int main() {
     jsonSettings.fuzzyHuang_Wang = true;
     jsonSettings.enablePageUpDown = false;
     jsonSettings.mixedChineseEnglishInput = true;
-    SetHighSpeedNonDefaults(jsonSettings);
     if (!jsonSettings.saveToFile(jsonPath)) {
         std::fprintf(stderr, "FAIL: save JSON config\n");
         ++failures;
     } else {
-        std::ifstream jsonTextStream(jsonPath);
-        const std::string jsonText((std::istreambuf_iterator<char>(jsonTextStream)),
-                                   std::istreambuf_iterator<char>());
-        if (jsonText.find("\"highSpeedBackspaceFrequencyThresholdMs\": 65") ==
-            std::string::npos) {
-            std::fprintf(stderr, "FAIL: JSON is missing backspace threshold\n");
-            ++failures;
-        }
         PinyinSettings loaded;
         if (!loaded.loadFromFile(jsonPath)) {
             std::fprintf(stderr, "FAIL: reload JSON config\n");
@@ -205,10 +150,6 @@ int main() {
             std::fprintf(stderr, "FAIL: mixed input JSON round-trip\n");
             ++failures;
         }
-        if (!IsHighSpeedNonDefault(loaded)) {
-            std::fprintf(stderr, "FAIL: high-speed settings JSON round-trip\n");
-            ++failures;
-        }
     }
 
     if (!WriteFile(oldJsonPath,
@@ -219,12 +160,11 @@ int main() {
         ++failures;
     } else {
         PinyinSettings loaded;
-        SetHighSpeedNonDefaults(loaded);
         if (!loaded.loadFromFile(oldJsonPath)) {
             std::fprintf(stderr, "FAIL: load old JSON config\n");
             ++failures;
-        } else if (loaded.candidateCount != 6 || !IsHighSpeedDefault(loaded)) {
-            std::fprintf(stderr, "FAIL: old JSON high-speed defaults\n");
+        } else if (loaded.candidateCount != 6) {
+            std::fprintf(stderr, "FAIL: old JSON defaults\n");
             ++failures;
         }
     }

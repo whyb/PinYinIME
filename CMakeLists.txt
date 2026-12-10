@@ -103,7 +103,6 @@ set(DLL_HEADERS
     dll/candidate_assembler.h
     dll/composition_controller.h
     dll/context_model.h
-    dll/high_speed_input_guard.h
     dll/pinyin_engine.h
     dll/candidate_window.h
     dll/dictionary.h
@@ -858,44 +857,6 @@ add_custom_command(TARGET test_candidate_stability POST_BUILD
     COMMENT "Copying dict.bin for partial-tail stability test..."
 )
 
-# Engine-level degradation/resume integration (PinyinEngine, no TSF host)
-add_executable(test_high_speed_engine
-    test/test_high_speed_engine.cpp
-    dll/input_session.cpp
-    dll/syllable_graph.cpp
-    dll/lattice_decoder.cpp
-    dll/candidate_assembler.cpp
-    dll/composition_controller.cpp
-    dll/context_model.cpp
-    dll/candidate_meta.h
-    dll/high_speed_input_guard.h
-    dll/syllable_graph.h
-    dll/lattice_decoder.h
-    dll/candidate_assembler.h
-    dll/composition_controller.h
-    dll/context_model.h
-    dll/pinyin_engine.h
-    dll/dict_client.h
-    dll/ipc_client.h
-    dll/opencc_converter.h
-    ${SHARED_HEADERS}
-)
-
-target_include_directories(test_high_speed_engine PRIVATE
-    ${CMAKE_SOURCE_DIR}/test
-    ${CMAKE_SOURCE_DIR}/dll
-    ${CMAKE_SOURCE_DIR}/shared
-    ${CMAKE_SOURCE_DIR}
-)
-
-target_link_libraries(test_high_speed_engine PRIVATE kernel32 user32)
-
-set_target_properties(test_high_speed_engine PROPERTIES
-    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
-)
-
 # User dictionary normalization, ranking, and deferred persistence test
 add_executable(test_user_dict
     test/test_user_dict.cpp
@@ -928,25 +889,6 @@ target_include_directories(test_user_dict PRIVATE
 target_link_libraries(test_user_dict PRIVATE kernel32 user32)
 
 set_target_properties(test_user_dict PROPERTIES
-    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
-)
-
-# High-speed typing/backspace degradation policy tests.
-add_executable(test_high_speed_input_guard
-    test/test_high_speed_input_guard.cpp
-    dll/high_speed_input_guard.h
-)
-
-target_include_directories(test_high_speed_input_guard PRIVATE
-    ${CMAKE_SOURCE_DIR}/test
-    ${CMAKE_SOURCE_DIR}/dll
-    ${CMAKE_SOURCE_DIR}/shared
-    ${CMAKE_SOURCE_DIR}
-)
-
-set_target_properties(test_high_speed_input_guard PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
