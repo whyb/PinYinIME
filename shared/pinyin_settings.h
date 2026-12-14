@@ -39,7 +39,7 @@ inline ChineseConversion chineseConversionFromConfig(const std::string& value) {
 // ==================== 设置数据结构 ====================
 struct PinyinSettings {
     // === 输入方式 ===
-    int configVersion = 6;
+    int configVersion = 7;
     InputMode inputMode = InputMode::FullPinyin;
     DoublePinyinScheme doublePinyinScheme = DoublePinyinScheme::Natural;
 
@@ -85,8 +85,17 @@ struct PinyinSettings {
     bool roundedCorner = true;           // 候选框圆角
 
     // === 快捷键 ===
-    DWORD toggleHotkey = VK_SHIFT;       // 中/英文切换键
-    DWORD toggleModifier = 0;            // 修饰键: 0=无, VK_MENU=Alt, VK_CONTROL=Ctrl
+    // 中/英文切换支持同时启用多个方式；Ctrl+Space 始终启用，不写入配置。
+    bool chineseEnglishShiftHotkey = true;
+    bool chineseEnglishCtrlHotkey = false;
+    bool enableFullWidthHotkey = true;       // Shift+Space 切换全/半角
+    bool enableTraditionalHotkey = true;     // Ctrl+Shift+字母 切换简/繁
+    DWORD traditionalHotkeyLetter = 'H';     // A-Z，默认 H
+    ChineseConversion conversionHotkeyTarget = ChineseConversion::OpenCCStandard;
+
+    // 旧版单热键字段，仅用于迁移已有配置。
+    DWORD toggleHotkey = VK_SHIFT;
+    DWORD toggleModifier = 0;
 
 
     // 预设皮肤
@@ -110,12 +119,20 @@ struct PinyinSettings {
         // New fields must fall back safely when a file, key, or value is
         // missing. Other existing settings keep their prior in-memory values
         // when a key is absent.
-        configVersion = 6;
+        configVersion = 7;
         inputMode = InputMode::FullPinyin;
         doublePinyinScheme = DoublePinyinScheme::Natural;
         conversion = ChineseConversion::None;
         mixedChineseEnglishInput = false;
         followSystemTheme = false;
+        chineseEnglishShiftHotkey = true;
+        chineseEnglishCtrlHotkey = false;
+        enableFullWidthHotkey = true;
+        enableTraditionalHotkey = true;
+        traditionalHotkeyLetter = 'H';
+        conversionHotkeyTarget = ChineseConversion::OpenCCStandard;
+
+        bool sawConversionTarget = false;
 
         std::ifstream fin(path);
         if (!fin.is_open()) return false;
@@ -140,7 +157,7 @@ struct PinyinSettings {
             val.erase(0, val.find_first_not_of(" \t"));
             val.erase(val.find_last_not_of(" \t") + 1);
 
-            if (key == "configVersion") configVersion = safeStoi(val, 6);
+            if (key == "configVersion") configVersion = safeStoi(val, 7);
             else if (key == "inputMode") inputMode = inputModeFromConfig(val);
             else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
             else if (key == "conversion") conversion = chineseConversionFromConfig(val);
@@ -176,6 +193,29 @@ struct PinyinSettings {
             else if (key == "roundedCorner") roundedCorner = (val == "1");
             else if (key == "toggleHotkey") toggleHotkey = (DWORD)safeStoul(val, VK_SHIFT);
             else if (key == "toggleModifier") toggleModifier = (DWORD)safeStoul(val, 0);
+            else if (key == "chineseEnglishShiftHotkey") {
+                chineseEnglishShiftHotkey = (val == "1" || val == "true");
+            }
+            else if (key == "chineseEnglishCtrlHotkey") {
+                chineseEnglishCtrlHotkey = (val == "1" || val == "true");
+            }
+            else if (key == "enableFullWidthHotkey") enableFullWidthHotkey = (val == "1" || val == "true");
+            else if (key == "enableTraditionalHotkey") enableTraditionalHotkey = (val == "1" || val == "true");
+            else if (key == "traditionalHotkeyLetter") traditionalHotkeyLetter = (DWORD)safeStoul(val, 'H');
+            else if (key == "conversionHotkeyTarget") {
+                conversionHotkeyTarget = chineseConversionFromConfig(val);
+                sawConversionTarget = true;
+            }
+        }
+
+        if (!sawConversionTarget && conversion != ChineseConversion::None) {
+            conversionHotkeyTarget = conversion;
+        }
+        if (traditionalHotkeyLetter < 'A' || traditionalHotkeyLetter > 'Z') {
+            traditionalHotkeyLetter = 'H';
+        }
+        if (conversionHotkeyTarget == ChineseConversion::None) {
+            conversionHotkeyTarget = ChineseConversion::OpenCCStandard;
         }
         return true;
     }
@@ -224,6 +264,12 @@ struct PinyinSettings {
             fout << "roundedCorner=" << roundedCorner << "\n";
             fout << "toggleHotkey=" << (unsigned long)toggleHotkey << "\n";
             fout << "toggleModifier=" << (unsigned long)toggleModifier << "\n";
+            fout << "chineseEnglishShiftHotkey=" << (chineseEnglishShiftHotkey ? 1 : 0) << "\n";
+            fout << "chineseEnglishCtrlHotkey=" << (chineseEnglishCtrlHotkey ? 1 : 0) << "\n";
+            fout << "enableFullWidthHotkey=" << (enableFullWidthHotkey ? 1 : 0) << "\n";
+            fout << "enableTraditionalHotkey=" << (enableTraditionalHotkey ? 1 : 0) << "\n";
+            fout << "traditionalHotkeyLetter=" << (unsigned long)traditionalHotkeyLetter << "\n";
+            fout << "conversionHotkeyTarget=" << chineseConversionToConfig(conversionHotkeyTarget) << "\n";
             fout.flush();
             writeOk = fout.good();
             fout.close();
@@ -306,7 +352,7 @@ struct PinyinSettings {
             try { return std::stoi(s); } catch (...) { return def; }
         };
 
-        if (key == "configVersion") configVersion = safeStoi(val, 6);
+        if (key == "configVersion") configVersion = safeStoi(val, 7);
         else if (key == "inputMode") inputMode = inputModeFromConfig(val);
         else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
         else if (key == "conversion") conversion = chineseConversionFromConfig(val);
@@ -342,15 +388,29 @@ struct PinyinSettings {
         else if (key == "roundedCorner") roundedCorner = boolValue(val);
         else if (key == "toggleHotkey") toggleHotkey = (DWORD)safeStoul(val, VK_SHIFT);
         else if (key == "toggleModifier") toggleModifier = (DWORD)safeStoul(val, 0);
+        else if (key == "chineseEnglishShiftHotkey") chineseEnglishShiftHotkey = boolValue(val);
+        else if (key == "chineseEnglishCtrlHotkey") chineseEnglishCtrlHotkey = boolValue(val);
+        else if (key == "enableFullWidthHotkey") enableFullWidthHotkey = boolValue(val);
+        else if (key == "enableTraditionalHotkey") enableTraditionalHotkey = boolValue(val);
+        else if (key == "traditionalHotkeyLetter") traditionalHotkeyLetter = (DWORD)safeStoul(val, 'H');
+        else if (key == "conversionHotkeyTarget") conversionHotkeyTarget = chineseConversionFromConfig(val);
     }
 
     bool loadFromJsonFile(const std::string& path) {
-        configVersion = 6;
+        configVersion = 7;
         inputMode = InputMode::FullPinyin;
         doublePinyinScheme = DoublePinyinScheme::Natural;
         conversion = ChineseConversion::None;
         mixedChineseEnglishInput = false;
         followSystemTheme = false;
+        chineseEnglishShiftHotkey = true;
+        chineseEnglishCtrlHotkey = false;
+        enableFullWidthHotkey = true;
+        enableTraditionalHotkey = true;
+        traditionalHotkeyLetter = 'H';
+        conversionHotkeyTarget = ChineseConversion::OpenCCStandard;
+
+        bool sawConversionTarget = false;
 
         std::ifstream fin(path);
         if (!fin.is_open()) return false;
@@ -381,6 +441,16 @@ struct PinyinSettings {
                 value = jsonUnescape(value.substr(1, value.size() - 2));
             }
             applyConfigValue(key, value);
+            if (key == "conversionHotkeyTarget") sawConversionTarget = true;
+        }
+        if (!sawConversionTarget && conversion != ChineseConversion::None) {
+            conversionHotkeyTarget = conversion;
+        }
+        if (traditionalHotkeyLetter < 'A' || traditionalHotkeyLetter > 'Z') {
+            traditionalHotkeyLetter = 'H';
+        }
+        if (conversionHotkeyTarget == ChineseConversion::None) {
+            conversionHotkeyTarget = ChineseConversion::OpenCCStandard;
         }
         return true;
     }
@@ -428,7 +498,13 @@ struct PinyinSettings {
             fout << "  \"showSettingsGear\": " << (showSettingsGear ? "true" : "false") << ",\n";
             fout << "  \"roundedCorner\": " << (roundedCorner ? "true" : "false") << ",\n";
             fout << "  \"toggleHotkey\": " << (unsigned long)toggleHotkey << ",\n";
-            fout << "  \"toggleModifier\": " << (unsigned long)toggleModifier << "\n";
+            fout << "  \"toggleModifier\": " << (unsigned long)toggleModifier << ",\n";
+            fout << "  \"chineseEnglishShiftHotkey\": " << (chineseEnglishShiftHotkey ? "true" : "false") << ",\n";
+            fout << "  \"chineseEnglishCtrlHotkey\": " << (chineseEnglishCtrlHotkey ? "true" : "false") << ",\n";
+            fout << "  \"enableFullWidthHotkey\": " << (enableFullWidthHotkey ? "true" : "false") << ",\n";
+            fout << "  \"enableTraditionalHotkey\": " << (enableTraditionalHotkey ? "true" : "false") << ",\n";
+            fout << "  \"traditionalHotkeyLetter\": " << (unsigned long)traditionalHotkeyLetter << ",\n";
+            fout << "  \"conversionHotkeyTarget\": \"" << chineseConversionToConfig(conversionHotkeyTarget) << "\"\n";
             fout << "}\n";
             fout.flush();
             writeOk = fout.good();

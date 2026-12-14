@@ -307,37 +307,72 @@ inline void DrawOwnerButtonContent(const DRAWITEMSTRUCT& item, HDC dc) {
     }
 
     if (checkbox) {
-        if (hot) {
-            RECT hotRect = item.rcItem;
-            InflateRect(&hotRect, Scale(item.hwndItem, 3), Scale(item.hwndItem, 1));
-            FillRoundRect(dc, hotRect, Scale(item.hwndItem, 6), Colors().accentSoft);
+        const bool darkTheme = pinyin_ui::IsDarkColor(Colors().window);
+        const int trackWidth = Scale(item.hwndItem, 37);
+        const int trackHeight = Scale(item.hwndItem, 20);
+        const int trackGap = Scale(item.hwndItem, 10);
+        SIZE textSize{};
+        HGDIOBJ oldFont = SelectObject(dc, fonts->body);
+        GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &textSize);
+        SelectObject(dc, oldFont);
+        const int preferredTrackLeft = item.rcItem.left + Scale(item.hwndItem, 1) +
+            textSize.cx + Scale(item.hwndItem, 14);
+        const int maxTrackLeft = item.rcItem.right - Scale(item.hwndItem, 1) - trackWidth;
+        const int trackLeft = std::min(preferredTrackLeft, maxTrackLeft);
+        const int trackTop = (item.rcItem.top + item.rcItem.bottom - trackHeight) / 2;
+        RECT track{trackLeft, trackTop, trackLeft + trackWidth, trackTop + trackHeight};
+
+        COLORREF trackColor = checked
+            ? (hot ? Colors().accentHover : Colors().accent)
+            : pinyin_ui::OffControlFill(Colors().control, Colors().text, darkTheme);
+        if (!checked && hot && !disabled) {
+            trackColor = MixColor(trackColor, Colors().accent, 18);
         }
-        const int box = Scale(item.hwndItem, 16);
-        const int x = item.rcItem.left + Scale(item.hwndItem, 1);
-        const int y = (item.rcItem.top + item.rcItem.bottom - box) / 2;
-        RECT boxRect{x, y, x + box, y + box};
-        FillRoundRect(dc, boxRect, Scale(item.hwndItem, 4),
-                      checked ? Colors().accentSoft : Colors().control,
-                      checked ? Colors().accent : Colors().muted);
-        StrokeRoundRect(dc, boxRect, Scale(item.hwndItem, 4),
-                        checked ? Colors().accent : Colors().muted,
-                        checked ? Scale(item.hwndItem, 2) : 1);
-        if (checked) {
+        COLORREF trackOutline = pinyin_ui::ControlOutlineColor(
+            trackColor, Colors().text, darkTheme);
+        COLORREF knobColor = Colors().control;
+        if (disabled) {
+            if (checked) {
+                trackColor = MixColor(Colors().accent, RGB(0, 0, 0), 38);
+                knobColor = pinyin_ui::DisabledControlKnob(
+                    Colors().control, Colors().text, darkTheme);
+            } else {
+                trackColor = pinyin_ui::DisabledControlFill(
+                    Colors().disabled, Colors().text, darkTheme);
+                knobColor = MixColor(Colors().control, Colors().card, 25);
+            }
+            trackOutline = pinyin_ui::ControlOutlineColor(
+                trackColor, Colors().text, darkTheme);
+        }
+
+        {
             Gdiplus::Graphics graphics(dc);
             graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            Gdiplus::Pen pen(ToColor(Colors().accent),
-                             static_cast<Gdiplus::REAL>(Scale(item.hwndItem, 3)));
-            pen.SetStartCap(Gdiplus::LineCapRound);
-            pen.SetEndCap(Gdiplus::LineCapRound);
-            graphics.DrawLine(&pen, x + Scale(item.hwndItem, 3), y + Scale(item.hwndItem, 8),
-                              x + Scale(item.hwndItem, 7), y + Scale(item.hwndItem, 12));
-            graphics.DrawLine(&pen, x + Scale(item.hwndItem, 7), y + Scale(item.hwndItem, 12),
-                              x + box - Scale(item.hwndItem, 3), y + Scale(item.hwndItem, 4));
+            pinyin_ui::FillRoundedRect(graphics, track, trackHeight / 2, trackColor);
+            pinyin_ui::StrokeRoundedRect(graphics, track, trackHeight / 2,
+                                         trackOutline, Scale(item.hwndItem, 1));
+            const int knobSize = Scale(item.hwndItem, 14);
+            const int knobX = checked
+                ? track.right - knobSize - Scale(item.hwndItem, 3)
+                : track.left + Scale(item.hwndItem, 3);
+            RECT knob{knobX, track.top + Scale(item.hwndItem, 3),
+                      knobX + knobSize, track.top + Scale(item.hwndItem, 3) + knobSize};
+            pinyin_ui::FillCircle(graphics, knob, knobColor);
+            Gdiplus::Pen knobPen(ToColor(MixColor(knobColor, Colors().text,
+                                                  darkTheme ? 22 : 14)),
+                                 static_cast<Gdiplus::REAL>(Scale(item.hwndItem, 1)));
+            graphics.DrawEllipse(&knobPen, knob.left, knob.top,
+                                 knob.right - knob.left - 1,
+                                 knob.bottom - knob.top - 1);
         }
+
         RECT textRect = item.rcItem;
-        textRect.left = boxRect.right + Scale(item.hwndItem, 9);
-        DrawTextLine(dc, text, textRect, fonts->body,
-                     disabled ? Colors().muted : Colors().text,
+        textRect.left += Scale(item.hwndItem, 1);
+        textRect.right = track.left - trackGap;
+        const COLORREF labelColor = disabled
+            ? (checked ? MixColor(Colors().text, Colors().card, 20) : Colors().muted)
+            : Colors().text;
+        DrawTextLine(dc, text, textRect, fonts->body, labelColor,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         if (focused) {
             RECT focus = textRect;

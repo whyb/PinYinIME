@@ -41,6 +41,25 @@ inline bool IsDarkColor(COLORREF color) {
     return Luminance(color) < 128;
 }
 
+// Shared control-state palette. Keeping these derivations here ensures
+// checkboxes and switches remain legible and visually consistent across the
+// settings, installer, and uninstaller UIs.
+inline COLORREF OffControlFill(COLORREF control, COLORREF text, bool dark) {
+    return MixColor(control, text, dark ? 36 : 26);
+}
+
+inline COLORREF ControlOutlineColor(COLORREF fill, COLORREF text, bool dark) {
+    return MixColor(fill, text, dark ? 22 : 16);
+}
+
+inline COLORREF DisabledControlFill(COLORREF disabled, COLORREF text, bool dark) {
+    return MixColor(disabled, text, dark ? 32 : 24);
+}
+
+inline COLORREF DisabledControlKnob(COLORREF control, COLORREF text, bool dark) {
+    return MixColor(control, text, dark ? 35 : 30);
+}
+
 inline COLORREF ContrastTextColor(COLORREF background) {
     return Luminance(background) > 148 ? RGB(20, 28, 20) : RGB(255, 255, 255);
 }

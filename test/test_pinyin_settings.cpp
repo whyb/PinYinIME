@@ -74,6 +74,16 @@ int main() {
             std::fprintf(stderr, "FAIL: old settings were not preserved\n");
             ++failures;
         }
+        if (!oldSettings.chineseEnglishShiftHotkey ||
+            oldSettings.chineseEnglishCtrlHotkey ||
+            !oldSettings.enableFullWidthHotkey ||
+            !oldSettings.enableTraditionalHotkey ||
+            oldSettings.traditionalHotkeyLetter != 'H' ||
+            oldSettings.conversionHotkeyTarget != ChineseConversion::OpenCCStandard ||
+            oldSettings.configVersion != 7) {
+            std::fprintf(stderr, "FAIL: new hotkey defaults are incorrect\n");
+            ++failures;
+        }
     }
 
     PinyinSettings saved;
@@ -88,6 +98,12 @@ int main() {
     saved.enablePageUpDown = false;
     saved.mixedChineseEnglishInput = true;
     saved.followSystemTheme = true;
+    saved.chineseEnglishShiftHotkey = false;
+    saved.chineseEnglishCtrlHotkey = true;
+    saved.enableFullWidthHotkey = false;
+    saved.enableTraditionalHotkey = false;
+    saved.traditionalHotkeyLetter = 'K';
+    saved.conversionHotkeyTarget = ChineseConversion::Taiwan;
     if (!saved.saveToFile(newPath)) {
         std::fprintf(stderr, "FAIL: save new config\n");
         ++failures;
@@ -102,7 +118,11 @@ int main() {
                    loaded.candidateCount != 9 ||
                    !loaded.fuzzyIn_Ing || !loaded.fuzzyR_L ||
                    !loaded.fuzzyAn_Ang || !loaded.fuzzyHuang_Wang ||
-                   loaded.enablePageUpDown || !loaded.followSystemTheme) {
+                   loaded.enablePageUpDown || !loaded.followSystemTheme ||
+                   loaded.chineseEnglishShiftHotkey || !loaded.chineseEnglishCtrlHotkey ||
+                   loaded.enableFullWidthHotkey || loaded.enableTraditionalHotkey ||
+                   loaded.traditionalHotkeyLetter != 'K' ||
+                   loaded.conversionHotkeyTarget != ChineseConversion::Taiwan) {
             std::fprintf(stderr, "FAIL: new settings round-trip\n");
             ++failures;
         }
@@ -129,6 +149,12 @@ int main() {
     jsonSettings.enablePageUpDown = false;
     jsonSettings.mixedChineseEnglishInput = true;
     jsonSettings.followSystemTheme = true;
+    jsonSettings.chineseEnglishShiftHotkey = false;
+    jsonSettings.chineseEnglishCtrlHotkey = true;
+    jsonSettings.enableFullWidthHotkey = false;
+    jsonSettings.enableTraditionalHotkey = false;
+    jsonSettings.traditionalHotkeyLetter = 'K';
+    jsonSettings.conversionHotkeyTarget = ChineseConversion::HongKong;
     if (!jsonSettings.saveToFile(jsonPath)) {
         std::fprintf(stderr, "FAIL: save JSON config\n");
         ++failures;
@@ -145,7 +171,11 @@ int main() {
                    !loaded.fuzzyAn_Ang || !loaded.fuzzyHuang_Wang ||
                    loaded.enablePageUpDown ||
                    loaded.fontName != L"Microsoft YaHei" ||
-                   !loaded.followSystemTheme) {
+                   !loaded.followSystemTheme ||
+                   loaded.chineseEnglishShiftHotkey || !loaded.chineseEnglishCtrlHotkey ||
+                   loaded.enableFullWidthHotkey || loaded.enableTraditionalHotkey ||
+                   loaded.traditionalHotkeyLetter != 'K' ||
+                   loaded.conversionHotkeyTarget != ChineseConversion::HongKong) {
             std::fprintf(stderr, "FAIL: JSON settings round-trip\n");
             ++failures;
         }
@@ -166,8 +196,30 @@ int main() {
         if (!loaded.loadFromFile(oldJsonPath)) {
             std::fprintf(stderr, "FAIL: load old JSON config\n");
             ++failures;
-        } else if (loaded.candidateCount != 6 || loaded.followSystemTheme) {
+        } else if (loaded.candidateCount != 6 || loaded.followSystemTheme ||
+                   !loaded.chineseEnglishShiftHotkey || loaded.chineseEnglishCtrlHotkey ||
+                   !loaded.enableFullWidthHotkey || !loaded.enableTraditionalHotkey ||
+                   loaded.traditionalHotkeyLetter != 'H') {
             std::fprintf(stderr, "FAIL: old JSON defaults\n");
+            ++failures;
+        }
+    }
+
+    if (!WriteFile(oldJsonPath,
+                   "{\n"
+                   "  \"traditionalHotkeyLetter\": 91,\n"
+                   "  \"conversionHotkeyTarget\": \"none\"\n"
+                   "}\n")) {
+        std::fprintf(stderr, "FAIL: write invalid hotkey JSON config\n");
+        ++failures;
+    } else {
+        PinyinSettings loaded;
+        if (!loaded.loadFromFile(oldJsonPath)) {
+            std::fprintf(stderr, "FAIL: load invalid hotkey JSON config\n");
+            ++failures;
+        } else if (loaded.traditionalHotkeyLetter != 'H' ||
+                   loaded.conversionHotkeyTarget != ChineseConversion::OpenCCStandard) {
+            std::fprintf(stderr, "FAIL: invalid hotkey values did not fall back\n");
             ++failures;
         }
     }

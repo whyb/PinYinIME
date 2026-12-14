@@ -18,13 +18,43 @@ static bool isChinesePunctVK(DWORD vk) {
            vk == VK_OEM_MINUS || vk == VK_OEM_PLUS || vk == VK_OEM_102;
 }
 
+static bool isPrintableKeyboardKey(DWORD vk) {
+    return (vk >= '0' && vk <= '9') ||
+           (vk >= 'A' && vk <= 'Z') ||
+           vk == VK_SPACE || vk == VK_OEM_1 || vk == VK_OEM_2 ||
+           vk == VK_OEM_3 || vk == VK_OEM_4 || vk == VK_OEM_5 ||
+           vk == VK_OEM_6 || vk == VK_OEM_7 || vk == VK_OEM_COMMA ||
+           vk == VK_OEM_PERIOD || vk == VK_OEM_MINUS || vk == VK_OEM_PLUS ||
+           vk == VK_OEM_102;
+}
+
+static bool translateFullWidthCharacter(DWORD vk, wchar_t* result) {
+    if (!result || !isPrintableKeyboardKey(vk)) return false;
+
+    BYTE keyboardState[256] = {};
+    if (!GetKeyboardState(keyboardState)) return false;
+    wchar_t buffer[8] = {};
+    const int length = ToUnicodeEx(vk, MapVirtualKeyW(vk, MAPVK_VK_TO_VSC),
+        keyboardState, buffer, 8, 0,
+        GetKeyboardLayout(0));
+    if (length != 1) return false;
+
+    wchar_t ch = buffer[0];
+    if (ch == L' ') ch = L'\u3000';
+    else if (ch >= L'!' && ch <= L'~') ch = static_cast<wchar_t>(ch + 0xFEE0);
+    else return false;
+    *result = ch;
+    return true;
+}
+
 // ==================== CPinyinTextService 构造 / 析构 ====================
 CPinyinTextService::CPinyinTextService()
     : m_cRef(1), m_pThreadMgr(nullptr), m_clientId(0), m_activateFlags(0),
       m_dwKeyEventCookie(0), m_dwCompositionCookie(0), m_dwDisplayAttrCookie(0),
       m_dwCompartmentKeyboardCookie(0), m_dwCompartmentConversionCookie(0), m_gdiplusToken(0), m_pLangBarItemSink(nullptr),
       m_dwLangBarSinkCookie(0), m_langBarItemAdded(false),
-      m_chineseModeCache(true), m_shiftToggle(),
+      m_chineseModeCache(true), m_fullShapeModeCache(false),
+      m_shiftToggle(), m_ctrlToggle(),
       m_pendingAction(ACT_NONE), m_pComposition(nullptr), m_bComposing(false),
       m_candidateNavigationActive(false), m_internalCompositionTransition(false),
       m_pendingStripQuote(false), m_nextDoubleQuoteOpen(true),
@@ -698,6 +728,7 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
     m_dwCompartmentKeyboardCookie = 0;
     m_dwCompartmentConversionCookie = 0;
     m_shiftToggle = ShiftToggleState{};
+    m_ctrlToggle = ShiftToggleState{};
 
     // ── 3. 注销 DisplayAttributeProvider ──
     if (m_pThreadMgr && m_dwDisplayAttrCookie) {
@@ -758,7 +789,41 @@ void CPinyinTextService::handleShiftKeyUp() {
 
     const bool shouldToggle = !m_shiftToggle.modifierUsed;
     m_shiftToggle = ShiftToggleState{};
-    if (!shouldToggle) return;
+    if (!shouldToggle || !m_settings.chineseEnglishShiftHotkey) return;
+
+    toggleChineseEnglishMode();
+}
+
+void CPinyinTextService::handleCtrlKeyDown(DWORD vk, LPARAM /*lParam*/) {
+    if (!m_ctrlToggle.shiftDown) {
+        m_ctrlToggle.shiftDown = true;
+        m_ctrlToggle.modifierUsed =
+            (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+        m_ctrlToggle.shiftDownTick = GetTickCount();
+        m_ctrlToggle.firstModifiedKey = 0;
+        m_ctrlToggle.shiftKey = vk;
+    } else if (m_ctrlToggle.shiftKey == 0) {
+        m_ctrlToggle.shiftKey = vk;
+    } else if (m_ctrlToggle.shiftKey != vk &&
+               m_ctrlToggle.shiftKey != VK_CONTROL && vk != VK_CONTROL) {
+        m_ctrlToggle.modifierUsed = true;
+    }
+}
+
+void CPinyinTextService::handleCtrlKeyUp() {
+    if (!m_ctrlToggle.shiftDown) return;
+
+    const bool shouldToggle = !m_ctrlToggle.modifierUsed;
+    m_ctrlToggle = ShiftToggleState{};
+    if (!shouldToggle || !m_settings.chineseEnglishCtrlHotkey) return;
+
+    toggleChineseEnglishMode();
+}
+
+void CPinyinTextService::toggleChineseEnglishMode() {
 
     // Caps Lock 优先级高于 Shift 中英文切换；此时 Input Indicator 显示 A。
     if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
@@ -773,6 +838,29 @@ void CPinyinTextService::handleShiftKeyUp() {
     updateLangBarIcon();
 }
 
+void CPinyinTextService::toggleTraditionalConversion() {
+    if (!m_settings.enableTraditionalHotkey) return;
+
+    if (m_settings.conversion == ChineseConversion::None) {
+        m_settings.conversion = m_settings.conversionHotkeyTarget;
+    } else {
+        m_settings.conversionHotkeyTarget = m_settings.conversion;
+        m_settings.conversion = ChineseConversion::None;
+    }
+    persistSettings();
+    if (m_engine.hasInput()) {
+        showCandidateWindow();
+    }
+}
+
+void CPinyinTextService::persistSettings() {
+    pinyin_paths::EnsurePinyinDataDirectoriesW();
+    const std::string path = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
+    if (!m_settings.saveToFile(path)) {
+        OutputDebugStringA("[PinyinIME] Failed to persist shortcut setting\n");
+    }
+}
+
 STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     *pfEaten = FALSE;
 
@@ -782,7 +870,11 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
         handleShiftKeyDown(vk, lParam);
         return S_OK;
     }
-
+    const bool isCtrlKey = vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL;
+    if (isCtrlKey) {
+        handleCtrlKeyDown(vk, lParam);
+        return S_OK;
+    }
     const bool asyncShiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     if (!m_shiftToggle.shiftDown && asyncShiftDown) {
         m_shiftToggle.shiftDown = true;
@@ -793,7 +885,15 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
     }
     const bool shiftDown = asyncShiftDown || m_shiftToggle.shiftDown;
 
-    bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool asyncCtrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (!m_ctrlToggle.shiftDown && asyncCtrlDown) {
+        m_ctrlToggle.shiftDown = true;
+        m_ctrlToggle.modifierUsed = false;
+        m_ctrlToggle.shiftDownTick = GetTickCount();
+        m_ctrlToggle.firstModifiedKey = 0;
+        m_ctrlToggle.shiftKey = 0;
+    }
+    const bool ctrlDown = asyncCtrlDown || m_ctrlToggle.shiftDown;
     bool altDown  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
     bool winDown  = (GetAsyncKeyState(VK_LWIN)    & 0x8000) != 0
                  || (GetAsyncKeyState(VK_RWIN)    & 0x8000) != 0;
@@ -802,6 +902,36 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
     const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
     const bool useChinesePunctuation = ShouldUseChinesePunctuation(
         chineseMode, capsLock, m_settings.chinesePunctuation);
+
+    if (ctrlDown) m_ctrlToggle.modifierUsed = true;
+    const bool ctrlSpaceToggle = ctrlDown && !shiftDown && !altDown && !winDown &&
+        vk == VK_SPACE;
+    const bool traditionalToggle = ctrlDown && shiftDown && !altDown && !winDown &&
+        m_settings.enableTraditionalHotkey && vk == m_settings.traditionalHotkeyLetter;
+    const bool fullWidthToggle = shiftDown && !ctrlDown && !altDown && !winDown &&
+        m_settings.enableFullWidthHotkey && vk == VK_SPACE;
+    if (ctrlSpaceToggle || traditionalToggle || fullWidthToggle) {
+        m_shiftToggle.modifierUsed = true;
+        m_ctrlToggle.modifierUsed = true;
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
+    wchar_t translatedFullWidth = 0;
+    if (!chineseMode && m_fullShapeModeCache && !ctrlDown && !altDown && !winDown &&
+        isPrintableKeyboardKey(vk) && !(shiftDown && vk == VK_SPACE) &&
+        translateFullWidthCharacter(vk, &translatedFullWidth)) {
+        if (shiftDown) m_shiftToggle.modifierUsed = true;
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
+    if (shiftDown && !ctrlDown && !altDown && !winDown &&
+        m_settings.enableTabPage && vk == VK_TAB && !m_engine.m_candidates.empty()) {
+        m_shiftToggle.modifierUsed = true;
+        *pfEaten = TRUE;
+        return S_OK;
+    }
 
     if (shiftDown) {
         m_shiftToggle.modifierUsed = true;
@@ -943,6 +1073,8 @@ STDMETHODIMP CPinyinTextService::OnTestKeyUp(ITfContext*, WPARAM wParam, LPARAM,
     const DWORD vk = (DWORD)wParam;
     if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
         handleShiftKeyUp();
+    } else if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) {
+        handleCtrlKeyUp();
     }
     return S_OK;
 }
@@ -951,6 +1083,8 @@ STDMETHODIMP CPinyinTextService::OnKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOO
     const DWORD vk = (DWORD)wParam;
     if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
         handleShiftKeyUp();
+    } else if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) {
+        handleCtrlKeyUp();
     } else if (vk == VK_CAPITAL) {
         updateLangBarIcon();
     }
@@ -966,6 +1100,11 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         handleShiftKeyDown(vk, lParam);
         return S_OK;
     }
+    const bool isCtrlKey = vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL;
+    if (isCtrlKey) {
+        handleCtrlKeyDown(vk, lParam);
+        return S_OK;
+    }
 
     const bool asyncShiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     if (!m_shiftToggle.shiftDown && asyncShiftDown) {
@@ -978,7 +1117,15 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     const bool shiftDown = asyncShiftDown || m_shiftToggle.shiftDown;
 
     // 读取修饰键状态
-    bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool asyncCtrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (!m_ctrlToggle.shiftDown && asyncCtrlDown) {
+        m_ctrlToggle.shiftDown = true;
+        m_ctrlToggle.modifierUsed = false;
+        m_ctrlToggle.shiftDownTick = GetTickCount();
+        m_ctrlToggle.firstModifiedKey = 0;
+        m_ctrlToggle.shiftKey = 0;
+    }
+    const bool ctrlDown = asyncCtrlDown || m_ctrlToggle.shiftDown;
     bool altDown  = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
     bool winDown  = (GetAsyncKeyState(VK_LWIN)    & 0x8000) != 0
                  || (GetAsyncKeyState(VK_RWIN)    & 0x8000) != 0;
@@ -987,6 +1134,51 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
     const bool useChinesePunctuation = ShouldUseChinesePunctuation(
         chineseMode, capsLock, m_settings.chinesePunctuation);
+
+    if (ctrlDown) m_ctrlToggle.modifierUsed = true;
+    const bool repeatedKey = (lParam & (1u << 30)) != 0;
+    const bool ctrlSpaceToggle = ctrlDown && !shiftDown && !altDown && !winDown &&
+        vk == VK_SPACE;
+    const bool traditionalToggle = ctrlDown && shiftDown && !altDown && !winDown &&
+        m_settings.enableTraditionalHotkey && vk == m_settings.traditionalHotkeyLetter;
+    const bool fullWidthShortcut = shiftDown && !ctrlDown && !altDown && !winDown &&
+        m_settings.enableFullWidthHotkey && vk == VK_SPACE;
+    if (ctrlSpaceToggle || traditionalToggle || fullWidthShortcut) {
+        m_shiftToggle.modifierUsed = true;
+        m_ctrlToggle.modifierUsed = true;
+        if (!repeatedKey) {
+            if (ctrlSpaceToggle) {
+                toggleChineseEnglishMode();
+            } else if (traditionalToggle) {
+                toggleTraditionalConversion();
+            } else {
+                setFullShapeMode(!m_fullShapeModeCache);
+            }
+        }
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
+    if (!chineseMode && m_fullShapeModeCache && !ctrlDown && !altDown && !winDown &&
+        isPrintableKeyboardKey(vk) && !(shiftDown && vk == VK_SPACE)) {
+        wchar_t fullWidth = 0;
+        if (shiftDown) m_shiftToggle.modifierUsed = true;
+        if (translateFullWidthCharacter(vk, &fullWidth)) {
+            commitComposition(std::wstring(1, fullWidth));
+            *pfEaten = TRUE;
+        }
+        return S_OK;
+    }
+
+    if (shiftDown && !ctrlDown && !altDown && !winDown &&
+        m_settings.enableTabPage && vk == VK_TAB && !m_engine.m_candidates.empty()) {
+        m_shiftToggle.modifierUsed = true;
+        m_engine.prevPage();
+        m_candidateWin.m_selectedIndex = 0;
+        showCandidateWindow();
+        *pfEaten = TRUE;
+        return S_OK;
+    }
 
     // Shift 标点优先于“提交原始输入后透传”的通用 Shift 分支。
     // OnTestKeyDown 已吃掉该键，因此这里只提交一次中文标点。
@@ -1357,6 +1549,7 @@ STDMETHODIMP CPinyinTextService::OnSetFocus(BOOL fForeground) {
     } else {
         // 失去焦点: 取消组合 + 隐藏候选窗口 + 清除位置缓存
         m_shiftToggle = ShiftToggleState{};
+        m_ctrlToggle = ShiftToggleState{};
         if (m_engine.hasInput()) {
             m_engine.clear();
         }
@@ -1413,8 +1606,16 @@ STDMETHODIMP CPinyinTextService::GetDisplayAttributeInfo(REFGUID guidInfo,
 
 // ==================== TSF Conversion Compartment ====================
 bool CPinyinTextService::readChineseModeFromCompartment(bool* chineseMode) const {
-    if (!chineseMode || !m_pThreadMgr) return false;
-    *chineseMode = false;
+    if (!chineseMode) return false;
+    DWORD flags = 0;
+    if (!readConversionFlags(&flags)) return false;
+    *chineseMode = (flags & TF_CONVERSIONMODE_NATIVE) != 0;
+    return true;
+}
+
+bool CPinyinTextService::readConversionFlags(DWORD* flags) const {
+    if (!flags || !m_pThreadMgr) return false;
+    *flags = 0;
 
     ITfCompartmentMgr* pCompMgr = nullptr;
     if (FAILED(m_pThreadMgr->QueryInterface(IID_ITfCompartmentMgr, (void**)&pCompMgr)) || !pCompMgr) {
@@ -1433,7 +1634,7 @@ bool CPinyinTextService::readChineseModeFromCompartment(bool* chineseMode) const
     VariantInit(&value);
     hr = pComp->GetValue(&value);
     if (SUCCEEDED(hr) && value.vt == VT_I4) {
-        *chineseMode = (value.lVal & TF_CONVERSIONMODE_NATIVE) != 0;
+        *flags = static_cast<DWORD>(value.lVal);
     } else {
         hr = E_FAIL;
     }
@@ -1443,6 +1644,15 @@ bool CPinyinTextService::readChineseModeFromCompartment(bool* chineseMode) const
 }
 
 HRESULT CPinyinTextService::writeChineseModeToCompartment(bool chineseMode) {
+    DWORD flags = 0;
+    if (!readConversionFlags(&flags)) flags = 0;
+    flags = chineseMode
+        ? (flags | TF_CONVERSIONMODE_NATIVE)
+        : (flags & ~TF_CONVERSIONMODE_NATIVE);
+    return writeConversionFlags(flags);
+}
+
+HRESULT CPinyinTextService::writeConversionFlags(DWORD flags) {
     if (!m_pThreadMgr) return E_UNEXPECTED;
 
     ITfCompartmentMgr* pCompMgr = nullptr;
@@ -1463,10 +1673,23 @@ HRESULT CPinyinTextService::writeChineseModeToCompartment(bool chineseMode) {
     VARIANT value;
     VariantInit(&value);
     value.vt = VT_I4;
-    value.lVal = chineseMode ? TF_CONVERSIONMODE_NATIVE : 0;
+    value.lVal = static_cast<LONG>(flags);
     hr = pComp->SetValue(m_clientId, &value);
     VariantClear(&value);
     pComp->Release();
+    return hr;
+}
+
+HRESULT CPinyinTextService::setFullShapeMode(bool fullShape) {
+    DWORD flags = 0;
+    if (!readConversionFlags(&flags)) return E_FAIL;
+    flags = fullShape
+        ? (flags | TF_CONVERSIONMODE_FULLSHAPE)
+        : (flags & ~TF_CONVERSIONMODE_FULLSHAPE);
+    const HRESULT hr = writeConversionFlags(flags);
+    if (SUCCEEDED(hr)) {
+        m_fullShapeModeCache = fullShape;
+    }
     return hr;
 }
 
@@ -1539,9 +1762,10 @@ void CPinyinTextService::applyChineseModeTransition(bool chineseMode) {
 }
 
 void CPinyinTextService::initializeConversionCompartment() {
-    bool chineseMode = false;
-    if (readChineseModeFromCompartment(&chineseMode)) {
-        m_chineseModeCache = chineseMode;
+    DWORD flags = 0;
+    if (readConversionFlags(&flags)) {
+        m_chineseModeCache = (flags & TF_CONVERSIONMODE_NATIVE) != 0;
+        m_fullShapeModeCache = (flags & TF_CONVERSIONMODE_FULLSHAPE) != 0;
         return;
     }
 
@@ -1602,6 +1826,10 @@ STDMETHODIMP CPinyinTextService::OnChange(REFGUID rguid) {
     // TSF -> 输入法：以 Compartment 当前值为准，并执行切换后的清理。
     if (rguid == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) {
         syncChineseModeFromCompartment(true);
+        DWORD flags = 0;
+        if (readConversionFlags(&flags)) {
+            m_fullShapeModeCache = (flags & TF_CONVERSIONMODE_FULLSHAPE) != 0;
+        }
         updateLangBarIcon();
     }
 

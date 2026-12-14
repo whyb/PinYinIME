@@ -220,7 +220,9 @@ private:
     bool m_langBarItemAdded;
     // TSF Compartment 是唯一真实状态源；此字段只保存同步后的本地缓存。
     bool m_chineseModeCache;
+    bool m_fullShapeModeCache;
     ShiftToggleState m_shiftToggle;
+    ShiftToggleState m_ctrlToggle;
 
     // 组合 (Composition) 状态
     enum PendingAction {
@@ -305,6 +307,11 @@ public:
     bool commitChinesePunctuation(DWORD vk, bool shift);
     void handleShiftKeyDown(DWORD vk, LPARAM lParam);
     void handleShiftKeyUp();
+    void handleCtrlKeyDown(DWORD vk, LPARAM lParam);
+    void handleCtrlKeyUp();
+    void toggleChineseEnglishMode();
+    void toggleTraditionalConversion();
+    void persistSettings();
     void cancelComposition();
 
     // 辅助
@@ -333,6 +340,9 @@ public:
     bool isChineseMode();
     bool readChineseModeFromCompartment(bool* chineseMode) const;
     HRESULT writeChineseModeToCompartment(bool chineseMode);
+    bool readConversionFlags(DWORD* flags) const;
+    HRESULT writeConversionFlags(DWORD flags);
+    HRESULT setFullShapeMode(bool fullShape);
     HRESULT setChineseMode(bool chineseMode);
     bool syncChineseModeFromCompartment(bool applyTransition);
     void applyChineseModeTransition(bool chineseMode);

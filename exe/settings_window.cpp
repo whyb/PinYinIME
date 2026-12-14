@@ -43,12 +43,18 @@ enum UiId : int {
     NavGeneral = 100,
     NavAppearance,
     NavFuzzy,
+    NavShortcuts,
     NavAbout,
 
     InputModeControl = 200,
     DoubleSchemeControl,
     CandidateCountControl,
-    ToggleHotkeyControl,
+    ChineseEnglishCtrlSpaceControl,
+    ChineseEnglishShiftControl,
+    ChineseEnglishCtrlControl,
+    FullWidthHotkeyControl,
+    TraditionalHotkeyControl,
+    TraditionalLetterControl,
     ConversionControl,
     MixedChineseEnglishControl,
     VerticalLayoutControl,
@@ -154,28 +160,6 @@ void DrawTextLine(HDC hdc,
     pinyin_ui::DrawTextLine(hdc, text, rect, font, color, format);
 }
 
-std::wstring VkHotkeyText(DWORD hotkey, DWORD modifier) {
-    std::wstring result;
-    if (modifier == VK_CONTROL) result = L"Ctrl + ";
-    else if (modifier == VK_MENU) result = L"Alt + ";
-    if (hotkey == VK_SHIFT) result += L"Shift";
-    else if (hotkey == VK_SPACE) result += L"Space";
-    else result += L"Shift";
-    return result;
-}
-
-int HotkeyIndex(DWORD hotkey, DWORD modifier) {
-    if (hotkey != VK_SHIFT) return 0;
-    if (modifier == VK_CONTROL) return 1;
-    if (modifier == VK_MENU) return 2;
-    return 0;
-}
-
-void ApplyHotkeyIndex(int index, DWORD& hotkey, DWORD& modifier) {
-    hotkey = VK_SHIFT;
-    modifier = index == 1 ? VK_CONTROL : (index == 2 ? VK_MENU : 0);
-}
-
 std::vector<std::wstring> EnumSystemFonts() {
     std::vector<std::wstring> fonts;
     HDC hdc = GetDC(nullptr);
@@ -245,7 +229,7 @@ std::vector<std::wstring> PreviewCandidates(ChineseConversion conversion) {
 } // namespace
 
 struct SettingsWindow::Impl {
-    enum { GeneralPanel, AppearancePanel, FuzzyPanel, AboutPanel };
+    enum { GeneralPanel, AppearancePanel, FuzzyPanel, ShortcutsPanel, AboutPanel };
 
     HINSTANCE instance = nullptr;
     HWND hwnd = nullptr;
@@ -452,56 +436,58 @@ struct SettingsWindow::Impl {
         controls.push_back(UiControl{id, kind, rect, ownerPanel, disabled});
     }
 
+    static UiId NavForPanel(int page) {
+        switch (page) {
+        case GeneralPanel: return NavGeneral;
+        case AppearancePanel: return NavAppearance;
+        case FuzzyPanel: return NavFuzzy;
+        case ShortcutsPanel: return NavShortcuts;
+        default: return NavAbout;
+        }
+    }
+
     void BuildLayout() {
         controls.clear();
         const int width = S(720, dpi);
         const int height = S(520, dpi);
         closeRect = MakeRect(680, 10, 708, 38, dpi);
 
-        const int navXs[] = {16, 16, 16, 16};
-        const int navYs[] = {80, 130, 180, 230};
-        const UiId navIds[] = {NavGeneral, NavAppearance, NavFuzzy, NavAbout};
-        for (int i = 0; i < 4; ++i) {
+        const int navYs[] = {80, 124, 168, 212, 256};
+        const UiId navIds[] = {NavGeneral, NavAppearance, NavFuzzy, NavShortcuts, NavAbout};
+        for (int i = 0; i < 5; ++i) {
             AddControl(navIds[i], UiKind::Nav,
-                       MakeRect(navXs[i], navYs[i], navXs[i] + 140, navYs[i] + 40, dpi), -1);
+                       MakeRect(16, navYs[i], 156, navYs[i] + 38, dpi), -1);
         }
 
-        const RECT content = MakeRect(188, 56, 704, 472, dpi);
         if (panel == GeneralPanel) {
             AddControl(InputModeControl, UiKind::Segment,
                        MakeRect(468, 142, 632, 174, dpi), panel);
             AddControl(DoubleSchemeControl, UiKind::Combo,
                        MakeRect(468, 184, 632, 216, dpi), panel,
                        settings.inputMode != InputMode::DoublePinyin);
-            AddControl(CandidateCountControl, UiKind::Combo,
-                       MakeRect(498, 282, 632, 312, dpi), panel);
-            AddControl(ToggleHotkeyControl, UiKind::Combo,
-                       MakeRect(442, 318, 632, 348, dpi), panel);
-            AddControl(ConversionControl, UiKind::Combo,
-                       MakeRect(284, 358, 456, 390, dpi), panel);
             AddControl(ChinesePunctuationControl, UiKind::Switch,
-                       MakeRect(476, 358, 660, 390, dpi), panel);
-            AddControl(MixedChineseEnglishControl, UiKind::Switch,
-                       MakeRect(224, 398, 452, 426, dpi), panel);
+                       MakeRect(224, 282, 650, 312, dpi), panel);
+            AddControl(ConversionControl, UiKind::Combo,
+                       MakeRect(284, 320, 456, 352, dpi), panel);
         } else if (panel == AppearancePanel) {
             AddControl(SkinControl, UiKind::Combo,
-                       MakeRect(254, 278, 414, 308, dpi), panel);
+                       MakeRect(282, 278, 414, 308, dpi), panel);
             AddControl(CustomColorControl, UiKind::ColorButton,
                        MakeRect(422, 278, 570, 308, dpi), panel);
             AddControl(FontNameControl, UiKind::Combo,
-                       MakeRect(250, 314, 430, 344, dpi), panel);
+                       MakeRect(282, 314, 430, 344, dpi), panel);
             AddControl(FontSizeControl, UiKind::Combo,
-                       MakeRect(478, 314, 566, 344, dpi), panel);
-            AddControl(ManageDictionaryControl, UiKind::Button,
-                       MakeRect(578, 278, 668, 308, dpi), panel);
+                       MakeRect(496, 314, 596, 344, dpi), panel);
+            AddControl(CandidateCountControl, UiKind::Combo,
+                       MakeRect(334, 351, 416, 381, dpi), panel);
             AddControl(ShowGearControl, UiKind::Switch,
-                       MakeRect(224, 350, 354, 380, dpi), panel);
+                       MakeRect(224, 386, 430, 414, dpi), panel);
             AddControl(RoundedCornerControl, UiKind::Switch,
-                       MakeRect(366, 350, 496, 380, dpi), panel);
+                       MakeRect(508, 386, 674, 414, dpi), panel);
             AddControl(VerticalLayoutControl, UiKind::Switch,
-                       MakeRect(508, 350, 658, 380, dpi), panel);
+                       MakeRect(224, 418, 430, 446, dpi), panel);
             AddControl(FollowSystemThemeControl, UiKind::Switch,
-                       MakeRect(224, 386, 440, 414, dpi), panel);
+                       MakeRect(508, 418, 674, 446, dpi), panel);
         } else if (panel == FuzzyPanel) {
             AddControl(FuzzySelectAllControl, UiKind::Button,
                        MakeRect(520, 114, 580, 142, dpi), panel);
@@ -527,16 +513,34 @@ struct SettingsWindow::Impl {
                        MakeRect(224, 260, 368, 288, dpi), panel);
             AddControl(FuzzyHuangWangControl, UiKind::Switch,
                        MakeRect(386, 260, 530, 288, dpi), panel);
+            AddControl(ManageDictionaryControl, UiKind::Button,
+                       MakeRect(224, 356, 336, 386, dpi), panel);
+            AddControl(MixedChineseEnglishControl, UiKind::Switch,
+                       MakeRect(366, 356, 650, 386, dpi), panel);
+        } else if (panel == ShortcutsPanel) {
+            AddControl(ChineseEnglishCtrlSpaceControl, UiKind::Switch,
+                       MakeRect(336, 134, 474, 162, dpi), panel, true);
+            AddControl(ChineseEnglishShiftControl, UiKind::Switch,
+                       MakeRect(480, 134, 564, 162, dpi), panel);
+            AddControl(ChineseEnglishCtrlControl, UiKind::Switch,
+                       MakeRect(570, 134, 650, 162, dpi), panel);
+            AddControl(FullWidthHotkeyControl, UiKind::Switch,
+                       MakeRect(560, 196, 650, 226, dpi), panel);
+            AddControl(TraditionalHotkeyControl, UiKind::Switch,
+                       MakeRect(560, 252, 650, 282, dpi), panel);
+            AddControl(TraditionalLetterControl, UiKind::Combo,
+                       MakeRect(468, 252, 528, 282, dpi), panel,
+                       !settings.enableTraditionalHotkey);
             AddControl(PageUpDownControl, UiKind::Switch,
-                       MakeRect(224, 320, 396, 350, dpi), panel);
-            AddControl(PageCommaPeriodControl, UiKind::Switch,
-                       MakeRect(406, 320, 578, 350, dpi), panel);
+                       MakeRect(224, 376, 354, 404, dpi), panel);
             AddControl(PageMinusEqualsControl, UiKind::Switch,
-                       MakeRect(224, 352, 396, 382, dpi), panel);
+                       MakeRect(366, 376, 496, 404, dpi), panel);
+            AddControl(PageCommaPeriodControl, UiKind::Switch,
+                       MakeRect(508, 376, 650, 404, dpi), panel);
             AddControl(PageBracketControl, UiKind::Switch,
-                       MakeRect(406, 352, 578, 382, dpi), panel);
+                       MakeRect(224, 414, 354, 442, dpi), panel);
             AddControl(PageTabControl, UiKind::Switch,
-                       MakeRect(224, 384, 396, 414, dpi), panel);
+                       MakeRect(366, 414, 520, 442, dpi), panel);
         } else {
             AddControl(AboutAuthorControl, UiKind::Link,
                        MakeRect(330, 236, 562, 258, dpi), panel);
@@ -549,7 +553,7 @@ struct SettingsWindow::Impl {
 
         const bool focusExists = std::any_of(controls.begin(), controls.end(),
             [this](const UiControl& control) { return control.id == focusId; });
-        if (!focusExists) focusId = NavGeneral + panel;
+        if (!focusExists) focusId = static_cast<int>(NavForPanel(panel));
         HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1,
                                          S(14, dpi) * 2, S(14, dpi) * 2);
         if (region && !SetWindowRgn(hwnd, region, TRUE)) DeleteObject(region);
@@ -576,10 +580,10 @@ struct SettingsWindow::Impl {
     }
 
     void DrawNav(HDC hdc) {
-        const wchar_t* labels[] = {L"常规输入", L"外观与词库", L"模糊音与翻页", L"关于"};
-        const wchar_t* icons[] = {L"1", L"2", L"3", L"4"};
-        const UiId ids[] = {NavGeneral, NavAppearance, NavFuzzy, NavAbout};
-        for (int i = 0; i < 4; ++i) {
+        const wchar_t* labels[] = {L"常规输入", L"外观", L"词库", L"快捷键", L"关于"};
+        const wchar_t* icons[] = {L"1", L"2", L"3", L"4", L"5"};
+        const UiId ids[] = {NavGeneral, NavAppearance, NavFuzzy, NavShortcuts, NavAbout};
+        for (int i = 0; i < 5; ++i) {
             const UiControl* control = FindControl(ids[i]);
             if (!control) continue;
             const bool selected = panel == i;
@@ -619,8 +623,10 @@ struct SettingsWindow::Impl {
             return doublePinyinSchemeDisplayName(settings.doublePinyinScheme);
         case CandidateCountControl:
             return std::to_wstring(settings.candidateCount);
-        case ToggleHotkeyControl:
-            return VkHotkeyText(settings.toggleHotkey, settings.toggleModifier);
+        case TraditionalLetterControl:
+            return std::wstring(1, static_cast<wchar_t>(
+                settings.traditionalHotkeyLetter >= 'A' && settings.traditionalHotkeyLetter <= 'Z'
+                    ? settings.traditionalHotkeyLetter : 'H'));
         case ConversionControl:
             return ConversionDisplayName(settings.conversion);
         case SkinControl:
@@ -645,8 +651,10 @@ struct SettingsWindow::Impl {
             }
         } else if (id == CandidateCountControl) {
             for (int n = 3; n <= 9; ++n) result.push_back(std::to_wstring(n));
-        } else if (id == ToggleHotkeyControl) {
-            result = {L"Shift", L"Ctrl + Shift", L"Alt + Shift"};
+        } else if (id == TraditionalLetterControl) {
+            for (wchar_t letter = L'A'; letter <= L'Z'; ++letter) {
+                result.emplace_back(1, letter);
+            }
         } else if (id == ConversionControl) {
             result = {L"不转换", L"OpenCC 标准繁体", L"台灣正體", L"香港繁體",
                       L"台灣正體(轉常用詞彙)"};
@@ -668,8 +676,10 @@ struct SettingsWindow::Impl {
             return static_cast<int>(settings.doublePinyinScheme);
         case CandidateCountControl:
             return std::clamp(settings.candidateCount, 3, 9) - 3;
-        case ToggleHotkeyControl:
-            return HotkeyIndex(settings.toggleHotkey, settings.toggleModifier);
+        case TraditionalLetterControl: {
+            const DWORD letter = settings.traditionalHotkeyLetter;
+            return letter >= 'A' && letter <= 'Z' ? static_cast<int>(letter - 'A') : 7;
+        }
         case ConversionControl:
             return static_cast<int>(settings.conversion);
         case SkinControl:
@@ -687,6 +697,11 @@ struct SettingsWindow::Impl {
 
     bool IsSwitchOn(UiId id) const {
         switch (id) {
+        case ChineseEnglishCtrlSpaceControl: return true;
+        case ChineseEnglishShiftControl: return settings.chineseEnglishShiftHotkey;
+        case ChineseEnglishCtrlControl: return settings.chineseEnglishCtrlHotkey;
+        case FullWidthHotkeyControl: return settings.enableFullWidthHotkey;
+        case TraditionalHotkeyControl: return settings.enableTraditionalHotkey;
         case VerticalLayoutControl: return settings.verticalLayout;
         case ChinesePunctuationControl: return settings.chinesePunctuation;
         case MixedChineseEnglishControl: return settings.mixedChineseEnglishInput;
@@ -714,6 +729,16 @@ struct SettingsWindow::Impl {
 
     void SetSwitch(UiId id, bool value) {
         switch (id) {
+        case ChineseEnglishCtrlSpaceControl: break;
+        case ChineseEnglishShiftControl: settings.chineseEnglishShiftHotkey = value; break;
+        case ChineseEnglishCtrlControl: settings.chineseEnglishCtrlHotkey = value; break;
+        case FullWidthHotkeyControl: settings.enableFullWidthHotkey = value; break;
+        case TraditionalHotkeyControl:
+            settings.enableTraditionalHotkey = value;
+            if (UiControl* letter = FindControl(TraditionalLetterControl)) {
+                letter->disabled = !value;
+            }
+            break;
         case VerticalLayoutControl: settings.verticalLayout = value; break;
         case ChinesePunctuationControl: settings.chinesePunctuation = value; break;
         case MixedChineseEnglishControl: settings.mixedChineseEnglishInput = value; break;
@@ -741,6 +766,11 @@ struct SettingsWindow::Impl {
 
     std::wstring SwitchLabel(UiId id) const {
         switch (id) {
+        case ChineseEnglishCtrlSpaceControl: return L"Ctrl + 空格键";
+        case ChineseEnglishShiftControl: return L"Shift";
+        case ChineseEnglishCtrlControl: return L"Ctrl";
+        case FullWidthHotkeyControl: return L"启用";
+        case TraditionalHotkeyControl: return L"启用";
         case VerticalLayoutControl: return L"竖排候选框";
         case ChinesePunctuationControl: return L"中文标点";
         case MixedChineseEnglishControl: return L"中英文混合输入";
@@ -770,7 +800,10 @@ struct SettingsWindow::Impl {
         const bool checked = IsSwitchOn(control.id);
         const bool hovered = hoverId == control.id;
         const bool focused = focusId == control.id;
-        COLORREF labelColor = control.disabled ? theme.muted : theme.text;
+        const bool darkTheme = Luminance(theme.window) < 128;
+        COLORREF labelColor = control.disabled
+            ? (checked ? MixColor(theme.text, theme.group, 20) : theme.muted)
+            : theme.text;
 
         const std::wstring label = SwitchLabel(control.id);
         HGDIOBJ oldFont = SelectObject(hdc, fontBody);
@@ -795,16 +828,43 @@ struct SettingsWindow::Impl {
                    trackLeft + trackWidth, control.rect.top + S(27, dpi)};
         COLORREF trackColor = checked
             ? (hovered ? theme.accentHover : theme.accent)
-            : (hovered ? theme.borderStrong : theme.border);
-        if (control.disabled) trackColor = theme.disabled;
+            : pinyin_ui::OffControlFill(theme.control, theme.text, darkTheme);
+        if (!checked && hovered && !control.disabled) {
+            trackColor = MixColor(trackColor, theme.accent, 18);
+        }
+        COLORREF trackOutline = pinyin_ui::ControlOutlineColor(
+            trackColor, theme.text, darkTheme);
+        COLORREF knobColor = theme.control;
+        if (control.disabled) {
+            if (checked) {
+                // Disabled but selected controls must still read as "on". Use a
+                // darkened accent instead of the near-background disabled fill.
+                trackColor = MixColor(theme.accent, RGB(0, 0, 0), 38);
+                knobColor = pinyin_ui::DisabledControlKnob(
+                    theme.control, theme.text, darkTheme);
+            } else {
+                trackColor = pinyin_ui::DisabledControlFill(
+                    theme.disabled, theme.text, darkTheme);
+                knobColor = MixColor(theme.control, theme.group, 25);
+            }
+            trackOutline = pinyin_ui::ControlOutlineColor(
+                trackColor, theme.text, darkTheme);
+        }
         {
             Graphics graphics(hdc);
             graphics.SetSmoothingMode(SmoothingModeAntiAlias);
             FillRoundRect(graphics, track, (track.bottom - track.top) / 2, trackColor);
+            StrokeRoundRect(graphics, track, (track.bottom - track.top) / 2,
+                            trackOutline, S(1, dpi));
             int knobSize = S(14, dpi);
             int knobX = checked ? track.right - knobSize - S(3, dpi) : track.left + S(3, dpi);
             RECT knob{knobX, track.top + S(3, dpi), knobX + knobSize, track.top + S(3, dpi) + knobSize};
-            FillCircle(graphics, knob, theme.control);
+            FillCircle(graphics, knob, knobColor);
+            Pen knobPen(ToColor(MixColor(knobColor, theme.text, darkTheme ? 22 : 14)),
+                        static_cast<REAL>(S(1, dpi)));
+            graphics.DrawEllipse(&knobPen, knob.left, knob.top,
+                                 knob.right - knob.left - 1,
+                                 knob.bottom - knob.top - 1);
         }
         if (focused) {
             RECT focus{control.rect.left, control.rect.top + S(3, dpi),
@@ -1034,7 +1094,7 @@ struct SettingsWindow::Impl {
     }
 
     void DrawGeneralPanel(HDC hdc) {
-        DrawSectionHeader(hdc, L"常规输入", L"配置输入方案、候选数量与基础语言行为");
+        DrawSectionHeader(hdc, L"常规输入", L"配置拼音方案与基础输入行为");
         DrawCard(hdc, MakeRect(208, 112, 684, 240, dpi));
         DrawTextLine(hdc, L"输入方案", MakeRect(224, 120, 420, 142, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1049,39 +1109,68 @@ struct SettingsWindow::Impl {
                      MakeRect(430, 216, 632, 236, dpi), fontTiny, theme.muted,
                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        DrawCard(hdc, MakeRect(208, 250, 684, 440, dpi));
-        DrawTextLine(hdc, L"候选与语言", MakeRect(224, 258, 450, 280, dpi),
+        DrawCard(hdc, MakeRect(208, 254, 684, 370, dpi));
+        DrawTextLine(hdc, L"输入行为", MakeRect(224, 262, 450, 284, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"候选词数量", MakeRect(224, 282, 470, 312, dpi),
-                     fontBody, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"中 / 英切换热键", MakeRect(224, 318, 430, 348, dpi),
-                     fontBody, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"繁体", MakeRect(224, 358, 276, 390, dpi),
-                     fontBody, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextLine(hdc, L"繁体", MakeRect(224, 320, 276, 352, dpi),
+                     fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
     void DrawAppearancePanel(HDC hdc) {
-        DrawSectionHeader(hdc, L"外观与词库", L"主题、字体与候选窗口布局变更会即时反映到预览");
+        DrawSectionHeader(hdc, L"外观", L"主题、字体、候选数量与候选窗口布局会即时反映到预览");
         DrawCandidatePreview(hdc);
-        DrawCard(hdc, MakeRect(208, 264, 684, 430, dpi));
-        DrawTextLine(hdc, L"皮肤", MakeRect(220, 272, 252, 308, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"字体", MakeRect(220, 308, 248, 344, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawCard(hdc, MakeRect(208, 264, 684, 456, dpi));
+        DrawTextLine(hdc, L"皮肤", MakeRect(224, 272, 252, 308, dpi),
+                     fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextLine(hdc, L"字体", MakeRect(224, 308, 248, 344, dpi),
+                     fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"字号", MakeRect(454, 308, 484, 344, dpi),
-                     fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                     fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextLine(hdc, L"候选词数量", MakeRect(224, 351, 324, 381, dpi),
+                     fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
     void DrawFuzzyPanel(HDC hdc) {
-        DrawSectionHeader(hdc, L"模糊音与翻页", L"按需放宽拼音匹配，并选择候选页切换按键");
+        DrawSectionHeader(hdc, L"词库", L"管理模糊音、用户词典与中英文混合输入");
         DrawCard(hdc, MakeRect(208, 108, 684, 288, dpi));
         DrawTextLine(hdc, L"模糊音", MakeRect(224, 114, 360, 138, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"快捷操作", MakeRect(410, 114, 500, 138, dpi),
                      fontSmall, theme.muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        DrawCard(hdc, MakeRect(208, 296, 684, 424, dpi));
-        DrawTextLine(hdc, L"候选翻页", MakeRect(224, 302, 420, 326, dpi),
+        DrawCard(hdc, MakeRect(208, 300, 684, 424, dpi));
+        DrawTextLine(hdc, L"词库与输入", MakeRect(224, 308, 420, 332, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextLine(hdc, L"用户词典使用制表符分隔：拼音、词语、频率",
+                     MakeRect(224, 388, 650, 410, dpi), fontTiny, theme.muted,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    void DrawShortcutsPanel(HDC hdc) {
+        DrawSectionHeader(hdc, L"快捷键", L"模式切换与候选词选择按键，修改后立即生效");
+        DrawTextLine(hdc, L"模式切换", MakeRect(224, 110, 360, 130, dpi),
+                     fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        DrawCard(hdc, MakeRect(208, 128, 684, 184, dpi));
+        DrawTextLine(hdc, L"中/英文切换", MakeRect(224, 134, 342, 162, dpi),
+                     fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        DrawCard(hdc, MakeRect(208, 190, 684, 240, dpi));
+        DrawTextLine(hdc, L"全/半角切换", MakeRect(224, 196, 342, 220, dpi),
+                     fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextLine(hdc, L"Shift + 空格键", MakeRect(224, 216, 342, 236, dpi),
+                     fontTiny, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        DrawCard(hdc, MakeRect(208, 246, 684, 300, dpi));
+        DrawTextLine(hdc, L"简/繁体中文切换", MakeRect(224, 252, 342, 280, dpi),
+                     fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextLine(hdc, L"Ctrl + Shift +", MakeRect(344, 252, 460, 282, dpi),
+                     fontTiny, theme.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        DrawTextLine(hdc, L"候选词选择", MakeRect(224, 328, 360, 348, dpi),
+                     fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawCard(hdc, MakeRect(208, 346, 684, 446, dpi));
+        DrawTextLine(hdc, L"翻页", MakeRect(224, 352, 286, 374, dpi),
+                     fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
     void DrawAboutPanel(HDC hdc) {
@@ -1215,6 +1304,7 @@ struct SettingsWindow::Impl {
         if (panel == GeneralPanel) DrawGeneralPanel(hdc);
         else if (panel == AppearancePanel) DrawAppearancePanel(hdc);
         else if (panel == FuzzyPanel) DrawFuzzyPanel(hdc);
+        else if (panel == ShortcutsPanel) DrawShortcutsPanel(hdc);
         else DrawAboutPanel(hdc);
 
         for (const auto& control : controls) {
@@ -1238,7 +1328,8 @@ struct SettingsWindow::Impl {
         if (visible <= 0) return;
         const int rowH = S(32, dpi);
         const int height = visible * rowH + S(8, dpi);
-        const int width = std::max<int>(static_cast<int>(control->rect.right - control->rect.left), S(150, dpi));
+        const int minWidth = openDropdownId == TraditionalLetterControl ? S(76, dpi) : S(150, dpi);
+        const int width = std::max<int>(static_cast<int>(control->rect.right - control->rect.left), minWidth);
         int left = control->rect.left;
         int top = control->rect.bottom + S(4, dpi);
         if (top + height > S(472, dpi)) top = control->rect.top - height - S(4, dpi);
@@ -1309,7 +1400,7 @@ struct SettingsWindow::Impl {
 
     UiControl* HitTestControl(POINT pt) {
         for (auto it = controls.rbegin(); it != controls.rend(); ++it) {
-            if (PointInRect(it->rect, pt)) return &*it;
+            if (!it->disabled && PointInRect(it->rect, pt)) return &*it;
         }
         return nullptr;
     }
@@ -1391,12 +1482,17 @@ struct SettingsWindow::Impl {
         case CandidateCountControl:
             if (index >= 0 && index <= 6) settings.candidateCount = index + 3;
             break;
-        case ToggleHotkeyControl:
-            ApplyHotkeyIndex(index, settings.toggleHotkey, settings.toggleModifier);
+        case TraditionalLetterControl:
+            if (index >= 0 && index < 26) {
+                settings.traditionalHotkeyLetter = static_cast<DWORD>('A' + index);
+            }
             break;
         case ConversionControl:
             if (index >= 0 && index <= static_cast<int>(ChineseConversion::TaiwanPhrases)) {
                 settings.conversion = static_cast<ChineseConversion>(index);
+                if (settings.conversion != ChineseConversion::None) {
+                    settings.conversionHotkeyTarget = settings.conversion;
+                }
             }
             break;
         case SkinControl:
@@ -1436,7 +1532,8 @@ struct SettingsWindow::Impl {
             return;
         }
         if (id == SkinControl || id == DoubleSchemeControl || id == CandidateCountControl ||
-            id == ToggleHotkeyControl || id == FontNameControl || id == FontSizeControl) {
+            id == ConversionControl || id == TraditionalLetterControl ||
+            id == FontNameControl || id == FontSizeControl) {
             int count = static_cast<int>(ComboItems(id).size());
             if (count <= 0) return;
             int next = ComboSelectedIndex(id) + (delta > 0 ? 1 : -1);
@@ -1490,10 +1587,12 @@ struct SettingsWindow::Impl {
         case NavGeneral:
         case NavAppearance:
         case NavFuzzy:
+        case NavShortcuts:
         case NavAbout:
             panel = id == NavGeneral ? GeneralPanel :
                     id == NavAppearance ? AppearancePanel :
-                    id == NavFuzzy ? FuzzyPanel : AboutPanel;
+                    id == NavFuzzy ? FuzzyPanel :
+                    id == NavShortcuts ? ShortcutsPanel : AboutPanel;
             focusId = id;
             CloseDropdown();
             BuildLayout();
@@ -1505,7 +1604,7 @@ struct SettingsWindow::Impl {
         case DoubleSchemeControl:
         case ConversionControl:
         case CandidateCountControl:
-        case ToggleHotkeyControl:
+        case TraditionalLetterControl:
         case SkinControl:
         case FontNameControl:
         case FontSizeControl:
@@ -1514,6 +1613,12 @@ struct SettingsWindow::Impl {
         case CustomColorControl:
             ChooseAccentColor();
             return;
+        case ChineseEnglishCtrlSpaceControl:
+            return;
+        case ChineseEnglishShiftControl:
+        case ChineseEnglishCtrlControl:
+        case FullWidthHotkeyControl:
+        case TraditionalHotkeyControl:
         case VerticalLayoutControl:
         case ChinesePunctuationControl:
         case MixedChineseEnglishControl:
@@ -1566,7 +1671,7 @@ struct SettingsWindow::Impl {
                             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
                 settings.resetToDefaults();
                 selectedSkin = PinyinSettings::SKIN_COUNT - 1;
-                focusId = NavGeneral + panel;
+                focusId = static_cast<int>(NavForPanel(panel));
                 BuildLayout();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 PersistNow();
@@ -1584,6 +1689,7 @@ struct SettingsWindow::Impl {
         order.push_back(NavGeneral);
         order.push_back(NavAppearance);
         order.push_back(NavFuzzy);
+        order.push_back(NavShortcuts);
         order.push_back(NavAbout);
         for (const auto& control : controls) {
             if (control.kind != UiKind::Nav && control.id != RestoreDefaultsControl &&
