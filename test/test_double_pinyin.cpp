@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -324,6 +325,60 @@ void TestFuzzyVariantRules() {
     Expect(hasVariant("huang", "wang"), "huang/wang fuzzy variant");
 }
 
+// The dictionary and candidate assembler operate on the canonical full-pinyin
+// key. Once a double-pinyin code has been decoded, input mode must not reduce
+// the result set: both modes need the same candidate pool and the same page
+// count for the same logical pinyin.
+void TestCandidatePoolParity() {
+    PinyinSettings settings;
+    settings.candidateCount = 5;
+
+    auto utf8Codepoint = [](unsigned int codepoint) {
+        std::string value;
+        if (codepoint <= 0x7F) {
+            value.push_back(static_cast<char>(codepoint));
+        } else if (codepoint <= 0x7FF) {
+            value.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
+            value.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        } else {
+            value.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
+            value.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+            value.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        }
+        return value;
+    };
+
+    auto makeEngine = [&](PinyinSettings& modeSettings) {
+        auto engine = std::make_unique<PinyinEngine>();
+        engine->setSettings(&modeSettings);
+        for (unsigned int i = 0; i < 80; ++i) {
+            engine->m_userDict["bi"].push_back({utf8Codepoint(0x4E00 + i), 10000 - i});
+        }
+        engine->m_userDictEpoch = 1;
+        engine->session().replaceRawInputForTest("bi", 2);
+        engine->updateCandidates();
+        return engine;
+    };
+
+    PinyinSettings fullSettings = settings;
+    fullSettings.inputMode = InputMode::FullPinyin;
+    PinyinSettings doubleSettings = settings;
+    doubleSettings.inputMode = InputMode::DoublePinyin;
+    auto full = makeEngine(fullSettings);
+    auto doublePinyin = makeEngine(doubleSettings);
+    Expect(full->m_candidates.size() == doublePinyin->m_candidates.size(),
+           "full and double pinyin use the same candidate pool size");
+    Expect(full->m_candidates.size() >= 20,
+           "candidate pool is large enough to span several pages");
+    Expect(!full->m_candidates.empty() && !doublePinyin->m_candidates.empty(),
+           "candidate pool parity does not become empty");
+    if (!doublePinyin->m_candidates.empty()) {
+        const bool firstHasRawSpan = doublePinyin->m_candidates.front().consumed_raw.valid;
+        Expect(firstHasRawSpan,
+               "double-pinyin dedupe keeps a candidate with a usable raw span");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -337,6 +392,7 @@ int main() {
     TestStrictDecoding();
     TestDisplayBufferMatchesInputMode();
     TestFuzzyVariantRules();
+    TestCandidatePoolParity();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test(s) failed\n";

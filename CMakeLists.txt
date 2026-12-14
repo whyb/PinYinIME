@@ -742,15 +742,15 @@ set_target_properties(test_dict_client_nonblocking PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
-# Real dictionary integration for prefix candidates and xian/xi+an spans
-add_executable(test_prefix_candidates_dict
-    test/test_prefix_candidates_dict.cpp
+# Unified candidate policy: generation, ranking, quota, incremental stability
+# and real-dictionary integration intentionally live in one executable.
+add_executable(test_candidate_policy
+    test/test_candidate_policy.cpp
     dll/input_session.cpp
     dll/syllable_graph.cpp
     dll/lattice_decoder.cpp
     dll/incremental_decoder.cpp
     dll/candidate_assembler.cpp
-    dll/composition_controller.cpp
     dll/context_model.cpp
     dll/input_session.h
     dll/candidate_meta.h
@@ -758,33 +758,79 @@ add_executable(test_prefix_candidates_dict
     dll/lattice_decoder.h
     dll/incremental_decoder.h
     dll/candidate_assembler.h
-    dll/composition_controller.h
     dll/context_model.h
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
     shared/pinyin_syllables.h
     shared/dict_binary.h
 )
 
-target_include_directories(test_prefix_candidates_dict PRIVATE
+target_include_directories(test_candidate_policy PRIVATE
     ${CMAKE_SOURCE_DIR}/test
     ${CMAKE_SOURCE_DIR}/dll
     ${CMAKE_SOURCE_DIR}/shared
     ${CMAKE_SOURCE_DIR}
 )
 
-target_link_libraries(test_prefix_candidates_dict PRIVATE kernel32)
+target_link_libraries(test_candidate_policy PRIVATE kernel32)
 
-set_target_properties(test_prefix_candidates_dict PROPERTIES
+set_target_properties(test_candidate_policy PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
-add_dependencies(test_prefix_candidates_dict PinyinIMEDictService)
-add_custom_command(TARGET test_prefix_candidates_dict POST_BUILD
+add_dependencies(test_candidate_policy PinyinIMEDictService)
+add_custom_command(TARGET test_candidate_policy POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "$<TARGET_FILE_DIR:PinyinIMEDictService>/dict.bin"
-        "$<TARGET_FILE_DIR:test_prefix_candidates_dict>/dict.bin"
-    COMMENT "Copying dict.bin for prefix candidate test..."
+        "$<TARGET_FILE_DIR:test_candidate_policy>/dict.bin"
+    COMMENT "Copying dict.bin for candidate policy test..."
+)
+
+# Real-dictionary partial/full commit and pending-suffix integration.
+add_executable(test_composition_dict
+    test/test_composition_dict.cpp
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/input_session.h
+    dll/candidate_meta.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
+    shared/pinyin_syllables.h
+    shared/dict_binary.h
+)
+
+target_include_directories(test_composition_dict PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_composition_dict PRIVATE kernel32)
+
+set_target_properties(test_composition_dict PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_dependencies(test_composition_dict PinyinIMEDictService)
+add_custom_command(TARGET test_composition_dict POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE_DIR:PinyinIMEDictService>/dict.bin"
+        "$<TARGET_FILE_DIR:test_composition_dict>/dict.bin"
+    COMMENT "Copying dict.bin for composition integration test..."
 )
 
 # Double-pinyin decoder + dictionary integration test
@@ -863,35 +909,7 @@ set_target_properties(test_mixed_perf PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
-# Incremental partial-tail candidate stability regression
-add_executable(test_candidate_stability
-    test/test_candidate_stability.cpp
-    shared/dict_binary.h
-)
-
-target_include_directories(test_candidate_stability PRIVATE
-    ${CMAKE_SOURCE_DIR}/test
-    ${CMAKE_SOURCE_DIR}/shared
-    ${CMAKE_SOURCE_DIR}
-)
-
-target_link_libraries(test_candidate_stability PRIVATE kernel32)
-
-set_target_properties(test_candidate_stability PROPERTIES
-    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
-)
-
-add_dependencies(test_candidate_stability PinyinIMEDictService)
-add_custom_command(TARGET test_candidate_stability POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "$<TARGET_FILE_DIR:PinyinIMEDictService>/dict.bin"
-        "$<TARGET_FILE_DIR:test_candidate_stability>/dict.bin"
-    COMMENT "Copying dict.bin for partial-tail stability test..."
-)
-
-# User dictionary normalization, ranking, and deferred persistence test
+# User dictionary normalization, learning, persistence and partial-commit test
 add_executable(test_user_dict
     test/test_user_dict.cpp
     dll/input_session.cpp

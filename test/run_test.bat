@@ -17,7 +17,7 @@ timeout /T 1 /NOBREAK >nul
 
 :: Step 1: Build
 echo [1/4] Building test targets...
-cmake --build %~dp0..\build --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_compose --target test_mixed_perf
+cmake --build %~dp0..\build --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_compose --target test_mixed_perf --target test_candidate_policy --target test_composition_dict --target test_dictionary_compile_policy
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Build failed!
     exit /b 1
@@ -46,13 +46,20 @@ if %ERRORLEVEL% NEQ 0 echo   [WARN] test_compose baseline has known long-sentenc
 if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 echo.
 
-:: Step 4: Run quick dict verification
-echo [4/4] Quick dict verification (test_partial)...
+:: Step 4: Run candidate policy and quick dict verification
+echo [4/4] Candidate policy and quick dict verification...
+"%TEST_DIR%\test_candidate_policy.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_composition_dict.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_dictionary_compile_policy.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 "%TEST_DIR%\test_partial.exe" nihao >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
     echo   ✅ dict lookup OK
 ) else (
     echo   ❌ dict lookup FAILED
+    set TEST_RESULT=1
 )
 
 :: Cleanup

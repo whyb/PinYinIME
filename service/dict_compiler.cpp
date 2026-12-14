@@ -7,6 +7,7 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <cctype>
 
@@ -205,19 +206,91 @@ static bool writeDictionary(const std::string& output,
     return true;
 }
 
-std::string generatePinyin(const std::string& word, const CharPinyinMap& charMap) {
-    auto chars = utf8SplitChars(word); if (chars.empty()) return "";
-    std::string result;
-    for (auto& ch : chars) {
-        auto it = charMap.find(ch);
-        if (it == charMap.end() || it->second.empty()) {
-            if ((unsigned char)ch[0] < 128) { if (!result.empty()) result += ' '; result += ch; continue; }
-            return "";
+// rime-ice's tencent.dict.yaml omits readings and relies on the character table
+// for automatic pinyin. Its header documents the rule we mirror here: readings
+// below a 5:100 weight ratio are ignored, while all plausible readings at or
+// above that ratio participate. Keeping only the most frequent reading made
+// valid words disappear under another accepted pronunciation (for example,
+// "碧血剑" was compiled only as bixiejian, never bixuejian).
+static constexpr int kAutoPinyinWeightPercent = 5;
+static constexpr std::size_t kMaxAutoPinyinVariants = 16;
+
+struct AutoPinyinVariant {
+    std::string pinyin;
+    double score = 0.0;
+};
+
+static std::vector<std::pair<std::string, int>> plausibleReadings(
+    const std::vector<std::pair<std::string, int>>& readings) {
+    std::unordered_map<std::string, int> bestByPinyin;
+    int maxWeight = 0;
+    for (const auto& reading : readings) {
+        if (reading.first.empty()) continue;
+        auto inserted = bestByPinyin.emplace(reading.first, reading.second);
+        if (!inserted.second && reading.second > inserted.first->second) {
+            inserted.first->second = reading.second;
         }
-        std::string bestPy; int bestFreq = -1;
-        for (auto& p : it->second) if (p.second > bestFreq) { bestFreq = p.second; bestPy = p.first; }
-        if (!result.empty()) result += ' '; result += bestPy;
+        maxWeight = (std::max)(maxWeight, inserted.first->second);
     }
+    if (maxWeight <= 0) return {};
+
+    const int threshold = (std::max)(
+        1, (maxWeight * kAutoPinyinWeightPercent + 99) / 100);
+    std::vector<std::pair<std::string, int>> result;
+    result.reserve(bestByPinyin.size());
+    for (const auto& entry : bestByPinyin) {
+        if (entry.second >= threshold) result.push_back(entry);
+    }
+    std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
+        if (left.second != right.second) return left.second > right.second;
+        return left.first < right.first;
+    });
+    return result;
+}
+
+// Beam generation keeps automatic readings bounded for long cells while still
+// preserving every high-probability pronunciation combination. A full
+// Cartesian product would explode for 16-character phrases.
+std::vector<std::string> generatePinyinVariants(
+    const std::string& word, const CharPinyinMap& charMap) {
+    const auto chars = utf8SplitChars(word);
+    if (chars.empty()) return {};
+
+    std::vector<AutoPinyinVariant> beam(1);
+    for (const auto& ch : chars) {
+        std::vector<std::pair<std::string, int>> readings;
+        auto it = charMap.find(ch);
+        if (it != charMap.end()) readings = plausibleReadings(it->second);
+        if (readings.empty()) {
+            if ((unsigned char)ch[0] >= 128) return {};
+            readings.push_back({ch, 0});
+        }
+
+        std::vector<AutoPinyinVariant> next;
+        next.reserve(beam.size() * readings.size());
+        for (const auto& prefix : beam) {
+            for (const auto& reading : readings) {
+                AutoPinyinVariant variant = prefix;
+                if (!variant.pinyin.empty()) variant.pinyin += ' ';
+                variant.pinyin += reading.first;
+                variant.score += std::log1p(static_cast<double>(reading.second));
+                next.push_back(std::move(variant));
+            }
+        }
+        std::sort(next.begin(), next.end(), [](const auto& left, const auto& right) {
+            if (left.score != right.score) return left.score > right.score;
+            return left.pinyin < right.pinyin;
+        });
+        next.erase(std::unique(next.begin(), next.end(), [](const auto& left, const auto& right) {
+            return left.pinyin == right.pinyin;
+        }), next.end());
+        if (next.size() > kMaxAutoPinyinVariants) next.resize(kMaxAutoPinyinVariants);
+        beam = std::move(next);
+    }
+
+    std::vector<std::string> result;
+    result.reserve(beam.size());
+    for (auto& variant : beam) result.push_back(std::move(variant.pinyin));
     return result;
 }
 
@@ -239,21 +312,34 @@ int loadRimeFile(const std::string& fp, bool addAbbrev, bool buildCharMap,
         int cc = utf8CharCount(w);
         if (cc > g_maxChars) continue;
         if (cc >= 4 && fr < g_phraseMinFreq) continue;
-        if (ps.empty()) { ps = generatePinyin(w, cm); if (ps.empty()) continue; }
-        std::string pc; for (char ch : ps) if (ch != ' ' && ch != '\'') pc += ch;
-        if (pc.empty()) continue;
-        bool v = true; for (char ch : pc) if (ch < 'a' || ch > 'z') { v = false; break; }
-        if (!v) continue;
-        out.push_back({pc, w, fr}); cnt++;
-        if (addAbbrev && cc >= 2) {
-            std::string ab; bool sos = true;
-            for (char ch : ps) { if (ch == ' ') sos = true; else if (sos) { ab += ch; sos = false; } }
-            if (!ab.empty() && ab != pc && ab.size() >= 2) {
-                bool av = true; for (char ch : ab) if (ch < 'a' || ch > 'z') { av = false; break; }
-                if (av) { out.push_back({ab, w, (fr > 200 ? fr - 200 : 1)}); cnt++; }
+        std::vector<std::string> pinyins;
+        if (ps.empty()) pinyins = generatePinyinVariants(w, cm);
+        else pinyins.push_back(std::move(ps));
+        for (const std::string& variant : pinyins) {
+            std::string pc;
+            for (char ch : variant) if (ch != ' ' && ch != '\'') pc += ch;
+            if (pc.empty()) continue;
+            bool valid = true;
+            for (char ch : pc) if (ch < 'a' || ch > 'z') { valid = false; break; }
+            if (!valid) continue;
+            out.push_back({pc, w, fr}); cnt++;
+            if (addAbbrev && cc >= 2) {
+                std::string ab; bool startOfSyllable = true;
+                for (char ch : variant) {
+                    if (ch == ' ') startOfSyllable = true;
+                    else if (startOfSyllable) { ab += ch; startOfSyllable = false; }
+                }
+                if (!ab.empty() && ab != pc && ab.size() >= 2) {
+                    bool abbrevValid = true;
+                    for (char ch : ab) if (ch < 'a' || ch > 'z') { abbrevValid = false; break; }
+                    if (abbrevValid) {
+                        out.push_back({ab, w, (fr > 200 ? fr - 200 : 1)});
+                        cnt++;
+                    }
+                }
             }
+            if (buildCharMap && cc == 1) cm[w].push_back({pc, fr});
         }
-        if (buildCharMap && cc == 1) cm[w].push_back({pc, fr});
     }
     return cnt;
 }

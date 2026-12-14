@@ -35,10 +35,6 @@ bool Contains(const std::vector<CandidateMeta>& candidates, const std::string& t
               CandidateType type) {
     return Find(candidates, text, type) != nullptr;
 }
-bool StartsWith(const std::string& value, const std::string& prefix) {
-    return value.size() >= prefix.size() &&
-           value.compare(0, prefix.size(), prefix) == 0;
-}
 std::vector<std::string> TextList(const std::vector<CandidateMeta>& candidates) {
     std::vector<std::string> result;
     for (const auto& candidate : candidates) result.push_back(candidate.text);
@@ -259,106 +255,6 @@ void TestConfiguredBeamWidthsKeepLongWord() {
     }
 }
 
-void TestIncompleteTailKeepsExactWordPrefix() {
-    Dictionary dict;
-    Add(dict, "yin", "因", 900000);
-    Add(dict, "yong", "用", 800000);
-    Add(dict, "de", "的", 1000000);
-    Add(dict, "da", "大", 700000);
-    Add(dict, "yinyong", "引用", 500000);
-    Add(dict, "yinyongde", "引用的", 100000);
-    Add(dict, "daima", "代码", 400000);
-
-    IncrementalDecoder decoder;
-    std::vector<std::string> yinyongdeCandidates;
-    for (const std::string& key : {
-             std::string("yinyong"),
-             std::string("yinyongd"),
-             std::string("yinyongde"),
-             std::string("yinyongded"),
-             std::string("yinyongdeda"),
-             std::string("yinyongdedai"),
-             std::string("yinyongdedaim"),
-             std::string("yinyongdedaima")}) {
-        const auto lattice = Decode(decoder, dict, key);
-        const auto candidates = CandidateAssembler::Assemble(
-            lattice, {}, 24, 16, 48);
-        IncrementalDecoder coldDecoder;
-        const auto coldCandidates = CandidateAssembler::Assemble(
-            Decode(coldDecoder, dict, key), {}, 24, 16, 48);
-        Expect(TextList(candidates) == TextList(coldCandidates),
-               "incremental incomplete-tail result matches cold decode");
-        Expect(!candidates.empty(), "incomplete-tail sequence has candidates");
-        if (!candidates.empty()) {
-            if (candidates.front().text.rfind("引用", 0) != 0) {
-                std::fprintf(stderr, "  key=%s first=%s tokens=%d\n",
-                             key.c_str(), candidates.front().text.c_str(),
-                             candidates.front().score.token_count);
-                for (const auto& prefix : lattice.prefixes) {
-                    std::fprintf(stderr, "    prefix=%s end=%zu tokens=%d score=%.2f\n",
-                                 prefix.text.c_str(),
-                                 prefix.consumed_syllable.end,
-                                 prefix.score.token_count,
-                                 prefix.score.total_score);
-                }
-            }
-            Expect(candidates.front().text.rfind("引用", 0) == 0,
-                   "incomplete-tail sequence keeps the exact-word prefix");
-            Expect(candidates.front().text.rfind("因用", 0) != 0,
-                   "incomplete-tail sequence rejects character concatenation");
-        }
-        if (key == "yinyongde") yinyongdeCandidates = TextList(candidates);
-    }
-
-    const auto restored = CandidateAssembler::Assemble(
-        Decode(decoder, dict, "yinyongde"), {}, 24, 16, 48);
-    Expect(TextList(restored) == yinyongdeCandidates,
-           "backspace restore keeps the exact-word candidate order");
-}
-
-void TestAmbiguousTailKeepsDeeperWordPath() {
-    Dictionary dict;
-    Add(dict, "wo", "我", 1000000);
-    Add(dict, "wei", "为", 800000);
-    Add(dict, "le", "了", 900000);
-    Add(dict, "weile", "为了", 50000);
-
-    IncrementalDecoder decoder;
-    for (const std::string& key : {
-             std::string("wowei"),
-             std::string("woweil"),
-             std::string("woweile"),
-             std::string("woweilen")}) {
-        const auto candidates = CandidateAssembler::Assemble(
-            Decode(decoder, dict, key), {}, 24, 16, 48);
-        Expect(!candidates.empty(), "ambiguous tail keeps candidates");
-        if (key == "woweilen") {
-            Expect(!candidates.empty() &&
-                   StartsWith(candidates.front().text, "我为了"),
-                   "ambiguous len path retains the deeper 我为了 prefix");
-        }
-    }
-}
-
-void TestComposedCompletionLeadsShortPrefix() {
-    Dictionary dict;
-    Add(dict, "wo", "我", 1000000);
-    Add(dict, "wei", "为", 800000);
-    Add(dict, "le", "了", 900000);
-    Add(dict, "weile", "为了", 50000);
-
-    IncrementalDecoder decoder;
-    const std::string key = "woweil";
-    LatticeResult lattice = Decode(decoder, dict, key);
-    lattice.full_sentence.push_back(
-        CandidateAssembler::MakeComposedCompletion(
-            "我为来", 0, key.size(), 4));
-    const auto candidates = CandidateAssembler::Assemble(
-        std::move(lattice), {}, 24, 16, 48);
-    Expect(!candidates.empty() && candidates.front().text == "我为来",
-           "tail completion ranks ahead of the shorter stable prefix");
-}
-
 } // namespace
 int main() {
     TestLongWordIsRecalledAcrossIncrementalBoundary();
@@ -370,9 +266,6 @@ int main() {
     TestLongWordVariantsAcrossReplayWindow();
     TestExplicitBoundaryConstrainsLongWordEdges();
     TestConfiguredBeamWidthsKeepLongWord();
-    TestIncompleteTailKeepsExactWordPrefix();
-    TestAmbiguousTailKeepsDeeperWordPath();
-    TestComposedCompletionLeadsShortPrefix();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d incremental decoder test(s) failed\n", g_failures);
         return 1;

@@ -9,6 +9,47 @@
 
 namespace {
 
+bool BetterDisplayCandidate(const CandidateMeta& candidate,
+                            const CandidateMeta& current) {
+    if (candidate.score.token_count != current.score.token_count) {
+        return candidate.score.token_count < current.score.token_count;
+    }
+    // The same visible word can be emitted once by the lattice decoder and once
+    // by the direct dictionary-key completion. Double-pinyin deliberately
+    // disables raw span alignment for decoder-produced candidates, while the
+    // completion copy carries the full raw span. Prefer the copy that can
+    // actually drive a partial commit before comparing scores; otherwise both
+    // copies consume the pre-quota list and the visible result count is halved.
+    if (candidate.consumed_raw.valid != current.consumed_raw.valid) {
+        return candidate.consumed_raw.valid;
+    }
+    if (candidate.score.continuation_exact != current.score.continuation_exact) {
+        return candidate.score.continuation_exact;
+    }
+    if (candidate.score.total_score != current.score.total_score) {
+        return candidate.score.total_score > current.score.total_score;
+    }
+    if (candidate.score.user_frequency != current.score.user_frequency) {
+        return candidate.score.user_frequency > current.score.user_frequency;
+    }
+    if (candidate.consumed_raw.end != current.consumed_raw.end) {
+        return candidate.consumed_raw.end > current.consumed_raw.end;
+    }
+    if (candidate.consumed_syllable.end != current.consumed_syllable.end) {
+        return candidate.consumed_syllable.end > current.consumed_syllable.end;
+    }
+    return candidate.stable_id < current.stable_id;
+}
+
+void AddBestByText(
+    std::unordered_map<std::string, CandidateMeta>& target,
+    CandidateMeta candidate) {
+    auto it = target.find(candidate.text);
+    if (it == target.end() || BetterDisplayCandidate(candidate, it->second)) {
+        target[candidate.text] = std::move(candidate);
+    }
+}
+
 std::string CandidateKey(const CandidateMeta& candidate) {
     return std::to_string(static_cast<int>(candidate.type)) + "|" +
            std::to_string(candidate.consumed_raw.begin) + "|" +
@@ -18,7 +59,10 @@ std::string CandidateKey(const CandidateMeta& candidate) {
            candidate.text;
 }
 
-void AddBest(
+// Prefix spans are commit boundaries, not just display metadata. Keep them in
+// the dedupe key so two identical-looking prefixes from different boundaries
+// cannot collapse into the wrong partial-commit span.
+void AddBestBySpan(
     std::unordered_map<std::string, CandidateMeta>& target,
     CandidateMeta candidate) {
     const std::string key = CandidateKey(candidate);
@@ -150,7 +194,7 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
     std::size_t max_total) {
     std::unordered_map<std::string, CandidateMeta> full;
     for (CandidateMeta& candidate : lattice.full_sentence) {
-        AddBest(full, std::move(candidate));
+        AddBestByText(full, std::move(candidate));
     }
     std::vector<CandidateMeta> full_list = Materialize(full);
 
@@ -241,7 +285,7 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
         if (candidate.consumed_syllable.end >= full_syllable_limit) {
             continue;
         }
-        AddBest(prefixes, std::move(candidate));
+        AddBestBySpan(prefixes, std::move(candidate));
     }
     std::vector<CandidateMeta> prefix_list = Materialize(prefixes);
     std::sort(prefix_list.begin(), prefix_list.end(),

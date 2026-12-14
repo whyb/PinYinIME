@@ -90,15 +90,45 @@ int main() {
     if (!CreateDirectoryW(inputDir.c_str(), nullptr) &&
         GetLastError() != ERROR_ALREADY_EXISTS) return 1;
 
-    const std::string yaml =
+    const std::string baseYaml =
         "---\n"
         "name: base\n"
         "version: test\n"
         "sort: by_weight\n"
         "...\n"
         "\u55a7\u5bbe\u593a\u4e3b\txuan bin duo zhu\t7480\n";
-    if (!WriteUtf8(inputDir + L"\\base.dict.yaml", yaml)) {
+    if (!WriteUtf8(inputDir + L"\\base.dict.yaml", baseYaml)) {
         return Fail("write temporary base.dict.yaml") ? 0 : 1;
+    }
+
+    // tencent.dict.yaml deliberately stores only word+weight and relies on the
+    // character table for pinyin. 血 has two equally weighted readings in
+    // rime-ice (xie and xue), so the compiler must generate both phrase keys.
+    // The old single-reading path emitted only bixiejian and made the valid
+    // bixuejian input return zero candidates.
+    const std::string characterYaml =
+        "---\n"
+        "name: 8105\n"
+        "version: test\n"
+        "sort: by_weight\n"
+        "...\n"
+        "\u78a7\tbi\t1000\n"
+        "\u8840\txie\t1000\n"
+        "\u8840\txue\t1000\n"
+        "\u5251\tjian\t1000\n";
+    if (!WriteUtf8(inputDir + L"\\8105.dict.yaml", characterYaml)) {
+        return Fail("write temporary 8105.dict.yaml") ? 0 : 1;
+    }
+
+    const std::string tencentYaml =
+        "---\n"
+        "name: tencent\n"
+        "version: test\n"
+        "sort: by_weight\n"
+        "...\n"
+        "\u78a7\u8840\u5251\t100\n";
+    if (!WriteUtf8(inputDir + L"\\tencent.dict.yaml", tencentYaml)) {
+        return Fail("write temporary tencent.dict.yaml") ? 0 : 1;
     }
 
     const std::wstring compiler = ExecutableDirectory() + L"dict_compiler.exe";
@@ -120,17 +150,29 @@ int main() {
 
     BinaryDictReader reader;
     const bool attached = reader.attach(view);
-    const bool found = attached && HasExactWord(
+    const bool foundPhrase = attached && HasExactWord(
         reader, "xuanbinduozhu", "\u55a7\u5bbe\u593a\u4e3b");
+    const bool foundBixuejian = attached && HasExactWord(
+        reader, "bixuejian", "\u78a7\u8840\u5251");
+    const bool foundBixiejian = attached && HasExactWord(
+        reader, "bixiejian", "\u78a7\u8840\u5251");
     UnmapViewOfFile(view);
 
     DeleteFileW(output.c_str());
     DeleteFileW((inputDir + L"\\base.dict.yaml").c_str());
+    DeleteFileW((inputDir + L"\\8105.dict.yaml").c_str());
+    DeleteFileW((inputDir + L"\\tencent.dict.yaml").c_str());
     RemoveDirectoryW(inputDir.c_str());
     RemoveDirectoryW(root.c_str());
 
     if (!attached) return Fail("attach compiled dict.bin") ? 0 : 1;
-    if (!found) return Fail("compiler dropped four-character phrase") ? 0 : 1;
+    if (!foundPhrase) return Fail("compiler dropped four-character phrase") ? 0 : 1;
+    if (!foundBixuejian) {
+        return Fail("compiler dropped the xue reading of polyphonic tencent word") ? 0 : 1;
+    }
+    if (!foundBixiejian) {
+        return Fail("compiler dropped the xie reading of polyphonic tencent word") ? 0 : 1;
+    }
     std::printf("Dictionary compile policy test passed\n");
     return 0;
 }
