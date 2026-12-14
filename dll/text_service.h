@@ -79,7 +79,9 @@ public:
     }
     STDMETHODIMP GetAttributeInfo(TF_DISPLAYATTRIBUTE* pAttr) override {
         if (!pAttr) return E_POINTER;
-        COLORREF inputC = m_pSettings ? m_pSettings->inputColor : RGB(0x32, 0x64, 0x32);
+        const COLORREF inputC = m_pSettings
+            ? pinyin_theme::ResolveCandidatePalette(*m_pSettings).accent
+            : RGB(0x32, 0x64, 0x32);
         pAttr->crText.type = TF_CT_COLORREF;
         pAttr->crText.cr = inputC;
         pAttr->crBk.type = TF_CT_NONE;

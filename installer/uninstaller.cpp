@@ -9,6 +9,8 @@
 #include "installer_common.h"
 #include "installer_resources.h"
 #include "installer_theme.h"
+#include "../shared/pinyin_settings.h"
+#include "../shared/theme_utils.h"
 #include "../shared/runtime_paths.h"
 #include "../exe/registration.h"
 #include "../exe/service_manager.h"
@@ -725,6 +727,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
         CoUninitialize();
         return 1;
     }
+
+    PinyinSettings appearanceSettings;
+    const std::string settingsPath =
+        pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
+    if (!appearanceSettings.loadFromFile(settingsPath)) {
+        pinyin_theme::ApplyFirstInstallAppearance(appearanceSettings);
+    }
+#ifdef PINYINIME_UI_PREVIEW
+    if (commandLine && wcsstr(commandLine, L"--ui-preview-dark")) {
+        appearanceSettings.followSystemTheme = false;
+        appearanceSettings.applySkin(3);
+    } else if (commandLine && wcsstr(commandLine, L"--ui-preview-light")) {
+        appearanceSettings.followSystemTheme = false;
+        appearanceSettings.applySkin(8);
+    }
+#endif
+    installer_theme::SetPalette(pinyin_theme::ResolveUiPalette(appearanceSettings));
 
     if (silent) {
         std::wstring location = ReadRegistryString(HKEY_LOCAL_MACHINE,

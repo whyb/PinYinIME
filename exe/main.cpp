@@ -10,6 +10,7 @@
 #include <shellapi.h>
 #include <string>
 #include "../shared/pinyin_settings.h"
+#include "../shared/theme_utils.h"
 #include "../shared/utf_utils.h"
 #include "../shared/ime_ipc.h"
 #include "../shared/dpi_helper.h"
@@ -95,6 +96,8 @@ PinyinSettings g_settings;
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     bool trayOnly = false;
     bool feedback = false;
+    bool previewDark = false;
+    bool previewLight = false;
     {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(lpCmdLine, &argc);
@@ -107,6 +110,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
             for (int i = 0; i < argc; ++i) {
                 if (_wcsicmp(argv[i], L"--tray") == 0) trayOnly = true;
                 if (_wcsicmp(argv[i], L"--feedback") == 0) feedback = true;
+                if (_wcsicmp(argv[i], L"--ui-preview-dark") == 0) previewDark = true;
+                if (_wcsicmp(argv[i], L"--ui-preview-light") == 0) previewLight = true;
             }
             LocalFree(argv);
         }
@@ -152,7 +157,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     pinyin_paths::EnsurePinyinDataDirectoriesW();
     const std::string configPath =
         pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
-    g_settings.loadFromFile(configPath);
+    if (!g_settings.loadFromFile(configPath)) {
+        pinyin_theme::ApplyFirstInstallAppearance(g_settings);
+    }
+    if (previewDark) {
+        g_settings.followSystemTheme = false;
+        g_settings.applySkin(3);
+    } else if (previewLight) {
+        g_settings.followSystemTheme = false;
+        g_settings.applySkin(8);
+    }
 
     g_uMsgOpenSettings = RegisterWindowMessageW(PinyinIME_MSG_OPEN_SETTINGS);
     g_uMsgOpenFeedback = RegisterWindowMessageW(PinyinIME_MSG_OPEN_FEEDBACK);

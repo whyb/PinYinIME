@@ -13,6 +13,7 @@
 #include <vector>
 #include <cstring>
 #include "../shared/pinyin_settings.h"
+#include "../shared/theme_utils.h"
 #include "../shared/dpi_helper.h"
 #include "../shared/candidate_renderer.h"
 #include "candidate_meta.h"
@@ -54,6 +55,7 @@ public:
     RECT m_workArea = {};
     float m_dpiScale = 1.0f;
     PinyinSettings* m_pSettings = nullptr;
+    PinyinSettings m_resolvedSettings;
     CandidateRenderOptions m_renderOptions;
     CandidateRenderLayout m_renderLayout;
     // TSF 标准: 在 edit session 内通过 ITfContextView::GetTextExt 拿到准确坐标,
@@ -65,11 +67,11 @@ public:
     POINT m_preCompCaretPos = {0, 0};
     bool m_hasPreCompCaretPos = false;
 
-    COLORREF getBgColor()     { return m_pSettings ? m_pSettings->bgColor     : RGB(0xF0,0xF5,0xF0); }
-    COLORREF getBorderColor() { return m_pSettings ? m_pSettings->borderColor : RGB(0x96,0xC6,0x96); }
-    COLORREF getTextColor()   { return m_pSettings ? m_pSettings->textColor   : RGB(0x28,0x3D,0x28); }
-    COLORREF getIndexColor()  { return m_pSettings ? m_pSettings->indexColor  : RGB(0x3C,0x81,0x3C); }
-    COLORREF getInputColor()  { return m_pSettings ? m_pSettings->inputColor  : RGB(0x32,0x64,0x32); }
+    COLORREF getBgColor()     { return m_resolvedSettings.bgColor; }
+    COLORREF getBorderColor() { return m_resolvedSettings.borderColor; }
+    COLORREF getTextColor()   { return m_resolvedSettings.textColor; }
+    COLORREF getIndexColor()  { return m_resolvedSettings.indexColor; }
+    COLORREF getInputColor()  { return m_resolvedSettings.inputColor; }
 
     void create(HINSTANCE hInst) {
         // 获取主显示器 DPI 缩放比例
@@ -348,7 +350,10 @@ public:
     CandidateRenderOptions makeRenderOptions(
         const std::vector<CandidateMeta>& candidates) {
         CandidateRenderOptions options;
-        options.settings = m_pSettings;
+        if (m_pSettings) {
+            m_resolvedSettings = pinyin_theme::ResolveCandidateSettings(*m_pSettings);
+            options.settings = &m_resolvedSettings;
+        }
         options.dpi = static_cast<UINT>(m_dpiScale * 96.0f + 0.5f);
         options.selectedIndex = m_selectedIndex;
         options.includeComposition = false;

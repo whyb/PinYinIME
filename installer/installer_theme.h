@@ -7,29 +7,17 @@
 #include <windowsx.h>
 #include <gdiplus.h>
 #include "installer_resources.h"
+#include "theme_utils.h"
 #include <algorithm>
 #include <string>
 
 namespace installer_theme {
 
-struct Palette {
-    COLORREF window = RGB(244, 247, 243);
-    COLORREF title = RGB(251, 252, 250);
-    COLORREF card = RGB(255, 255, 255);
-    COLORREF group = RGB(249, 251, 248);
-    COLORREF border = RGB(224, 232, 223);
-    COLORREF borderStrong = RGB(207, 220, 206);
-    COLORREF text = RGB(35, 52, 39);
-    COLORREF muted = RGB(104, 120, 106);
-    COLORREF accent = RGB(45, 105, 67);
-    COLORREF accentHover = RGB(36, 91, 57);
-    COLORREF accentSoft = RGB(228, 241, 231);
-    COLORREF danger = RGB(177, 57, 57);
-    COLORREF dangerSoft = RGB(253, 237, 237);
-    COLORREF success = RGB(47, 132, 78);
-};
+using Palette = pinyin_theme::UiPalette;
 
 inline Palette& Colors() { static Palette value; return value; }
+
+inline void SetPalette(const Palette& palette) { Colors() = palette; }
 
 inline UINT Dpi(HWND hwnd) {
     HDC dc = GetDC(hwnd);
@@ -39,7 +27,7 @@ inline UINT Dpi(HWND hwnd) {
 }
 
 inline int Scale(HWND hwnd, int value) {
-    return std::max(1, MulDiv(value, static_cast<int>(Dpi(hwnd)), 96));
+    return pinyin_ui::ScalePx(value, Dpi(hwnd));
 }
 
 inline RECT DluRect(HWND hwnd, int left, int top, int right, int bottom) {
@@ -48,67 +36,30 @@ inline RECT DluRect(HWND hwnd, int left, int top, int right, int bottom) {
     return rect;
 }
 
-inline Gdiplus::Color ToColor(COLORREF color, BYTE alpha = 255) {
-    return Gdiplus::Color(alpha, GetRValue(color), GetGValue(color), GetBValue(color));
-}
-
-inline COLORREF MixColor(COLORREF a, COLORREF b, int percentB) {
-    percentB = std::clamp(percentB, 0, 100);
-    const int percentA = 100 - percentB;
-    return RGB((GetRValue(a) * percentA + GetRValue(b) * percentB) / 100,
-               (GetGValue(a) * percentA + GetGValue(b) * percentB) / 100,
-               (GetBValue(a) * percentA + GetBValue(b) * percentB) / 100);
-}
+using pinyin_ui::FillRectColor;
+using pinyin_ui::MixColor;
+using pinyin_ui::ToColor;
 
 inline void AddRoundRect(Gdiplus::GraphicsPath& path, const RECT& rect, int radius) {
-    const int width = rect.right - rect.left;
-    const int height = rect.bottom - rect.top;
-    if (width <= 0 || height <= 0) return;
-    path.Reset();
-    path.StartFigure();
-    if (radius <= 0) {
-        path.AddRectangle(Gdiplus::Rect(rect.left, rect.top, width, height));
-        path.CloseFigure();
-        return;
-    }
-    const int diameter = std::max(2, std::min({radius * 2, width, height}));
-    path.AddArc(rect.left, rect.top, diameter, diameter, 180.0f, 90.0f);
-    path.AddArc(rect.right - diameter, rect.top, diameter, diameter, 270.0f, 90.0f);
-    path.AddArc(rect.right - diameter, rect.bottom - diameter, diameter, diameter, 0.0f, 90.0f);
-    path.AddArc(rect.left, rect.bottom - diameter, diameter, diameter, 90.0f, 90.0f);
-    path.CloseFigure();
+    pinyin_ui::AddRoundedRect(path, rect, radius);
 }
 
 inline void FillRoundRect(HDC dc, const RECT& rect, int radius, COLORREF color,
                           BYTE alpha = 255) {
     Gdiplus::Graphics graphics(dc);
     graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    Gdiplus::GraphicsPath path;
-    AddRoundRect(path, rect, radius);
-    Gdiplus::SolidBrush brush(ToColor(color, alpha));
-    graphics.FillPath(&brush, &path);
+    pinyin_ui::FillRoundedRect(graphics, rect, radius, color, alpha);
 }
 
 inline void StrokeRoundRect(HDC dc, const RECT& rect, int radius, COLORREF color,
                             int width = 1, BYTE alpha = 255) {
     Gdiplus::Graphics graphics(dc);
     graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    Gdiplus::GraphicsPath path;
-    AddRoundRect(path, rect, radius);
-    Gdiplus::Pen pen(ToColor(color, alpha), static_cast<Gdiplus::REAL>(std::max(1, width)));
-    graphics.DrawPath(&pen, &path);
-}
-
-inline void FillRectColor(HDC dc, const RECT& rect, COLORREF color) {
-    HBRUSH brush = CreateSolidBrush(color);
-    FillRect(dc, &rect, brush);
-    DeleteObject(brush);
+    pinyin_ui::StrokeRoundedRect(graphics, rect, radius, color, width, alpha);
 }
 
 inline HFONT CreateUiFont(HWND hwnd, int logicalPx, int weight) {
-    return CreateFontW(-Scale(hwnd, logicalPx), 0, 0, 0, weight, FALSE, FALSE, FALSE,
-                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    return pinyin_ui::CreateUiFont(logicalPx, weight, Dpi(hwnd));
 }
 
 struct FontSet {
@@ -128,11 +79,7 @@ inline void SetChildFont(HWND child, HFONT font) {
 
 inline void DrawTextLine(HDC dc, const std::wstring& text, RECT rect, HFONT font,
                          COLORREF color, UINT flags) {
-    HGDIOBJ oldFont = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, color);
-    DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rect, flags);
-    SelectObject(dc, oldFont);
+    pinyin_ui::DrawTextLine(dc, text, rect, font, color, flags);
 }
 
 inline HBRUSH WindowBrush() {
@@ -345,7 +292,7 @@ inline void DrawOwnerButtonContent(const DRAWITEMSTRUCT& item, HDC dc) {
     if (close) {
         if (hot || pressed) {
             FillRoundRect(dc, item.rcItem, Scale(item.hwndItem, 7),
-                          pressed ? RGB(248, 221, 221) : Colors().dangerSoft);
+                          pressed ? Colors().danger : Colors().dangerSoft);
         }
         Gdiplus::Graphics graphics(dc);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -370,10 +317,10 @@ inline void DrawOwnerButtonContent(const DRAWITEMSTRUCT& item, HDC dc) {
         const int y = (item.rcItem.top + item.rcItem.bottom - box) / 2;
         RECT boxRect{x, y, x + box, y + box};
         FillRoundRect(dc, boxRect, Scale(item.hwndItem, 4),
-                      checked ? Colors().accentSoft : RGB(255, 255, 255),
-                      checked ? Colors().accent : Colors().borderStrong);
+                      checked ? Colors().accentSoft : Colors().control,
+                      checked ? Colors().accent : Colors().muted);
         StrokeRoundRect(dc, boxRect, Scale(item.hwndItem, 4),
-                        checked ? Colors().accent : Colors().borderStrong,
+                        checked ? Colors().accent : Colors().muted,
                         checked ? Scale(item.hwndItem, 2) : 1);
         if (checked) {
             Gdiplus::Graphics graphics(dc);
@@ -401,19 +348,19 @@ inline void DrawOwnerButtonContent(const DRAWITEMSTRUCT& item, HDC dc) {
     }
 
     RECT rect = item.rcItem;
-    COLORREF fill = primary ? Colors().accent : RGB(255, 255, 255);
-    COLORREF border = primary ? Colors().accent : RGB(211, 214, 211);
-    COLORREF textColor = primary ? RGB(255, 255, 255) : Colors().text;
+    COLORREF fill = primary ? Colors().accent : Colors().control;
+    COLORREF border = primary ? Colors().accent : Colors().border;
+    COLORREF textColor = primary ? Colors().onAccent : Colors().text;
     if (hot) {
-        fill = primary ? Colors().accentHover : RGB(247, 249, 247);
-        border = primary ? Colors().accentHover : RGB(199, 203, 199);
+        fill = primary ? Colors().accentHover : Colors().controlHover;
+        border = primary ? Colors().accentHover : Colors().borderStrong;
     }
     if (pressed) {
         fill = MixColor(fill, RGB(0, 0, 0), 10);
         OffsetRect(&rect, 0, Scale(item.hwndItem, 1));
     }
     if (disabled) {
-        fill = RGB(235, 240, 234);
+        fill = Colors().disabled;
         border = Colors().border;
         textColor = Colors().muted;
     }

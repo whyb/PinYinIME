@@ -13,6 +13,7 @@
 #include "installer_resources.h"
 #include "installer_theme.h"
 #include "../shared/pinyin_settings.h"
+#include "../shared/theme_utils.h"
 #include "../shared/runtime_paths.h"
 
 using namespace installer;
@@ -472,6 +473,16 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     const std::wstring oldLocation = registeredLocation.empty()
         ? installDir : NormalizeDir(registeredLocation);
     MigrateLegacyData(oldLocation, L"");
+
+    const std::wstring settingsPath = pinyin_paths::GetPinyinSettingsPathW();
+    if (!FileExists(settingsPath)) {
+        PinyinSettings firstInstall;
+        pinyin_theme::ApplyFirstInstallAppearance(firstInstall);
+        if (!firstInstall.saveToFile(pinyin_paths::Utf8FromWide(settingsPath))) {
+            error = L"无法创建首次安装主题设置";
+            return false;
+        }
+    }
 
     std::vector<std::wstring> lockedResources;
     for (const wchar_t* name : kCoreFileNames) {
@@ -1247,6 +1258,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
         CoUninitialize();
         return 1;
     }
+
+    PinyinSettings appearanceSettings;
+    const std::string settingsPath =
+        pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
+    if (!appearanceSettings.loadFromFile(settingsPath)) {
+        pinyin_theme::ApplyFirstInstallAppearance(appearanceSettings);
+    }
+#ifdef PINYINIME_UI_PREVIEW
+    if (HasArgument(commandLine, L"--ui-preview-dark")) {
+        appearanceSettings.followSystemTheme = false;
+        appearanceSettings.applySkin(3);
+    } else if (HasArgument(commandLine, L"--ui-preview-light")) {
+        appearanceSettings.followSystemTheme = false;
+        appearanceSettings.applySkin(8);
+    }
+#endif
+    installer_theme::SetPalette(pinyin_theme::ResolveUiPalette(appearanceSettings));
 
     UiState state;
     InitializeCriticalSection(&state.lock);

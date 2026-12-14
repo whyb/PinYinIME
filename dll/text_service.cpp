@@ -4,6 +4,7 @@
 #include "class_factory.h"
 #include <atomic>
 #include "../shared/dpi_helper.h"
+#include "../shared/system_theme.h"
 #include "../shared/utf_utils.h"
 #include "../shared/runtime_paths.h"
 #include "../shared/chinese_punctuation.h"
@@ -109,14 +110,6 @@ bool CPinyinTextService::openHelper(bool feedback) {
 }
 
 namespace {
-
-bool ReadPersonalizeDword(const wchar_t* name, DWORD& value) {
-    DWORD size = sizeof(value);
-    return RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        name, RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS;
-}
 
 bool IsWindows11OrLater() {
     static const bool result = []() {
@@ -287,13 +280,7 @@ bool TaskbarBackgroundIsDark() {
     if (lastKnown != 0) return lastKnown == 1;
 
     // 首次截图失败时保留注册表作为最后兜底，不再把它作为正常判断依据。
-    DWORD systemLightValue = 1;
-    if (ReadPersonalizeDword(L"SystemUsesLightTheme", systemLightValue)) {
-        return systemLightValue == 0;
-    }
-    DWORD appLightValue = 1;
-    return ReadPersonalizeDword(L"AppsUseLightTheme", appLightValue) &&
-           appLightValue == 0;
+    return pinyin_theme::TaskbarUsesDarkTheme();
 }
 
 Gdiplus::Color ModeIconTextColor(bool darkTaskbar) {
@@ -603,6 +590,7 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     };
     m_candidateWin.m_onThemeChanged = [this]() {
         updateLangBarIcon();
+        m_candidateWin.refresh();
     };
     OutputDebugStringA("[PinyinIME] Candidate window created\n");
 

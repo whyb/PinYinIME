@@ -39,7 +39,7 @@ inline ChineseConversion chineseConversionFromConfig(const std::string& value) {
 // ==================== 设置数据结构 ====================
 struct PinyinSettings {
     // === 输入方式 ===
-    int configVersion = 5;
+    int configVersion = 6;
     InputMode inputMode = InputMode::FullPinyin;
     DoublePinyinScheme doublePinyinScheme = DoublePinyinScheme::Natural;
 
@@ -53,6 +53,7 @@ struct PinyinSettings {
     COLORREF textColor   = RGB(0x28, 0x3D, 0x28);  // 深绿文字
     COLORREF indexColor  = RGB(0x3C, 0x81, 0x3C);  // 墨绿序号
     COLORREF inputColor  = RGB(0x32, 0x64, 0x32);  // 墨绿输入
+    bool followSystemTheme = false; // true 时按 Windows 深/浅色模式切换候选框配色
     std::wstring fontName = L"Microsoft YaHei"; // 字体名称
     int fontSize         = 18;   // 字体高度 (负值=像素)
     int candidateCount   = 5;    // 候选词数量 5-9
@@ -109,11 +110,12 @@ struct PinyinSettings {
         // New fields must fall back safely when a file, key, or value is
         // missing. Other existing settings keep their prior in-memory values
         // when a key is absent.
-        configVersion = 5;
+        configVersion = 6;
         inputMode = InputMode::FullPinyin;
         doublePinyinScheme = DoublePinyinScheme::Natural;
         conversion = ChineseConversion::None;
         mixedChineseEnglishInput = false;
+        followSystemTheme = false;
 
         std::ifstream fin(path);
         if (!fin.is_open()) return false;
@@ -138,7 +140,7 @@ struct PinyinSettings {
             val.erase(0, val.find_first_not_of(" \t"));
             val.erase(val.find_last_not_of(" \t") + 1);
 
-            if (key == "configVersion") configVersion = safeStoi(val, 5);
+            if (key == "configVersion") configVersion = safeStoi(val, 6);
             else if (key == "inputMode") inputMode = inputModeFromConfig(val);
             else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
             else if (key == "conversion") conversion = chineseConversionFromConfig(val);
@@ -149,6 +151,7 @@ struct PinyinSettings {
             else if (key == "textColor") textColor = (COLORREF)safeStoul(val, RGB(0x28,0x3D,0x28));
             else if (key == "indexColor") indexColor = (COLORREF)safeStoul(val, RGB(0x3C,0x81,0x3C));
             else if (key == "inputColor") inputColor = (COLORREF)safeStoul(val, RGB(0x32,0x64,0x32));
+            else if (key == "followSystemTheme") followSystemTheme = (val == "1" || val == "true");
             else if (key == "fontName") fontName = utf8ToWide(val);
             else if (key == "fontSize") fontSize = safeStoi(val, 18);
             else if (key == "candidateCount") candidateCount = safeStoi(val, 5);
@@ -196,6 +199,7 @@ struct PinyinSettings {
             fout << "textColor=" << (unsigned long)textColor << "\n";
             fout << "indexColor=" << (unsigned long)indexColor << "\n";
             fout << "inputColor=" << (unsigned long)inputColor << "\n";
+            fout << "followSystemTheme=" << (followSystemTheme ? 1 : 0) << "\n";
             fout << "fontName=" << wideToUtf8(fontName) << "\n";
             fout << "fontSize=" << fontSize << "\n";
             fout << "candidateCount=" << candidateCount << "\n";
@@ -302,7 +306,7 @@ struct PinyinSettings {
             try { return std::stoi(s); } catch (...) { return def; }
         };
 
-        if (key == "configVersion") configVersion = safeStoi(val, 5);
+        if (key == "configVersion") configVersion = safeStoi(val, 6);
         else if (key == "inputMode") inputMode = inputModeFromConfig(val);
         else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
         else if (key == "conversion") conversion = chineseConversionFromConfig(val);
@@ -313,6 +317,7 @@ struct PinyinSettings {
         else if (key == "textColor") textColor = (COLORREF)safeStoul(val, RGB(0x28,0x3D,0x28));
         else if (key == "indexColor") indexColor = (COLORREF)safeStoul(val, RGB(0x3C,0x81,0x3C));
         else if (key == "inputColor") inputColor = (COLORREF)safeStoul(val, RGB(0x32,0x64,0x32));
+        else if (key == "followSystemTheme") followSystemTheme = boolValue(val);
         else if (key == "fontName") fontName = utf8ToWide(val);
         else if (key == "fontSize") fontSize = safeStoi(val, 18);
         else if (key == "candidateCount") candidateCount = safeStoi(val, 5);
@@ -340,11 +345,12 @@ struct PinyinSettings {
     }
 
     bool loadFromJsonFile(const std::string& path) {
-        configVersion = 5;
+        configVersion = 6;
         inputMode = InputMode::FullPinyin;
         doublePinyinScheme = DoublePinyinScheme::Natural;
         conversion = ChineseConversion::None;
         mixedChineseEnglishInput = false;
+        followSystemTheme = false;
 
         std::ifstream fin(path);
         if (!fin.is_open()) return false;
@@ -398,6 +404,7 @@ struct PinyinSettings {
             fout << "  \"textColor\": " << (unsigned long)textColor << ",\n";
             fout << "  \"indexColor\": " << (unsigned long)indexColor << ",\n";
             fout << "  \"inputColor\": " << (unsigned long)inputColor << ",\n";
+            fout << "  \"followSystemTheme\": " << (followSystemTheme ? "true" : "false") << ",\n";
             fout << "  \"fontName\": \"" << jsonEscape(wideToUtf8(fontName)) << "\",\n";
             fout << "  \"fontSize\": " << fontSize << ",\n";
             fout << "  \"candidateCount\": " << candidateCount << ",\n";

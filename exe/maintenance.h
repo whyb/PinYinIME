@@ -16,6 +16,7 @@
 
 #include "../shared/ime_ipc.h"
 #include "../shared/pinyin_settings.h"
+#include "../shared/theme_utils.h"
 #include "../shared/dict_binary.h"
 #include "../shared/runtime_paths.h"
 #include "../shared/dictionary_build.h"
@@ -110,6 +111,7 @@ inline bool EnsureRuntimeDefaults(std::wstring* detail = nullptr) {
     const std::wstring settings = pinyin_paths::GetPinyinSettingsPathW();
     if (!FileExists(settings)) {
         PinyinSettings defaults;
+        pinyin_theme::ApplyFirstInstallAppearance(defaults);
         if (!defaults.saveToFile(pinyin_paths::Utf8FromWide(settings))) {
             if (detail) *detail = L"无法创建 settings.json";
             return false;

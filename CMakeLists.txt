@@ -72,6 +72,9 @@ set(SHARED_HEADERS
     shared/pinyin_syllables.h
     shared/ime_ipc.h
     shared/dpi_helper.h
+    shared/system_theme.h
+    shared/theme_utils.h
+    shared/ui_utils.h
     shared/candidate_renderer.h
     shared/chinese_punctuation.h
 )
@@ -995,6 +998,29 @@ target_include_directories(test_pinyin_settings PRIVATE
 target_link_libraries(test_pinyin_settings PRIVATE kernel32)
 
 set_target_properties(test_pinyin_settings PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Candidate palette and derived desktop UI theme test
+add_executable(test_theme
+    test/test_theme.cpp
+    shared/theme_utils.h
+    shared/system_theme.h
+    shared/ui_utils.h
+    shared/pinyin_settings.h
+)
+
+target_include_directories(test_theme PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_theme PRIVATE kernel32 user32 gdi32 gdiplus)
+
+set_target_properties(test_theme PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"

@@ -17,7 +17,7 @@ timeout /T 1 /NOBREAK >nul
 
 :: Step 1: Build
 echo [1/4] Building test targets...
-cmake --build %~dp0..\build --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_compose --target test_mixed_perf --target test_candidate_policy --target test_composition_dict --target test_dictionary_compile_policy
+cmake --build %~dp0..\build --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_theme --target test_compose --target test_mixed_perf --target test_candidate_policy --target test_composition_dict --target test_dictionary_compile_policy
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Build failed!
     exit /b 1
@@ -39,6 +39,8 @@ if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 "%TEST_DIR%\test_double_pinyin_dict.exe"
 if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 "%TEST_DIR%\test_pinyin_settings.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_theme.exe"
 if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 "%TEST_DIR%\test_compose.exe"
 if %ERRORLEVEL% NEQ 0 echo   [WARN] test_compose baseline has known long-sentence failures on this dict.bin

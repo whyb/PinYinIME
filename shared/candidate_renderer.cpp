@@ -1,4 +1,5 @@
 #include "candidate_renderer.h"
+#include "ui_utils.h"
 
 #include <gdiplus.h>
 #include <algorithm>
@@ -10,16 +11,14 @@ namespace {
 using namespace Gdiplus;
 
 int S(int px, UINT dpi) {
-    return std::max(1, MulDiv(px, static_cast<int>(dpi), 96));
+    return pinyin_ui::ScalePx(px, dpi);
 }
 
-Color ToColor(COLORREF color, BYTE alpha = 255) {
-    return Color(alpha, GetRValue(color), GetGValue(color), GetBValue(color));
-}
-
-int Luminance(COLORREF c) {
-    return (GetRValue(c) * 299 + GetGValue(c) * 587 + GetBValue(c) * 114) / 1000;
-}
+using pinyin_ui::AddRoundedRect;
+using pinyin_ui::FillRoundedRect;
+using pinyin_ui::Luminance;
+using pinyin_ui::StrokeRoundedRect;
+using pinyin_ui::ToColor;
 
 COLORREF ContrastText(COLORREF background) {
     return Luminance(background) > 148 ? RGB(20, 28, 20) : RGB(255, 255, 255);
@@ -60,42 +59,6 @@ void DrawTextAt(Graphics& graphics, Font& font, const std::wstring& text,
     DrawTextLine(graphics, font, text, RectF(x, y, width, height), color,
                  StringAlignmentNear);
 }
-void AddRoundedRect(GraphicsPath& path, const RECT& rect, int radius) {
-    const int width = rect.right - rect.left;
-    const int height = rect.bottom - rect.top;
-    if (width <= 0 || height <= 0) return;
-    path.Reset();
-    path.StartFigure();
-    if (radius <= 0) {
-        path.AddRectangle(Rect(rect.left, rect.top, width, height));
-        path.CloseFigure();
-        return;
-    }
-    int diameter = std::min({radius * 2, width, height});
-    if (diameter < 2) diameter = 2;
-    path.AddArc(rect.left, rect.top, diameter, diameter, 180.0f, 90.0f);
-    path.AddArc(rect.right - diameter, rect.top, diameter, diameter, 270.0f, 90.0f);
-    path.AddArc(rect.right - diameter, rect.bottom - diameter, diameter, diameter, 0.0f, 90.0f);
-    path.AddArc(rect.left, rect.bottom - diameter, diameter, diameter, 90.0f, 90.0f);
-    path.CloseFigure();
-}
-
-void FillRoundedRect(Graphics& graphics, const RECT& rect, int radius, COLORREF color,
-                     BYTE alpha = 255) {
-    GraphicsPath path;
-    AddRoundedRect(path, rect, radius);
-    SolidBrush brush(ToColor(color, alpha));
-    graphics.FillPath(&brush, &path);
-}
-
-void StrokeRoundedRect(Graphics& graphics, const RECT& rect, int radius, COLORREF color,
-                       int width, BYTE alpha = 255) {
-    GraphicsPath path;
-    AddRoundedRect(path, rect, radius);
-    Pen pen(ToColor(color, alpha), static_cast<REAL>(std::max(1, width)));
-    graphics.DrawPath(&pen, &path);
-}
-
 void DrawGear(Graphics& graphics, const RECT& rect, COLORREF color, UINT dpi) {
     const float cx = (rect.left + rect.right) * 0.5f;
     const float cy = (rect.top + rect.bottom) * 0.5f;

@@ -19,6 +19,7 @@
 #include "../shared/candidate_renderer.h"
 #include "../shared/dpi_helper.h"
 #include "../shared/ime_ipc.h"
+#include "../shared/theme_utils.h"
 #include "../shared/utf_utils.h"
 #include "../shared/runtime_paths.h"
 #include "pinyin_version.h"
@@ -59,6 +60,7 @@ enum UiId : int {
     FontSizeControl,
     ShowGearControl,
     RoundedCornerControl,
+    FollowSystemThemeControl,
     ManageDictionaryControl,
 
     FuzzyZControl = 400,
@@ -104,26 +106,13 @@ struct UiControl {
     bool disabled = false;
 };
 
-struct ThemePalette {
-    COLORREF window = RGB(244, 247, 243);
-    COLORREF title = RGB(251, 252, 250);
-    COLORREF sidebar = RGB(247, 250, 246);
-    COLORREF card = RGB(255, 255, 255);
-    COLORREF group = RGB(249, 251, 248);
-    COLORREF border = RGB(224, 232, 223);
-    COLORREF borderStrong = RGB(207, 220, 206);
-    COLORREF text = RGB(35, 52, 39);
-    COLORREF muted = RGB(104, 120, 106);
-    COLORREF accent = RGB(45, 105, 67);
-    COLORREF accentHover = RGB(36, 91, 57);
-    COLORREF accentSoft = RGB(228, 241, 231);
-    COLORREF danger = RGB(177, 57, 57);
-    COLORREF dangerSoft = RGB(253, 237, 237);
-    COLORREF success = RGB(47, 132, 78);
-};
+using ThemePalette = pinyin_theme::UiPalette;
+using pinyin_ui::Luminance;
+using pinyin_ui::MixColor;
+using pinyin_ui::ToColor;
 
 int S(int px, UINT dpi) {
-    return std::max(1, MulDiv(px, static_cast<int>(dpi), 96));
+    return pinyin_ui::ScalePx(px, dpi);
 }
 
 RECT MakeRect(int left, int top, int right, int bottom, UINT dpi) {
@@ -134,67 +123,26 @@ bool PointInRect(const RECT& rect, POINT pt) {
     return pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom;
 }
 
-Color ToColor(COLORREF color, BYTE alpha = 255) {
-    return Color(alpha, GetRValue(color), GetGValue(color), GetBValue(color));
-}
-
-COLORREF MixColor(COLORREF a, COLORREF b, int percentB) {
-    percentB = std::clamp(percentB, 0, 100);
-    const int percentA = 100 - percentB;
-    return RGB((GetRValue(a) * percentA + GetRValue(b) * percentB) / 100,
-               (GetGValue(a) * percentA + GetGValue(b) * percentB) / 100,
-               (GetBValue(a) * percentA + GetBValue(b) * percentB) / 100);
-}
-
-int Luminance(COLORREF color) {
-    return (GetRValue(color) * 299 + GetGValue(color) * 587 + GetBValue(color) * 114) / 1000;
-}
-
 void AddRoundRect(GraphicsPath& path, const RECT& rect, int radius) {
-    const int width = rect.right - rect.left;
-    const int height = rect.bottom - rect.top;
-    if (width <= 0 || height <= 0) return;
-    path.Reset();
-    path.StartFigure();
-    if (radius <= 0) {
-        path.AddRectangle(Rect(rect.left, rect.top, width, height));
-        path.CloseFigure();
-        return;
-    }
-    const int diameter = std::max(2, std::min({radius * 2, width, height}));
-    path.AddArc(rect.left, rect.top, diameter, diameter, 180.0f, 90.0f);
-    path.AddArc(rect.right - diameter, rect.top, diameter, diameter, 270.0f, 90.0f);
-    path.AddArc(rect.right - diameter, rect.bottom - diameter, diameter, diameter, 0.0f, 90.0f);
-    path.AddArc(rect.left, rect.bottom - diameter, diameter, diameter, 90.0f, 90.0f);
-    path.CloseFigure();
+    pinyin_ui::AddRoundedRect(path, rect, radius);
 }
 
 void FillRoundRect(Graphics& graphics, const RECT& rect, int radius, COLORREF color,
                    BYTE alpha = 255) {
-    GraphicsPath path;
-    AddRoundRect(path, rect, radius);
-    SolidBrush brush(ToColor(color, alpha));
-    graphics.FillPath(&brush, &path);
+    pinyin_ui::FillRoundedRect(graphics, rect, radius, color, alpha);
 }
 
 void StrokeRoundRect(Graphics& graphics, const RECT& rect, int radius, COLORREF color,
                      int width, BYTE alpha = 255) {
-    GraphicsPath path;
-    AddRoundRect(path, rect, radius);
-    Pen pen(ToColor(color, alpha), static_cast<REAL>(std::max(1, width)));
-    graphics.DrawPath(&pen, &path);
+    pinyin_ui::StrokeRoundedRect(graphics, rect, radius, color, width, alpha);
 }
 
 void FillCircle(Graphics& graphics, const RECT& rect, COLORREF color, BYTE alpha = 255) {
-    SolidBrush brush(ToColor(color, alpha));
-    graphics.FillEllipse(&brush, rect.left, rect.top,
-                         rect.right - rect.left, rect.bottom - rect.top);
+    pinyin_ui::FillCircle(graphics, rect, color, alpha);
 }
 
 HFONT CreateUiFont(int logicalPx, int weight, UINT dpi, const wchar_t* face = L"Microsoft YaHei UI") {
-    return CreateFontW(-S(logicalPx, dpi), 0, 0, 0, weight, FALSE, FALSE, FALSE,
-                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
+    return pinyin_ui::CreateUiFont(logicalPx, weight, dpi, face);
 }
 
 void DrawTextLine(HDC hdc,
@@ -203,11 +151,7 @@ void DrawTextLine(HDC hdc,
                   HFONT font,
                   COLORREF color,
                   UINT format = DT_LEFT | DT_VCENTER | DT_SINGLELINE) {
-    HGDIOBJ oldFont = SelectObject(hdc, font);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, color);
-    DrawTextW(hdc, text.c_str(), static_cast<int>(text.size()), &rect, format);
-    SelectObject(hdc, oldFont);
+    pinyin_ui::DrawTextLine(hdc, text, rect, font, color, format);
 }
 
 std::wstring VkHotkeyText(DWORD hotkey, DWORD modifier) {
@@ -359,6 +303,8 @@ struct SettingsWindow::Impl {
         : instance(hInst), parent(owner), callbacks(std::move(cb)) {
         settings = g_settings;
         original = g_settings;
+        RefreshTheme();
+        statusColor = theme.success;
         fonts = EnumSystemFonts();
         if (fonts.empty()) fonts.push_back(L"Microsoft YaHei UI");
         if (std::find(fonts.begin(), fonts.end(), settings.fontName) == fonts.end()) {
@@ -382,6 +328,10 @@ struct SettingsWindow::Impl {
             }
         }
         return -1;
+    }
+
+    void RefreshTheme() {
+        theme = pinyin_theme::ResolveUiPalette(settings);
     }
 
     void ReleaseAvatar() {
@@ -550,6 +500,8 @@ struct SettingsWindow::Impl {
                        MakeRect(366, 350, 496, 380, dpi), panel);
             AddControl(VerticalLayoutControl, UiKind::Switch,
                        MakeRect(508, 350, 658, 380, dpi), panel);
+            AddControl(FollowSystemThemeControl, UiKind::Switch,
+                       MakeRect(224, 386, 440, 414, dpi), panel);
         } else if (panel == FuzzyPanel) {
             AddControl(FuzzySelectAllControl, UiKind::Button,
                        MakeRect(520, 114, 580, 142, dpi), panel);
@@ -740,6 +692,7 @@ struct SettingsWindow::Impl {
         case MixedChineseEnglishControl: return settings.mixedChineseEnglishInput;
         case ShowGearControl: return settings.showSettingsGear;
         case RoundedCornerControl: return settings.roundedCorner;
+        case FollowSystemThemeControl: return settings.followSystemTheme;
         case FuzzyZControl: return settings.fuzzyZ_Zh;
         case FuzzyCControl: return settings.fuzzyC_Ch;
         case FuzzySControl: return settings.fuzzyS_Sh;
@@ -766,6 +719,7 @@ struct SettingsWindow::Impl {
         case MixedChineseEnglishControl: settings.mixedChineseEnglishInput = value; break;
         case ShowGearControl: settings.showSettingsGear = value; break;
         case RoundedCornerControl: settings.roundedCorner = value; break;
+        case FollowSystemThemeControl: settings.followSystemTheme = value; break;
         case FuzzyZControl: settings.fuzzyZ_Zh = value; break;
         case FuzzyCControl: settings.fuzzyC_Ch = value; break;
         case FuzzySControl: settings.fuzzyS_Sh = value; break;
@@ -792,6 +746,7 @@ struct SettingsWindow::Impl {
         case MixedChineseEnglishControl: return L"中英文混合输入";
         case ShowGearControl: return L"显示设置齿轮";
         case RoundedCornerControl: return L"圆角候选框";
+        case FollowSystemThemeControl: return L"跟随系统深浅色";
         case FuzzyZControl: return L"z ↔ zh";
         case FuzzyCControl: return L"c ↔ ch";
         case FuzzySControl: return L"s ↔ sh";
@@ -840,8 +795,8 @@ struct SettingsWindow::Impl {
                    trackLeft + trackWidth, control.rect.top + S(27, dpi)};
         COLORREF trackColor = checked
             ? (hovered ? theme.accentHover : theme.accent)
-            : (hovered ? theme.borderStrong : RGB(202, 210, 203));
-        if (control.disabled) trackColor = RGB(218, 224, 218);
+            : (hovered ? theme.borderStrong : theme.border);
+        if (control.disabled) trackColor = theme.disabled;
         {
             Graphics graphics(hdc);
             graphics.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -849,7 +804,7 @@ struct SettingsWindow::Impl {
             int knobSize = S(14, dpi);
             int knobX = checked ? track.right - knobSize - S(3, dpi) : track.left + S(3, dpi);
             RECT knob{knobX, track.top + S(3, dpi), knobX + knobSize, track.top + S(3, dpi) + knobSize};
-            FillCircle(graphics, knob, RGB(255, 255, 255));
+            FillCircle(graphics, knob, theme.control);
         }
         if (focused) {
             RECT focus{control.rect.left, control.rect.top + S(3, dpi),
@@ -863,7 +818,7 @@ struct SettingsWindow::Impl {
         {
             Graphics graphics(hdc);
             graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-            FillRoundRect(graphics, outer, S(7, dpi), RGB(241, 245, 240));
+            FillRoundRect(graphics, outer, S(7, dpi), theme.control);
             StrokeRoundRect(graphics, outer, S(7, dpi), theme.border, S(1, dpi));
         }
         const bool doubleInput = settings.inputMode == InputMode::DoublePinyin;
@@ -892,7 +847,7 @@ struct SettingsWindow::Impl {
     void DrawCombo(HDC hdc, const UiControl& control) {
         RECT rect = control.rect;
         const bool hovered = hoverId == control.id && !control.disabled;
-        COLORREF fill = control.disabled ? RGB(243, 246, 242) : RGB(255, 255, 255);
+        COLORREF fill = control.disabled ? theme.disabled : theme.control;
         COLORREF border = control.disabled ? theme.border : (hovered ? theme.accent : theme.borderStrong);
         {
             Graphics graphics(hdc);
@@ -925,10 +880,10 @@ struct SettingsWindow::Impl {
         RECT rect = control.rect;
         const bool hovered = hoverId == control.id;
         const bool pressed = pressedId == control.id;
-        COLORREF fill = RGB(255, 255, 255);
+        COLORREF fill = theme.control;
         COLORREF border = theme.borderStrong;
         COLORREF text = theme.text;
-        if (hovered) fill = RGB(247, 251, 247);
+        if (hovered) fill = theme.controlHover;
         if (pressed) {
             fill = MixColor(fill, RGB(0, 0, 0), 10);
             OffsetRect(&rect, 0, S(1, dpi));
@@ -957,7 +912,7 @@ struct SettingsWindow::Impl {
         {
             Graphics graphics(hdc);
             graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-            FillRoundRect(graphics, rect, S(6, dpi), RGB(255, 255, 255));
+            FillRoundRect(graphics, rect, S(6, dpi), theme.control);
             StrokeRoundRect(graphics, rect, S(6, dpi),
                             hovered ? theme.accent : theme.borderStrong, S(1, dpi));
             RECT swatch{rect.left + S(8, dpi), rect.top + S(6, dpi),
@@ -1017,13 +972,13 @@ struct SettingsWindow::Impl {
         RECT board = previewBoardRect;
         Graphics graphics(hdc);
         graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-        FillRoundRect(graphics, board, S(8, dpi), RGB(239, 242, 237));
+        FillRoundRect(graphics, board, S(8, dpi), theme.group);
         GraphicsPath clip;
         AddRoundRect(clip, board, S(8, dpi));
         graphics.SetClip(&clip);
         const int tile = S(9, dpi);
-        SolidBrush a(ToColor(RGB(247, 249, 246)));
-        SolidBrush b(ToColor(RGB(237, 241, 235)));
+        SolidBrush a(ToColor(theme.checkerA));
+        SolidBrush b(ToColor(theme.checkerB));
         for (int y = board.top; y < board.bottom; y += tile) {
             for (int x = board.left; x < board.right; x += tile) {
                 const bool odd = ((x - board.left) / tile + (y - board.top) / tile) & 1;
@@ -1047,8 +1002,9 @@ struct SettingsWindow::Impl {
         std::vector<std::wstring> samples = PreviewCandidates(settings.conversion);
         const int count = std::clamp(settings.candidateCount, 3, 9);
         samples.resize(static_cast<size_t>(count));
+        const ImeSettings resolved = pinyin_theme::ResolveCandidateSettings(settings);
         CandidateRenderOptions options;
-        options.settings = &settings;
+        options.settings = &resolved;
         options.dpi = dpi;
         const int boardWidth = previewBoardRect.right - previewBoardRect.left;
         const int boardHeight = previewBoardRect.bottom - previewBoardRect.top;
@@ -1085,7 +1041,7 @@ struct SettingsWindow::Impl {
         DrawTextLine(hdc, L"输入方式", MakeRect(224, 142, 400, 174, dpi),
                      fontBody, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"双拼方案", MakeRect(224, 184, 400, 216, dpi),
-                     fontBody, settings.inputMode == InputMode::DoublePinyin ? theme.muted : RGB(160, 169, 160),
+                     fontBody, settings.inputMode == InputMode::DoublePinyin ? theme.muted : theme.disabled,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, settings.inputMode == InputMode::DoublePinyin
                           ? L"选中方案后立即生效"
@@ -1107,7 +1063,7 @@ struct SettingsWindow::Impl {
     void DrawAppearancePanel(HDC hdc) {
         DrawSectionHeader(hdc, L"外观与词库", L"主题、字体与候选窗口布局变更会即时反映到预览");
         DrawCandidatePreview(hdc);
-        DrawCard(hdc, MakeRect(208, 264, 684, 400, dpi));
+        DrawCard(hdc, MakeRect(208, 264, 684, 430, dpi));
         DrawTextLine(hdc, L"皮肤", MakeRect(220, 272, 252, 308, dpi),
                      fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"字体", MakeRect(220, 308, 248, 344, dpi),
@@ -1135,7 +1091,7 @@ struct SettingsWindow::Impl {
         RECT avatarRect = MakeRect(410, 120, 482, 192, dpi);
         Graphics graphics(hdc);
         graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-        FillCircle(graphics, avatarRect, RGB(255, 255, 255));
+        FillCircle(graphics, avatarRect, theme.control);
         GraphicsPath clip;
         clip.AddEllipse(avatarRect.left, avatarRect.top,
                         avatarRect.right - avatarRect.left,
@@ -1190,7 +1146,7 @@ struct SettingsWindow::Impl {
         DrawTextLine(hdc, statusText, MakeRect(33, 484, 540, 518, dpi),
                      fontSmall, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         DrawTextLine(hdc, std::wstring(L"极简拼音输入法 ") + PINYINIME_VERSION, MakeRect(480, 484, 696, 518, dpi),
-                     fontTiny, RGB(144, 157, 145), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                     fontTiny, theme.muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
     void DrawTitleBar(HDC hdc) {
@@ -1212,7 +1168,7 @@ struct SettingsWindow::Impl {
         } else {
             FillRoundRect(graphics, MakeRect(16, 9, 42, 35, dpi), S(7, dpi), theme.accent);
             DrawTextLine(hdc, L"拼", MakeRect(16, 9, 42, 35, dpi), fontBold,
-                         RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                         theme.onAccent, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         DrawTextLine(hdc, L"极简拼音输入法", MakeRect(52, 7, 220, 27, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1222,7 +1178,7 @@ struct SettingsWindow::Impl {
         const bool hovered = PointInRect(closeRect, mousePt);
         if (hovered || closePressed) {
             FillRoundRect(graphics, closeRect, S(6, dpi),
-                          closePressed ? RGB(248, 221, 221) : theme.dangerSoft);
+                          closePressed ? theme.danger : theme.dangerSoft);
         }
         Pen pen(ToColor(hovered ? theme.danger : theme.muted), static_cast<REAL>(S(1, dpi)));
         const int cx = (closeRect.left + closeRect.right) / 2;
@@ -1308,7 +1264,7 @@ struct SettingsWindow::Impl {
         OffsetRect(&shadow, 0, S(2, dpi));
         InflateRect(&shadow, S(1, dpi), S(1, dpi));
         FillRoundRect(graphics, shadow, S(8, dpi), RGB(38, 52, 40), 24);
-        FillRoundRect(graphics, popupRect, S(8, dpi), RGB(255, 255, 255));
+        FillRoundRect(graphics, popupRect, S(8, dpi), theme.control);
         StrokeRoundRect(graphics, popupRect, S(8, dpi), theme.borderStrong, S(1, dpi));
 
         for (size_t i = 0; i < popupItemRects.size(); ++i) {
@@ -1320,7 +1276,7 @@ struct SettingsWindow::Impl {
             RECT row = popupItemRects[i];
             InflateRect(&row, -S(1, dpi), -S(1, dpi));
             if (cursor || hovered) {
-                FillRoundRect(graphics, row, S(5, dpi), selected ? theme.accentSoft : RGB(245, 249, 245));
+                FillRoundRect(graphics, row, S(5, dpi), selected ? theme.accentSoft : theme.controlHover);
             }
             RECT textRect = row;
             textRect.left += S(9, dpi);
@@ -1346,7 +1302,7 @@ struct SettingsWindow::Impl {
             RECT rail{popupRect.right - S(5, dpi), popupRect.top + S(6, dpi),
                       popupRect.right - S(3, dpi), popupRect.bottom - S(6, dpi)};
             RECT thumb{rail.left, thumbTop, rail.right, thumbTop + thumbHeight};
-            FillRoundRect(graphics, rail, S(1, dpi), RGB(231, 235, 230));
+            FillRoundRect(graphics, rail, S(1, dpi), theme.border);
             FillRoundRect(graphics, thumb, S(1, dpi), theme.borderStrong);
         }
     }
@@ -1417,6 +1373,8 @@ struct SettingsWindow::Impl {
     }
 
     void OnSettingChanged() {
+        RefreshTheme();
+        statusColor = theme.success;
         selectedSkin = FindMatchingSkin();
         InvalidateRect(hwnd, nullptr, FALSE);
         PersistNow();
@@ -1443,6 +1401,7 @@ struct SettingsWindow::Impl {
             break;
         case SkinControl:
             if (index >= 0 && index < PinyinSettings::SKIN_COUNT) {
+                settings.followSystemTheme = false;
                 selectedSkin = index;
                 settings.applySkin(index);
             }
@@ -1506,6 +1465,7 @@ struct SettingsWindow::Impl {
         dialog.lpCustColors = customColors;
         dialog.Flags = CC_FULLOPEN | CC_RGBINIT;
         if (!ChooseColorW(&dialog)) return;
+        settings.followSystemTheme = false;
         const COLORREF base = dialog.rgbResult;
         const bool lightTheme = Luminance(settings.bgColor) > 128;
         if (lightTheme) {
@@ -1559,6 +1519,7 @@ struct SettingsWindow::Impl {
         case MixedChineseEnglishControl:
         case ShowGearControl:
         case RoundedCornerControl:
+        case FollowSystemThemeControl:
         case FuzzyZControl:
         case FuzzyCControl:
         case FuzzySControl:
@@ -1937,12 +1898,15 @@ struct SettingsWindow::Impl {
 
         case SettingsWindow::kRefreshPreviewMessage:
             self->settings = g_settings;
+            self->RefreshTheme();
             self->selectedSkin = self->FindMatchingSkin();
             self->BuildLayout();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
         case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+            self->RefreshTheme();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
