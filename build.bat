@@ -38,6 +38,26 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 
+for %%F in (
+    "build\Release\cn_dicts\symbols_v.yaml"
+    "build\Release\cn_dicts\symbols_caps_v.yaml"
+    "build\Release\cn_dicts\emoji.txt"
+    "build\Release\cn_dicts\others.txt"
+    "build\Release\cn_dicts\Twemoji.Mozilla.ttf"
+    "build\package\PinyinIME\cn_dicts\symbols_v.yaml"
+    "build\package\PinyinIME\cn_dicts\symbols_caps_v.yaml"
+    "build\package\PinyinIME\cn_dicts\emoji.txt"
+    "build\package\PinyinIME\cn_dicts\others.txt"
+    "build\package\PinyinIME\cn_dicts\Twemoji.Mozilla.ttf"
+    "build\package\PinyinIME\TWEMOJI_LICENSE.md"
+) do (
+    if not exist %%F (
+        echo [ERROR] Missing runtime dictionary: %%F
+        pause
+        exit /b 1
+    )
+)
+
 echo.
 echo ==========================================
 echo   Build OK ^^!
@@ -45,7 +65,7 @@ echo   DLL:         build\Release\PinyinIMETSF.dll
 echo   Settings:    build\Release\PinyinIME.exe
 echo   Service:     build\Release\PinyinIMEDictService.exe
 echo   Uninstaller: build\Release\uninstaller.exe
-echo   Installer:   build\package\PinyinIME-Setup-v0.0.8.exe
+echo   Installer:   build\package\PinyinIME-Setup-*.exe
 echo ==========================================
 echo.
 echo Run the installer to register PinyinIME for all users.

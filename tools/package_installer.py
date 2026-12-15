@@ -15,6 +15,12 @@ REQUIRED = {
     "PinyinIMEDictService.exe",
     "dict_compiler.exe",
     "uninstaller.exe",
+    "cn_dicts/symbols_v.yaml",
+    "cn_dicts/symbols_caps_v.yaml",
+    "cn_dicts/emoji.txt",
+    "cn_dicts/others.txt",
+    "cn_dicts/Twemoji.Mozilla.ttf",
+    "TWEMOJI_LICENSE.md",
 }
 
 

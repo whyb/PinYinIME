@@ -61,7 +61,7 @@ public:
 
     // Inserts one raw pinyin character at the cursor. Apostrophes are displayed
     // synthetically and are never stored in raw input.
-    bool insert(char ch);
+    bool insert(char ch, bool preserveCase = false);
 
     // Toggles an explicit boundary at the raw cursor without changing raw text.
     bool insertBoundary();
@@ -84,7 +84,10 @@ public:
     // Deterministic setup hook for tests. Cursor is clamped to the parsed raw
     // input length. Encoded apostrophes, if supplied, become explicit
     // boundaries rather than raw characters.
-    void replaceRawInputForTest(const std::string& input, std::size_t cursor);
+    void replaceRawInputForTest(
+        const std::string& input,
+        std::size_t cursor,
+        bool preserveCase = false);
 
     const std::string& rawInput() const { return m_rawInput; }
     std::string encodeWithExplicitBoundaries() const;

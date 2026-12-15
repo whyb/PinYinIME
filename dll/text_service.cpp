@@ -8,6 +8,7 @@
 #include "../shared/utf_utils.h"
 #include "../shared/runtime_paths.h"
 #include "../shared/chinese_punctuation.h"
+#include "../shared/emoji_text_renderer.h"
 
 // 中文标点映射与引号开闭状态由 shared/chinese_punctuation.h 统一维护。
 
@@ -596,12 +597,22 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
 
     // 加载设置并初始化长期复用的 OpenCC 服务。
     loadSettings();
-    m_opencc.initialize(pinyin_paths::JoinPath(
-        pinyin_paths::ModuleDirectoryW(g_hDllInst), L"opencc"));
+    const std::wstring installDirectory =
+        pinyin_paths::ModuleDirectoryW(g_hDllInst);
+    const std::wstring openccDirectory =
+        pinyin_paths::JoinPath(installDirectory, L"opencc");
+    const std::wstring cnDictDirectory =
+        pinyin_paths::JoinPath(installDirectory, L"cn_dicts");
+    m_opencc.initialize(openccDirectory);
+    m_smartCandidates.initialize(cnDictDirectory);
+    m_symbolsV.initialize(cnDictDirectory);
+    pinyin_emoji::initialize(
+        pinyin_paths::JoinPath(cnDictDirectory, L"Twemoji.Mozilla.ttf"));
 
     // 初始化拼音引擎
-    m_engine.setSettings(&m_settings);
     m_engine.init();
+    m_engine.setSymbolsV(&m_symbolsV);
+    m_engine.setSmartCandidates(&m_smartCandidates);
     g_pSharedEngine = &m_engine;  // 候选窗口需要通过全局指针访问引擎
 
     // 初始化 GDI+
@@ -610,8 +621,10 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
 
     // 创建候选窗口 (在 TSF 激活线程上, 由应用程序消息泵驱动)
     // 设置指针以便候选窗口使用
+    m_candidateWin.m_pEngine = &m_engine;
     m_candidateWin.m_pSettings = &m_settings;
     m_candidateWin.m_convertForDisplay = [this](const std::wstring& text) {
+        if (m_engine.isVModeCandidatesActive()) return text;
         return convertForDisplay(text);
     };
     m_candidateWin.create(g_hDllInst);
@@ -621,6 +634,9 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     m_candidateWin.m_onThemeChanged = [this]() {
         updateLangBarIcon();
         m_candidateWin.refresh();
+    };
+    m_candidateWin.m_onSettingsChanged = [this]() {
+        handleSettingsChanged();
     };
     OutputDebugStringA("[PinyinIME] Candidate window created\n");
 
@@ -744,8 +760,11 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
     // 销毁候选窗口
     m_candidateWin.m_onCandidateClick = nullptr;
     m_candidateWin.m_onThemeChanged = nullptr;
+    m_candidateWin.m_onSettingsChanged = nullptr;
     m_candidateWin.hide();
     m_candidateWin.destroy();
+    m_candidateWin.m_pEngine = nullptr;
+    if (g_pSharedEngine == &m_engine) g_pSharedEngine = nullptr;
     OutputDebugStringA("[PinyinIME] Deactivate complete\n");
 
     // 保存用户词典
@@ -858,7 +877,10 @@ void CPinyinTextService::persistSettings() {
     const std::string path = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
     if (!m_settings.saveToFile(path)) {
         OutputDebugStringA("[PinyinIME] Failed to persist shortcut setting\n");
+        return;
     }
+    const UINT message = RegisterWindowMessageW(PinyinIME_MSG_SETTINGS_CHANGED);
+    if (message) PostMessageW(HWND_BROADCAST, message, 0, 0);
 }
 
 STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
@@ -929,6 +951,27 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
     if (shiftDown && !ctrlDown && !altDown && !winDown &&
         m_settings.enableTabPage && vk == VK_TAB && !m_engine.m_candidates.empty()) {
         m_shiftToggle.modifierUsed = true;
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
+    const bool vModeInputActive =
+        chineseMode && !capsLock && m_engine.isVModeInputActive();
+    if (vModeInputActive && shiftDown && !ctrlDown && !altDown && !winDown &&
+        vk >= 'A' && vk <= 'Z') {
+        m_shiftToggle.modifierUsed = true;
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+    if (canStartDoublePinyinVMode(
+            vk, shiftDown, ctrlDown, altDown, winDown, chineseMode, capsLock)) {
+        m_shiftToggle.modifierUsed = true;
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+    if (vModeInputActive && !shiftDown && !ctrlDown && !altDown && !winDown &&
+        vk >= '0' && vk <= '9' &&
+        (vk == '0' || m_engine.m_candidates.empty())) {
         *pfEaten = TRUE;
         return S_OK;
     }
@@ -1190,6 +1233,23 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         return S_OK;
     }
 
+    const bool vModeInputActive =
+        chineseMode && !capsLock && m_engine.isVModeInputActive();
+    if (vModeInputActive && shiftDown && !ctrlDown && !altDown && !winDown &&
+        vk >= 'A' && vk <= 'Z') {
+        m_shiftToggle.modifierUsed = true;
+        appendInputCharacter(static_cast<char>(vk), true, pContext);
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+    if (canStartDoublePinyinVMode(
+            vk, shiftDown, ctrlDown, altDown, winDown, chineseMode, capsLock)) {
+        m_shiftToggle.modifierUsed = true;
+        appendInputCharacter('V', true, pContext);
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+
     // Shift+其他非 Shift 键：先提交原始输入，再把该键完整交给系统。
     if (shiftDown) {
         m_shiftToggle.modifierUsed = true;
@@ -1272,6 +1332,14 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
             }
             *pfEaten = TRUE;
         }
+        return S_OK;
+    }
+
+    // V 模式中的数字属于 key；0 不参与候选选择，1-9 仅在已有候选时用于选词。
+    if (m_engine.isVModeInputActive() && vk >= '0' && vk <= '9' &&
+        (vk == '0' || m_engine.m_candidates.empty())) {
+        appendInputCharacter(static_cast<char>(vk), true, pContext);
+        *pfEaten = TRUE;
         return S_OK;
     }
 
@@ -2025,8 +2093,9 @@ bool CPinyinTextService::performPartialCommit(
     bool rollbackSucceeded = false;
 
     const std::wstring originalDisplay = utf8ToWide(m_engine.displayBuffer());
-    std::string committedText = wideToUtf8(
-        convertForCommit(utf8ToWide(plan.confirmed_text)));
+    const std::wstring committedWide = formatCandidateForCommit(
+        utf8ToWide(plan.confirmed_text), false);
+    std::string committedText = wideToUtf8(committedWide);
     const std::wstring confirmed = utf8ToWide(committedText);
     const std::wstring remaining = utf8ToWide(plan.remaining_display);
     const std::wstring fullText = confirmed + remaining;
@@ -2157,10 +2226,12 @@ bool CPinyinTextService::commitChinesePunctuation(DWORD vk, bool shift) {
             int selIdx = m_candidateWin.m_selectedIndex;
             const int pageCount = (int)m_engine.getPageCandidates().size();
             if (selIdx < 0 || selIdx >= pageCount) selIdx = 0;
+            const bool vModeCandidate = m_engine.isVModeCandidatesActive();
             const std::string word = m_engine.selectCandidate(selIdx);
             hideCandidateWindow();
-            committed = commitComposition(
-                convertForCommit(utf8ToWide(word)) + punctuation);
+            const std::wstring committedWord = formatCandidateForCommit(
+                utf8ToWide(word), vModeCandidate);
+            committed = commitComposition(committedWord + punctuation);
         } else {
             // Invalid/partial pinyin can have a buffer without candidates. Commit the
             // raw buffer together with the punctuation and clear it so the next key
@@ -2375,12 +2446,41 @@ std::wstring CPinyinTextService::convertForCommit(const std::wstring& text) {
     return m_opencc.convertWide(text, m_settings.conversion);
 }
 
+std::wstring CPinyinTextService::formatCandidateForCommit(
+    const std::wstring& sourceText,
+    bool vModeCandidate) {
+    if (vModeCandidate) return sourceText;
+    return convertForCommit(sourceText);
+}
+
 void CPinyinTextService::loadSettings() {
     pinyin_paths::EnsurePinyinDataDirectoriesW();
     const std::string path = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
-    if (!m_settings.loadFromFile(path)) {
-        // 首次运行, 使用默认值 (已初始化)
+    if (m_engine.m_pSettings != &m_settings) {
+        m_engine.setSettings(&m_settings);
     }
+    // reloadSettings() 会同时同步 InputSession、清理派生缓存并刷新当前候选。
+    // 文件不存在时保留已初始化的默认值。
+    m_engine.reloadSettings(path);
+}
+
+void CPinyinTextService::handleSettingsChanged() {
+    loadSettings();
+    if (m_bComposing) {
+        ITfDocumentMgr* pDocMgr = nullptr;
+        if (m_pThreadMgr &&
+            SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
+            ITfContext* pContext = nullptr;
+            if (SUCCEEDED(pDocMgr->GetTop(&pContext)) && pContext) {
+                requestCompositionUpdate(pContext);
+                pContext->Release();
+            }
+            pDocMgr->Release();
+        }
+    } else if (m_candidateWin.m_visible) {
+        m_candidateWin.refresh();
+    }
+    updateLangBarIcon();
 }
 
 bool CPinyinTextService::shouldHandleDoublePinyinSemicolon() {
@@ -2392,9 +2492,24 @@ bool CPinyinTextService::shouldHandleDoublePinyinSemicolon() {
         m_engine.encodeWithExplicitBoundaries(), m_engine.m_pSettings->doublePinyinScheme);
 }
 
+bool CPinyinTextService::canStartDoublePinyinVMode(
+    DWORD vk,
+    bool shiftDown,
+    bool ctrlDown,
+    bool altDown,
+    bool winDown,
+    bool chineseMode,
+    bool capsLock) const {
+    return chineseMode && !capsLock && shiftDown && !ctrlDown && !altDown &&
+           !winDown && vk == 'V' && m_settings.enableVMode &&
+           m_engine.m_pSettings &&
+           m_engine.m_pSettings->inputMode == InputMode::DoublePinyin &&
+           !m_engine.hasInput();
+}
+
 void CPinyinTextService::showCandidateWindow() {
     if (!m_candidateWin.m_hwnd) return;
-    m_candidateWin.show(m_engine.getPageCandidates(), m_engine.m_pageIndex);
+    m_candidateWin.show(m_engine.getPageCandidates());
 }
 
 void CPinyinTextService::hideCandidateWindow() {
@@ -2410,6 +2525,32 @@ void CPinyinTextService::requestCompositionUpdate(ITfContext* pContext) {
     pContext->RequestEditSession(m_clientId,
         new CPinyinEditSession(this),
         TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+}
+
+void CPinyinTextService::appendInputCharacter(
+    char ch, bool preserveCase, ITfContext* pContext) {
+    m_candidateNavigationActive = false;
+    if (preserveCase) {
+        m_engine.addVModeChar(ch);
+    } else {
+        m_engine.addChar(ch);
+    }
+    showCandidateWindow();
+
+    if (!pContext) return;
+    ITfDocumentMgr* pDocMgr = nullptr;
+    if (SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
+        ITfContext* pCtx = nullptr;
+        if (SUCCEEDED(pDocMgr->GetTop(&pCtx)) && pCtx) {
+            HRESULT hrSession = S_OK;
+            m_pendingAction = m_bComposing ? ACT_UPDATE : ACT_START;
+            pCtx->RequestEditSession(m_clientId,
+                    new CPinyinEditSession(this),
+                    TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+            pCtx->Release();
+        }
+        pDocMgr->Release();
+    }
 }
 
 bool CPinyinTextService::requestPartialCommit(const CommitPlan& plan) {
@@ -2437,6 +2578,7 @@ bool CPinyinTextService::requestPartialCommit(const CommitPlan& plan) {
 }
 
 void CPinyinTextService::handleKeyCommit(int candidateIndex) {
+    const bool vModeCandidate = m_engine.isVModeCandidatesActive();
     const std::optional<CommitPlan> plan =
         m_engine.prepareCandidateCommit(candidateIndex);
     if (plan && plan->partial) {
@@ -2448,9 +2590,10 @@ void CPinyinTextService::handleKeyCommit(int candidateIndex) {
 
     std::string text = m_engine.selectCandidate(candidateIndex);
     if (!text.empty()) {
-        text = wideToUtf8(convertForCommit(utf8ToWide(text)));
+        const std::wstring committed = formatCandidateForCommit(
+            utf8ToWide(text), vModeCandidate);
         m_candidateNavigationActive = false;
         hideCandidateWindow();
-        commitComposition(utf8ToWide(text));
+        commitComposition(committed);
     }
 }

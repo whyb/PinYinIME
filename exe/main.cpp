@@ -19,12 +19,15 @@
 #include "resource.h"
 #include "maintenance.h"
 
+PinyinSettings g_settings;
+
 namespace {
 static HINSTANCE g_hInst = nullptr;
 static HWND g_hWnd = nullptr;
 static ULONG_PTR g_gdiplusToken = 0;
 static UINT g_uMsgOpenSettings = 0;
 static UINT g_uMsgOpenFeedback = 0;
+static UINT g_uMsgSettingsChanged = 0;
 
 void EnsureHelperAutostart() {
     wchar_t exePath[MAX_PATH] = {};
@@ -44,6 +47,14 @@ void EnsureHelperAutostart() {
     RegCloseKey(key);
 }
 
+void ReloadSettingsFromDisk() {
+    pinyin_paths::EnsurePinyinDataDirectoriesW();
+    const std::string configPath =
+        pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
+    PinyinSettings latest;
+    if (latest.loadFromFile(configPath)) g_settings = latest;
+}
+
 void OpenFeedback(HWND owner) {
     ShellExecuteW(owner, L"open", L"https://github.com/whyb/PinYinIME/issues/",
                   nullptr, nullptr, SW_SHOWNORMAL);
@@ -58,6 +69,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         OpenFeedback(hwnd);
         return 0;
     }
+    if (g_uMsgSettingsChanged && msg == g_uMsgSettingsChanged) {
+        ReloadSettingsFromDisk();
+        return 0;
+    }
 
     switch (msg) {
     case WM_DESTROY:
@@ -69,7 +84,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 }
 
 void AllowCrossIntegrityMessages(HWND hwnd) {
-    const UINT messages[] = { g_uMsgOpenSettings, g_uMsgOpenFeedback };
+    const UINT messages[] = {
+        g_uMsgOpenSettings, g_uMsgOpenFeedback, g_uMsgSettingsChanged
+    };
     for (UINT message : messages) {
         if (message) {
             ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, nullptr);
@@ -90,8 +107,6 @@ void PostToExistingInstance(bool feedback) {
     }
 }
 } // namespace
-
-PinyinSettings g_settings;
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     bool trayOnly = false;
@@ -170,6 +185,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     g_uMsgOpenSettings = RegisterWindowMessageW(PinyinIME_MSG_OPEN_SETTINGS);
     g_uMsgOpenFeedback = RegisterWindowMessageW(PinyinIME_MSG_OPEN_FEEDBACK);
+    g_uMsgSettingsChanged = RegisterWindowMessageW(PinyinIME_MSG_SETTINGS_CHANGED);
 
     WNDCLASSEXW windowClass = {};
     windowClass.cbSize = sizeof(windowClass);

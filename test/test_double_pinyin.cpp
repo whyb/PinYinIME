@@ -294,6 +294,63 @@ void TestDisplayBufferMatchesInputMode() {
         "mode change refreshes derived lookup key for existing input");
 }
 
+void TestFileReloadPreservesSession() {
+    char tempDir[MAX_PATH] = {};
+    if (GetTempPathA(MAX_PATH, tempDir) == 0) {
+        Expect(false, "reload test obtains temp directory");
+        return;
+    }
+    const std::string path = std::string(tempDir) +
+        "pinyinime_engine_reload_" + std::to_string(GetCurrentProcessId()) + ".json";
+
+    PinyinSettings settings;
+    settings.inputMode = InputMode::FullPinyin;
+    settings.doublePinyinScheme = DoublePinyinScheme::Natural;
+    settings.candidateCount = 3;
+
+    PinyinEngine engine;
+    engine.setSettings(&settings);
+    engine.m_userDict["nihao"] = {{"你好", 1000}};
+    engine.m_userDictEpoch = 1;
+    engine.session().replaceRawInputForTest("ni'haoni", 7);
+    engine.updateCandidates();
+
+    const std::string rawBefore = engine.session().rawInput();
+    ExpectEqual(engine.displayBuffer(), "ni'hao'ni",
+                "full-pinyin projection is active before reload");
+    const auto boundariesBefore = engine.session().explicitBoundaries();
+    const std::size_t cursorBefore = engine.session().rawCursor();
+    engine.m_pageIndex = 2;
+
+    PinyinSettings updated = settings;
+    updated.inputMode = InputMode::DoublePinyin;
+    updated.doublePinyinScheme = DoublePinyinScheme::Flypy;
+    updated.candidateCount = 9;
+    updated.fuzzyZ_Zh = true;
+    updated.mixedChineseEnglishInput = true;
+    Expect(updated.saveToFile(path), "reload settings fixture saves");
+
+    Expect(engine.reloadSettings(path), "engine reloads settings from file");
+    Expect(engine.session().inputMode() == InputMode::DoublePinyin,
+           "file reload updates cached input mode");
+    Expect(engine.session().doublePinyinScheme() == DoublePinyinScheme::Flypy,
+           "file reload updates cached double-pinyin scheme");
+    ExpectEqual(engine.session().rawInput(), rawBefore,
+                "file reload preserves raw input");
+    Expect(engine.session().explicitBoundaries() == boundariesBefore,
+           "file reload preserves explicit boundaries");
+    Expect(engine.session().rawCursor() == cursorBefore,
+           "file reload preserves raw cursor");
+    Expect(engine.m_pageIndex == 0,
+           "file reload resets page after candidate settings change");
+    ExpectEqual(engine.displayBuffer(), "ni'haoni",
+                "file reload rebuilds display projection for double pinyin");
+    Expect(engine.m_pSettings && engine.m_pSettings->candidateCount == 9,
+           "file reload updates backing settings object");
+
+    DeleteFileA(path.c_str());
+}
+
 void TestFuzzyVariantRules() {
     PinyinSettings settings;
     PinyinEngine engine;
@@ -456,6 +513,7 @@ int main() {
     TestApostropheAndIncompleteInput();
     TestStrictDecoding();
     TestDisplayBufferMatchesInputMode();
+    TestFileReloadPreservesSession();
     TestFuzzyVariantRules();
     TestLearnedCandidateKeepsMergedFrequency();
     TestCandidatePoolParity();

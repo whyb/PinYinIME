@@ -37,6 +37,9 @@ struct CandidateMeta {
     CandidateSpan consumed_syllable;
     CandidateScoreDetail score;
     std::uint64_t stable_id = 0;
+    // Smart emoji/others candidates are deterministic extras and must not be
+    // persisted as learned words for the original pinyin key.
+    bool suppress_learning = false;
 };
 
 inline std::uint64_t MakeStableCandidateId(

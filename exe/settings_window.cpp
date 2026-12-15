@@ -18,6 +18,7 @@
 
 #include "../shared/candidate_renderer.h"
 #include "../shared/dpi_helper.h"
+#include "../shared/emoji_text_renderer.h"
 #include "../shared/ime_ipc.h"
 #include "../shared/theme_utils.h"
 #include "../shared/utf_utils.h"
@@ -59,6 +60,9 @@ enum UiId : int {
     MixedChineseEnglishControl,
     VerticalLayoutControl,
     ChinesePunctuationControl,
+    SmartCandidateEmojiControl,
+    SmartCandidateOthersControl,
+    EnableVModeControl,
 
     SkinControl = 300,
     CustomColorControl,
@@ -461,14 +465,20 @@ struct SettingsWindow::Impl {
 
         if (panel == GeneralPanel) {
             AddControl(InputModeControl, UiKind::Segment,
-                       MakeRect(468, 142, 632, 174, dpi), panel);
+                       MakeRect(468, 142, 632, 170, dpi), panel);
             AddControl(DoubleSchemeControl, UiKind::Combo,
-                       MakeRect(468, 184, 632, 216, dpi), panel,
+                       MakeRect(468, 176, 632, 204, dpi), panel,
                        settings.inputMode != InputMode::DoublePinyin);
             AddControl(ChinesePunctuationControl, UiKind::Switch,
-                       MakeRect(224, 282, 650, 312, dpi), panel);
+                       MakeRect(224, 264, 650, 292, dpi), panel);
             AddControl(ConversionControl, UiKind::Combo,
-                       MakeRect(284, 320, 456, 352, dpi), panel);
+                       MakeRect(284, 296, 456, 326, dpi), panel);
+            AddControl(SmartCandidateEmojiControl, UiKind::Switch,
+                       MakeRect(224, 330, 650, 358, dpi), panel);
+            AddControl(SmartCandidateOthersControl, UiKind::Switch,
+                       MakeRect(224, 362, 650, 390, dpi), panel);
+            AddControl(EnableVModeControl, UiKind::Switch,
+                       MakeRect(224, 394, 650, 422, dpi), panel);
         } else if (panel == AppearancePanel) {
             AddControl(SkinControl, UiKind::Combo,
                        MakeRect(282, 278, 414, 308, dpi), panel);
@@ -704,6 +714,9 @@ struct SettingsWindow::Impl {
         case TraditionalHotkeyControl: return settings.enableTraditionalHotkey;
         case VerticalLayoutControl: return settings.verticalLayout;
         case ChinesePunctuationControl: return settings.chinesePunctuation;
+        case SmartCandidateEmojiControl: return settings.smartCandidateEmoji;
+        case SmartCandidateOthersControl: return settings.smartCandidateOthers;
+        case EnableVModeControl: return settings.enableVMode;
         case MixedChineseEnglishControl: return settings.mixedChineseEnglishInput;
         case ShowGearControl: return settings.showSettingsGear;
         case RoundedCornerControl: return settings.roundedCorner;
@@ -741,6 +754,9 @@ struct SettingsWindow::Impl {
             break;
         case VerticalLayoutControl: settings.verticalLayout = value; break;
         case ChinesePunctuationControl: settings.chinesePunctuation = value; break;
+        case SmartCandidateEmojiControl: settings.smartCandidateEmoji = value; break;
+        case SmartCandidateOthersControl: settings.smartCandidateOthers = value; break;
+        case EnableVModeControl: settings.enableVMode = value; break;
         case MixedChineseEnglishControl: settings.mixedChineseEnglishInput = value; break;
         case ShowGearControl: settings.showSettingsGear = value; break;
         case RoundedCornerControl: settings.roundedCorner = value; break;
@@ -773,6 +789,9 @@ struct SettingsWindow::Impl {
         case TraditionalHotkeyControl: return L"启用";
         case VerticalLayoutControl: return L"竖排候选框";
         case ChinesePunctuationControl: return L"中文标点";
+        case SmartCandidateEmojiControl: return L"智能候选emoji符号";
+        case SmartCandidateOthersControl: return L"智能候选月份偏旁叠字等";
+        case EnableVModeControl: return L"开启V模式";
         case MixedChineseEnglishControl: return L"中英文混合输入";
         case ShowGearControl: return L"显示设置齿轮";
         case RoundedCornerControl: return L"圆角候选框";
@@ -1095,25 +1114,28 @@ struct SettingsWindow::Impl {
 
     void DrawGeneralPanel(HDC hdc) {
         DrawSectionHeader(hdc, L"常规输入", L"配置拼音方案与基础输入行为");
-        DrawCard(hdc, MakeRect(208, 112, 684, 240, dpi));
+        DrawCard(hdc, MakeRect(208, 112, 684, 228, dpi));
         DrawTextLine(hdc, L"输入方案", MakeRect(224, 120, 420, 142, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"输入方式", MakeRect(224, 142, 400, 174, dpi),
+        DrawTextLine(hdc, L"输入方式", MakeRect(224, 142, 400, 170, dpi),
                      fontBody, theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"双拼方案", MakeRect(224, 184, 400, 216, dpi),
+        DrawTextLine(hdc, L"双拼方案", MakeRect(224, 176, 400, 204, dpi),
                      fontBody, settings.inputMode == InputMode::DoublePinyin ? theme.muted : theme.disabled,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, settings.inputMode == InputMode::DoublePinyin
                           ? L"选中方案后立即生效"
                           : L"切换到“双拼”后可选",
-                     MakeRect(430, 216, 632, 236, dpi), fontTiny, theme.muted,
+                     MakeRect(430, 204, 632, 222, dpi), fontTiny, theme.muted,
                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        DrawCard(hdc, MakeRect(208, 254, 684, 370, dpi));
-        DrawTextLine(hdc, L"输入行为", MakeRect(224, 262, 450, 284, dpi),
+        DrawCard(hdc, MakeRect(208, 234, 684, 444, dpi));
+        DrawTextLine(hdc, L"输入行为", MakeRect(224, 240, 450, 262, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"繁体", MakeRect(224, 320, 276, 352, dpi),
+        DrawTextLine(hdc, L"繁体", MakeRect(224, 296, 276, 326, dpi),
                      fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextLine(hdc, L"全拼输入v，双拼输入Shift+V，可键入各种特殊符号",
+                     MakeRect(224, 422, 650, 440, dpi), fontTiny, theme.muted,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     void DrawAppearancePanel(HDC hdc) {
@@ -1621,6 +1643,9 @@ struct SettingsWindow::Impl {
         case TraditionalHotkeyControl:
         case VerticalLayoutControl:
         case ChinesePunctuationControl:
+        case SmartCandidateEmojiControl:
+        case SmartCandidateOthersControl:
+        case EnableVModeControl:
         case MixedChineseEnglishControl:
         case ShowGearControl:
         case RoundedCornerControl:
@@ -2048,6 +2073,8 @@ bool SettingsWindow::activateExisting() {
 
 void SettingsWindow::show(HINSTANCE instance, HWND parent, SettingsWindowCallbacks callbacks) {
     if (activateExisting()) return;
+    pinyin_emoji::initialize(pinyin_paths::JoinPath(
+        pinyin_paths::ModuleDirectoryW(instance), L"cn_dicts\\Twemoji.Mozilla.ttf"));
     if (!callbacks.persistSettings) callbacks.persistSettings = DefaultPersistSettings;
     if (!callbacks.settingsChanged) callbacks.settingsChanged = DefaultNotifySettingsChanged;
     if (!callbacks.openUserDictionary) callbacks.openUserDictionary = DefaultOpenUserDictionary;

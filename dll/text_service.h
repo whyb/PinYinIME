@@ -29,6 +29,8 @@
 #include "candidate_window.h"
 #include "composition_controller.h"
 #include "opencc_converter.h"
+#include "smart_candidate_decorator.h"
+#include "symbols_v_repository.h"
 
 // ==================== 前向声明 ====================
 class CPinyinTextService;
@@ -214,6 +216,8 @@ private:
     CandidateWindow m_candidateWin;
     PinyinSettings m_settings;
     OpenCCConverter m_opencc;
+    SmartCandidateDecorator m_smartCandidates;
+    SymbolsVRepository m_symbolsV;
     ULONG_PTR m_gdiplusToken;
     ITfLangBarItemSink* m_pLangBarItemSink;
     DWORD m_dwLangBarSinkCookie;
@@ -316,11 +320,16 @@ public:
 
     // 辅助
     void loadSettings();
+    void handleSettingsChanged();
     std::wstring convertForDisplay(const std::wstring& text);
     std::wstring convertForCommit(const std::wstring& text);
+    std::wstring formatCandidateForCommit(
+        const std::wstring& sourceText,
+        bool vModeCandidate);
     void showCandidateWindow();
     void hideCandidateWindow();
     void requestCompositionUpdate(ITfContext* pContext);
+    void appendInputCharacter(char ch, bool preserveCase, ITfContext* pContext);
     bool requestPartialCommit(const CommitPlan& plan);
     bool performPartialCommit(
         ITfContext* pContext,
@@ -328,6 +337,14 @@ public:
         const CommitPlan& plan);
     void handleKeyCommit(int candidateIndex);
     bool shouldHandleDoublePinyinSemicolon();
+    bool canStartDoublePinyinVMode(
+        DWORD vk,
+        bool shiftDown,
+        bool ctrlDown,
+        bool altDown,
+        bool winDown,
+        bool chineseMode,
+        bool capsLock) const;
 
     bool addLangBarItem();
     void removeLangBarItem();

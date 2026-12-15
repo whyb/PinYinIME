@@ -38,6 +38,20 @@ jobs:
             }
           }
 
+      - name: Verify V-mode and smart-candidate dictionaries
+        shell: pwsh
+        run: |
+          $files = @(
+            "rime-ice\symbols_v.yaml", "rime-ice\symbols_caps_v.yaml",
+            "rime-ice\opencc\emoji.txt", "rime-ice\opencc\others.txt",
+            "assets\Twemoji.Mozilla.ttf", "assets\TWEMOJI_LICENSE.md"
+          )
+          foreach ($file in $files) {
+            if (!(Test-Path $file)) {
+              throw "missing runtime dictionary source: $file"
+            }
+          }
+
       - name: Resolve version
         id: version
         shell: pwsh
@@ -66,6 +80,16 @@ jobs:
             PinyinIMEInstaller PinyinIMEUninstaller
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          $cnDicts = "build\Release\cn_dicts"
+          foreach ($name in @(
+            "symbols_v.yaml", "symbols_caps_v.yaml", "emoji.txt", "others.txt",
+            "Twemoji.Mozilla.ttf"
+          )) {
+            if (!(Test-Path (Join-Path $cnDicts $name))) {
+              throw "missing build cn_dicts resource: $name"
+            }
+          }
+
       - name: Build test dictionary
         shell: pwsh
         run: |
@@ -78,7 +102,8 @@ jobs:
           cmake --build build --config Release --target `
             test_double_pinyin test_double_pinyin_dict test_pinyin_settings `
             test_compose test_partial test_user_dict test_opencc_conversion `
-            test_candidate_policy test_composition_dict test_dictionary_compile_policy
+            test_candidate_policy test_composition_dict test_dictionary_compile_policy `
+            test_symbols_v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $tests = @(
@@ -90,7 +115,8 @@ jobs:
             'build\Release\test\Release\test_user_dict.exe',
             'build\Release\test\Release\test_candidate_policy.exe',
             'build\Release\test\Release\test_composition_dict.exe',
-            'build\Release\test\Release\test_dictionary_compile_policy.exe'
+            'build\Release\test\Release\test_dictionary_compile_policy.exe',
+            'build\Release\test\Release\test_symbols_v.exe'
           )
           foreach ($test in $tests) {
             & $test
@@ -118,6 +144,19 @@ jobs:
             if (!(Test-Path (Join-Path $opencc $name))) {
               throw "missing OpenCC runtime resource: $name"
             }
+          }
+
+          $cnDicts = "build\package\PinyinIME\cn_dicts"
+          foreach ($name in @(
+            "symbols_v.yaml", "symbols_caps_v.yaml", "emoji.txt", "others.txt",
+            "Twemoji.Mozilla.ttf"
+          )) {
+            if (!(Test-Path (Join-Path $cnDicts $name))) {
+              throw "missing packaged cn_dicts resource: $name"
+            }
+          }
+          if (!(Test-Path "build\package\PinyinIME\TWEMOJI_LICENSE.md")) {
+            throw "missing packaged Twemoji license"
           }
 
           $installer = "build\Release\installer.exe"

@@ -77,7 +77,19 @@ set(SHARED_HEADERS
     shared/theme_utils.h
     shared/ui_utils.h
     shared/candidate_renderer.h
+    shared/emoji_text_renderer.h
     shared/chinese_punctuation.h
+)
+
+# Runtime dictionaries copied to ./cn_dicts next to PinyinIME.exe and
+# PinyinIMETSF.dll. These are consumed directly by our parsers and emoji
+# renderer.
+set(PINYINIME_CN_DICT_RESOURCE_FILES
+    "${CMAKE_SOURCE_DIR}/rime-ice/symbols_v.yaml"
+    "${CMAKE_SOURCE_DIR}/rime-ice/symbols_caps_v.yaml"
+    "${CMAKE_SOURCE_DIR}/rime-ice/opencc/emoji.txt"
+    "${CMAKE_SOURCE_DIR}/rime-ice/opencc/others.txt"
+    "${CMAKE_SOURCE_DIR}/assets/Twemoji.Mozilla.ttf"
 )
 
 # ==================== DLL: PinyinIMETSF.dll ====================
@@ -94,7 +106,10 @@ set(DLL_SOURCES
     dll/trie_dict.cpp
     dll/shm_dict.cpp
     dll/opencc_converter.cpp
+    dll/smart_candidate_decorator.cpp
+    dll/symbols_v_repository.cpp
     shared/candidate_renderer.cpp
+    shared/emoji_text_renderer.cpp
 )
 
 set(DLL_HEADERS
@@ -115,6 +130,9 @@ set(DLL_HEADERS
     dll/trie_dict.h
     dll/shm_dict.h
     dll/opencc_converter.h
+    dll/smart_candidate_decorator.h
+    dll/symbols_v_repository.h
+    dll/text_resource_io.h
 )
 
 add_library(PinyinIMETSF SHARED ${DLL_SOURCES} ${DLL_HEADERS} dll/PinyinIMETSF.def dll/PinyinIMETSF.rc)
@@ -129,7 +147,7 @@ target_include_directories(PinyinIMETSF PRIVATE
 target_link_libraries(PinyinIMETSF PRIVATE
     user32 gdi32 kernel32 imm32 comctl32 shell32
     oleacc ole32 oleaut32 UIAutomationCore
-    gdiplus advapi32
+    gdiplus advapi32 d2d1 dwrite windowscodecs
     OpenCC::OpenCC
 )
 
@@ -147,6 +165,9 @@ add_custom_command(TARGET PinyinIMETSF POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_SOURCE_DIR}/rime-ice/en_dicts"
         "$<TARGET_FILE_DIR:PinyinIMETSF>/en_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${PINYINIME_CN_DICT_RESOURCE_FILES}
+        "$<TARGET_FILE_DIR:PinyinIMETSF>/cn_dicts"
     COMMENT "Copying rime-ice dictionaries to DLL output..."
 )
 
@@ -156,6 +177,7 @@ set(EXE_SOURCES
     exe/settings_window.cpp
     exe/PinyinIME.rc
     shared/candidate_renderer.cpp
+    shared/emoji_text_renderer.cpp
 )
 
 set(EXE_HEADERS
@@ -181,7 +203,7 @@ target_include_directories(PinyinIME PRIVATE
 
 target_link_libraries(PinyinIME PRIVATE
     user32 gdi32 kernel32 comctl32 shell32 comdlg32
-    ole32 oleaut32 gdiplus advapi32 taskschd
+    ole32 oleaut32 gdiplus advapi32 taskschd d2d1 dwrite windowscodecs
 )
 
 set_target_properties(PinyinIME PROPERTIES
@@ -213,6 +235,9 @@ add_custom_command(TARGET PinyinIME POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_SOURCE_DIR}/rime-ice/en_dicts"
         "$<TARGET_FILE_DIR:PinyinIME>/en_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${PINYINIME_CN_DICT_RESOURCE_FILES}
+        "$<TARGET_FILE_DIR:PinyinIME>/cn_dicts"
     ${PINYINIME_BATCH_COPY_COMMANDS}
     COMMENT "Copying rime-ice dictionaries and optional batch files to EXE output..."
 )
@@ -433,6 +458,18 @@ add_custom_target(opencc_ocd2_dictionaries ALL
 add_dependencies(opencc_ocd2_dictionaries Dictionaries)
 add_dependencies(opencc_runtime_resources opencc_ocd2_dictionaries)
 
+set(PINYINIME_CN_DICT_RUNTIME "${CMAKE_BINARY_DIR}/cn_dicts_runtime")
+add_custom_target(cn_dict_runtime_resources
+    SOURCES ${PINYINIME_CN_DICT_RESOURCE_FILES}
+    COMMAND ${CMAKE_COMMAND} -E rm -rf "${PINYINIME_CN_DICT_RUNTIME}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PINYINIME_CN_DICT_RUNTIME}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${PINYINIME_CN_DICT_RESOURCE_FILES}
+        "${PINYINIME_CN_DICT_RUNTIME}"
+    COMMENT "Staging smart-candidate and V-mode dictionaries..."
+    VERBATIM
+)
+
 # Local convenience target: stage the exact machine-wide payload, then append it
 # to the installer executable. CI invokes the same script with the tag version.
 set(PINYINIME_LOCAL_STAGE "${CMAKE_BINARY_DIR}/package/PinyinIME")
@@ -447,9 +484,11 @@ add_custom_target(installer_payload
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:dict_compiler>" "${PINYINIME_LOCAL_STAGE}/dict_compiler.exe"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMEUninstaller>" "${PINYINIME_LOCAL_STAGE}/uninstaller.exe"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts" "${PINYINIME_LOCAL_STAGE}/cn_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PINYINIME_CN_DICT_RESOURCE_FILES} "${PINYINIME_LOCAL_STAGE}/cn_dicts"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/rime-ice/en_dicts" "${PINYINIME_LOCAL_STAGE}/en_dicts"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${PINYINIME_OPENCC_RUNTIME}" "${PINYINIME_LOCAL_STAGE}/opencc"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${PINYINIME_LOCAL_STAGE}/LICENSE"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/assets/TWEMOJI_LICENSE.md" "${PINYINIME_LOCAL_STAGE}/TWEMOJI_LICENSE.md"
     DEPENDS PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler PinyinIMEUninstaller opencc_runtime_resources
     COMMENT "Staging PinyinIME installer payload..."
     VERBATIM
@@ -471,6 +510,9 @@ add_executable(test_opencc_conversion
     test/test_opencc_conversion.cpp
     dll/opencc_converter.cpp
     dll/opencc_converter.h
+    dll/smart_candidate_decorator.cpp
+    dll/smart_candidate_decorator.h
+    dll/text_resource_io.h
     shared/pinyin_settings.h
     shared/utf_utils.h
     shared/runtime_paths.h
@@ -486,7 +528,46 @@ set_target_properties(test_opencc_conversion PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
-add_dependencies(test_opencc_conversion opencc_runtime_resources)
+add_dependencies(test_opencc_conversion opencc_runtime_resources cn_dict_runtime_resources)
+
+# V-mode YAML parser, exact key lookup, pagination and commit behavior tests.
+add_executable(test_symbols_v
+    test/test_symbols_v.cpp
+    dll/symbols_v_repository.cpp
+    dll/symbols_v_repository.h
+    dll/smart_candidate_decorator.cpp
+    dll/smart_candidate_decorator.h
+    dll/text_resource_io.h
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/incremental_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/candidate_meta.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/incremental_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
+    shared/pinyin_syllables.h
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
+)
+target_include_directories(test_symbols_v PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+set_target_properties(test_symbols_v PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+add_dependencies(test_symbols_v cn_dict_runtime_resources)
 
 # ==================== Tests ====================
 # Test dict service (isolated IPC names, no conflict with production)
@@ -594,6 +675,11 @@ add_executable(test_double_pinyin
     dll/candidate_assembler.h
     dll/composition_controller.h
     dll/context_model.h
+    dll/symbols_v_repository.cpp
+    dll/symbols_v_repository.h
+    dll/smart_candidate_decorator.cpp
+    dll/smart_candidate_decorator.h
+    dll/text_resource_io.h
     shared/double_pinyin.h
     shared/double_pinyin_tables_generated.h
     shared/pinyin_syllables.h
@@ -930,6 +1016,11 @@ add_executable(test_user_dict
     dll/candidate_assembler.h
     dll/composition_controller.h
     dll/context_model.h
+    dll/symbols_v_repository.cpp
+    dll/symbols_v_repository.h
+    dll/smart_candidate_decorator.cpp
+    dll/smart_candidate_decorator.h
+    dll/text_resource_io.h
     dll/pinyin_engine.h
     dll/dict_client.h
     dll/ipc_client.h
@@ -1073,6 +1164,10 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts/
     DESTINATION cn_dicts
     FILES_MATCHING PATTERN "*.dict.yaml"
 )
+
+install(FILES ${PINYINIME_CN_DICT_RESOURCE_FILES} DESTINATION cn_dicts)
+
+install(FILES ${CMAKE_SOURCE_DIR}/assets/TWEMOJI_LICENSE.md DESTINATION .)
 
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/rime-ice/en_dicts/
     DESTINATION en_dicts

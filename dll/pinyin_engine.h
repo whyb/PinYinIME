@@ -29,6 +29,8 @@
 #include "lattice_decoder.h"
 #include "incremental_decoder.h"
 #include "syllable_graph.h"
+#include "symbols_v_repository.h"
+#include "smart_candidate_decorator.h"
 #include "../shared/pinyin_settings.h"
 #include "../shared/double_pinyin.h"
 #include "../shared/utf_utils.h"
@@ -55,6 +57,9 @@ public:
     std::string m_lookupKey;
     std::vector<CandidateMeta> m_candidates;
     int m_pageIndex = 0;
+    const SymbolsVRepository* m_symbolsV = nullptr;
+    const SmartCandidateDecorator* m_smartCandidates = nullptr;
+    bool m_vModeCandidates = false;
     bool m_userDictDirty = false;
     static constexpr int USER_WEIGHT_INITIAL = 1000;
     static constexpr int USER_WEIGHT_INCREMENT = 1000;
@@ -62,6 +67,8 @@ public:
     static constexpr int USER_WEIGHT_LEGACY_MAX = 4000;
     static constexpr int USER_WEIGHT_DECAY_DIVISOR = 4;
     PinyinSettings* m_pSettings = nullptr;
+    std::uint32_t m_appliedPolicyBits = 0;
+    int m_appliedCandidateCount = 5;
     struct SyllableCacheStats {
         std::uint64_t hits = 0;
         std::uint64_t misses = 0;
@@ -100,20 +107,58 @@ public:
     std::string m_lastStableLeadingText;
     bool m_lastCandidateWasComplete = false;
     bool m_lastCandidateWasPredictive = false;
+    static std::uint32_t candidatePolicyBits(const PinyinSettings* settings) {
+        std::uint32_t policy = 0;
+        if (!settings) return policy;
+        policy |= settings->mixedChineseEnglishInput ? (1u << 0) : 0u;
+        policy |= settings->fuzzyZ_Zh ? (1u << 1) : 0u;
+        policy |= settings->fuzzyC_Ch ? (1u << 2) : 0u;
+        policy |= settings->fuzzyS_Sh ? (1u << 3) : 0u;
+        policy |= settings->fuzzyN_L ? (1u << 4) : 0u;
+        policy |= settings->fuzzyF_H ? (1u << 5) : 0u;
+        policy |= settings->fuzzyR_L ? (1u << 6) : 0u;
+        policy |= settings->fuzzyAn_Ang ? (1u << 7) : 0u;
+        policy |= settings->fuzzyEn_Eng ? (1u << 8) : 0u;
+        policy |= settings->fuzzyIn_Ing ? (1u << 9) : 0u;
+        policy |= settings->fuzzyHuang_Wang ? (1u << 10) : 0u;
+        policy |= settings->enableVMode ? (1u << 11) : 0u;
+        policy |= settings->smartCandidateEmoji ? (1u << 12) : 0u;
+        policy |= settings->smartCandidateOthers ? (1u << 13) : 0u;
+        return policy;
+    }
+
+    static int normalizedCandidateCount(const PinyinSettings* settings) {
+        const int count = settings ? settings->candidateCount : 5;
+        return (count >= 3 && count <= 9) ? count : 5;
+    }
+
     void setSettings(PinyinSettings* p) {
         const bool modeChanged =
             !p ||
             m_session.inputMode() != p->inputMode ||
             m_session.doublePinyinScheme() != p->doublePinyinScheme;
+        const std::uint32_t policyBits = candidatePolicyBits(p);
+        const int candidateCount = normalizedCandidateCount(p);
+        const bool policyChanged = m_appliedPolicyBits != policyBits;
+        const bool candidateCountChanged = m_appliedCandidateCount != candidateCount;
         m_pSettings = p;
-        if (!m_pSettings) return;
+        if (!m_pSettings) {
+            m_appliedPolicyBits = 0;
+            m_appliedCandidateCount = 5;
+            return;
+        }
+        m_appliedPolicyBits = policyBits;
+        m_appliedCandidateCount = candidateCount;
         m_session.setInputMode(m_pSettings->inputMode, m_pSettings->doublePinyinScheme);
-        if (modeChanged) {
+        const bool recomputeCandidates =
+            modeChanged || policyChanged || candidateCountChanged;
+        if (recomputeCandidates) {
             m_incrementalDecoder.reset();
             clearCandidateCache();
             resetContinuationState();
+            m_pageIndex = 0;
         }
-        if (modeChanged && m_session.hasInput()) UpdateCandidatesFromEdit();
+        if (recomputeCandidates && m_session.hasInput()) UpdateCandidatesFromEdit();
     }
 
     const SyllableCacheStats& syllableCacheStats() const {
@@ -133,17 +178,32 @@ public:
 
     bool hasInput() const { return m_session.hasInput(); }
     std::string rawInput() const { return m_session.rawInput(); }
+    bool isVModeInputActive() const {
+        if (!m_pSettings || !m_pSettings->enableVMode || !m_session.hasInput()) {
+            return false;
+        }
+        const std::string& raw = m_session.rawInput();
+        if (raw.empty()) return false;
+        if (m_pSettings->inputMode == InputMode::FullPinyin) return raw.front() == 'v';
+        if (m_pSettings->inputMode == InputMode::DoublePinyin) return raw.front() == 'V';
+        return false;
+    }
+    bool isVModeCandidatesActive() const { return m_vModeCandidates; }
+    void setSymbolsV(const SymbolsVRepository* symbols) {
+        m_symbolsV = symbols;
+        if (m_symbolsV && m_session.hasInput()) UpdateCandidatesFromEdit();
+    }
+    void setSmartCandidates(const SmartCandidateDecorator* smartCandidates) {
+        m_smartCandidates = smartCandidates;
+        if (m_smartCandidates && m_session.hasInput()) UpdateCandidatesFromEdit();
+    }
     size_t rawCursor() const { return m_session.rawCursor(); }
     size_t displayCursorOffset() const { return m_session.displayCursorOffset(); }
     uint64_t generation() const { return m_session.generation(); }
     uint64_t commitGeneration() const { return m_session.commitGeneration(); }
 
     int getPageSize() const {
-        if (m_pSettings) {
-            int cnt = m_pSettings->candidateCount;
-            return (cnt >= 3 && cnt <= 9) ? cnt : 5;
-        }
-        return 5;
+        return normalizedCandidateCount(m_pSettings);
     }
 
     void init() {
@@ -151,16 +211,19 @@ public:
         loadUserDict();
     }
 
-    bool reloadSettings() {
+    bool reloadSettings(const std::string& path) {
         if (!m_pSettings) return false;
         PinyinSettings loaded;
-        pinyin_paths::EnsurePinyinDataDirectoriesW();
-        const std::string path = pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW());
         if (!loaded.loadFromFile(path)) return false;
         *m_pSettings = loaded;
-        m_session.setInputMode(m_pSettings->inputMode, m_pSettings->doublePinyinScheme);
-        clear();
+        setSettings(m_pSettings);
         return true;
+    }
+
+    bool reloadSettings() {
+        pinyin_paths::EnsurePinyinDataDirectoriesW();
+        return reloadSettings(
+            pinyin_paths::Utf8FromWide(pinyin_paths::GetPinyinSettingsPathW()));
     }
 
     void shutdown() {
@@ -405,20 +468,7 @@ public:
     }
 
     std::string makeCandidateCacheKey(const std::string& lookup) const {
-        std::uint32_t policy = 0;
-        if (m_pSettings) {
-            policy |= m_pSettings->mixedChineseEnglishInput ? (1u << 0) : 0u;
-            policy |= m_pSettings->fuzzyZ_Zh ? (1u << 1) : 0u;
-            policy |= m_pSettings->fuzzyC_Ch ? (1u << 2) : 0u;
-            policy |= m_pSettings->fuzzyS_Sh ? (1u << 3) : 0u;
-            policy |= m_pSettings->fuzzyN_L ? (1u << 4) : 0u;
-            policy |= m_pSettings->fuzzyF_H ? (1u << 5) : 0u;
-            policy |= m_pSettings->fuzzyR_L ? (1u << 6) : 0u;
-            policy |= m_pSettings->fuzzyAn_Ang ? (1u << 7) : 0u;
-            policy |= m_pSettings->fuzzyEn_Eng ? (1u << 8) : 0u;
-            policy |= m_pSettings->fuzzyIn_Ing ? (1u << 9) : 0u;
-            policy |= m_pSettings->fuzzyHuang_Wang ? (1u << 10) : 0u;
-        }
+        const std::uint32_t policy = candidatePolicyBits(m_pSettings);
         const ContextState& context = m_session.contextState();
         std::vector<std::pair<std::string, double>> sortedHints(
             context.continuation_hints.begin(), context.continuation_hints.end());
@@ -530,6 +580,7 @@ public:
         m_lookupKey.clear();
         m_candidates.clear();
         m_pageIndex = 0;
+        m_vModeCandidates = false;
     }
 
     std::string displayBuffer() const {
@@ -538,6 +589,10 @@ public:
 
     void addChar(char c) {
         if (m_session.insert(c)) HandleEditEvent();
+    }
+
+    void addVModeChar(char c) {
+        if (m_session.insert(c, true)) HandleEditEvent();
     }
 
     void backspace() {
@@ -881,6 +936,7 @@ public:
         m_dict.trySwapBackground();  // 检查后台词库是否加载完成
         m_candidates.clear();
         m_pageIndex = 0;
+        m_vModeCandidates = false;
         if (!m_session.hasInput()) {
             m_lookupKey.clear();
             resetContinuationState();
@@ -888,6 +944,32 @@ public:
         }
 
         m_lookupKey.clear();
+        if (isVModeInputActive()) {
+            resetContinuationState();
+            const std::string& raw = m_session.rawInput();
+            const std::vector<std::string>* values = nullptr;
+            if (m_symbolsV) {
+                values = m_pSettings->inputMode == InputMode::FullPinyin
+                    ? m_symbolsV->findFullPinyin(raw)
+                    : m_symbolsV->findDoublePinyin(raw);
+            }
+            if (!values || values->empty()) return;
+            m_candidates.reserve(values->size());
+            for (std::size_t i = 0; i < values->size(); ++i) {
+                CandidateMeta candidate;
+                candidate.text = (*values)[i];
+                candidate.type = CandidateType::Fallback;
+                candidate.consumed_raw = CandidateSpan{0, raw.size(), true};
+                candidate.score.total_score =
+                    static_cast<double>(values->size() - i);
+                candidate.stable_id = MakeStableCandidateId(
+                    candidate.type, candidate.text,
+                    candidate.consumed_raw, candidate.consumed_syllable);
+                m_candidates.push_back(std::move(candidate));
+            }
+            m_vModeCandidates = true;
+            return;
+        }
         if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
             // Double-pinyin mode is strict: never fall back to treating the
             // raw scheme code as full pinyin.
@@ -1140,6 +1222,12 @@ public:
             16,
             48);
         m_candidates = std::move(assembled);
+        if (m_smartCandidates && m_pSettings) {
+            m_smartCandidates->insertAfterFirstPageMatches(
+                m_candidates,
+                static_cast<std::size_t>(getPageSize()),
+                *m_pSettings);
+        }
         rememberCandidateState(
             lookup, rawLength, completeKey, appendCompatible);
         if (!m_dictQueriesSucceeded) {
@@ -1220,6 +1308,7 @@ private:
             m_lookupKey.clear();
             m_candidates.clear();
             m_pageIndex = 0;
+            m_vModeCandidates = false;
             resetContinuationState();
             return;
         }
@@ -1255,6 +1344,11 @@ public:
             return std::nullopt;
         }
 
+        if (m_vModeCandidates) {
+            return CompositionController::Prepare(
+                m_session, std::string(), m_candidates[globalIdx], m_candidates);
+        }
+
         std::string lowerKey = m_lookupKey;
         if (lowerKey.empty()) {
             if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
@@ -1273,17 +1367,21 @@ public:
         if (!CompositionController::Apply(m_session, plan)) {
             return false;
         }
-        reinforceUserCandidate(plan.learning_key, plan.confirmed_text);
+        if (!m_vModeCandidates && !plan.candidate.suppress_learning) {
+            reinforceUserCandidate(plan.learning_key, plan.confirmed_text);
+        }
 
         if (plan.partial) {
             m_lookupKey.clear();
             m_candidates.clear();
             m_pageIndex = 0;
+            m_vModeCandidates = false;
             updateCandidates();
         } else {
             m_lookupKey.clear();
             m_candidates.clear();
             m_pageIndex = 0;
+            m_vModeCandidates = false;
         }
         return true;
     }
@@ -1292,20 +1390,23 @@ public:
         int globalIdx = m_pageIndex * getPageSize() + index;
         if (globalIdx < 0 || globalIdx >= (int)m_candidates.size()) return "";
         auto& selected = m_candidates[globalIdx];
-        std::string lowerKey = m_lookupKey;
-        if (lowerKey.empty()) {
-            if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
-                DoublePinyin::TryDecodeBest(
-                    m_session.encodeWithExplicitBoundaries(),
-                    m_pSettings->doublePinyinScheme, lowerKey);
-            } else {
-                lowerKey = DoublePinyin::NormalizeFullPinyin(m_session.rawInput());
+        const bool vMode = m_vModeCandidates;
+        if (!vMode && !selected.suppress_learning) {
+            std::string lowerKey = m_lookupKey;
+            if (lowerKey.empty()) {
+                if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
+                    DoublePinyin::TryDecodeBest(
+                        m_session.encodeWithExplicitBoundaries(),
+                        m_pSettings->doublePinyinScheme, lowerKey);
+                } else {
+                    lowerKey = DoublePinyin::NormalizeFullPinyin(m_session.rawInput());
+                }
             }
-        }
 
-        // Learning is memory-only here. Persistence is deferred to TSF
-        // Deactivate, so candidate commits never perform disk I/O.
-        reinforceUserCandidate(lowerKey, selected.text);
+            // Learning is memory-only here. Persistence is deferred to TSF
+            // Deactivate, so candidate commits never perform disk I/O.
+            reinforceUserCandidate(lowerKey, selected.text);
+        }
 
         // Committing is centralized in CPinyinTextService so normal and partial
         // commits use exactly one conversion pass.

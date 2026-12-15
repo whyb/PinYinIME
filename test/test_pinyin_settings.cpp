@@ -80,7 +80,10 @@ int main() {
             !oldSettings.enableTraditionalHotkey ||
             oldSettings.traditionalHotkeyLetter != 'H' ||
             oldSettings.conversionHotkeyTarget != ChineseConversion::OpenCCStandard ||
-            oldSettings.configVersion != 7) {
+            !oldSettings.smartCandidateEmoji ||
+            !oldSettings.smartCandidateOthers ||
+            !oldSettings.enableVMode ||
+            oldSettings.configVersion != 9) {
             std::fprintf(stderr, "FAIL: new hotkey defaults are incorrect\n");
             ++failures;
         }
@@ -104,6 +107,9 @@ int main() {
     saved.enableTraditionalHotkey = false;
     saved.traditionalHotkeyLetter = 'K';
     saved.conversionHotkeyTarget = ChineseConversion::Taiwan;
+    saved.smartCandidateEmoji = false;
+    saved.smartCandidateOthers = false;
+    saved.enableVMode = false;
     if (!saved.saveToFile(newPath)) {
         std::fprintf(stderr, "FAIL: save new config\n");
         ++failures;
@@ -122,6 +128,8 @@ int main() {
                    loaded.chineseEnglishShiftHotkey || !loaded.chineseEnglishCtrlHotkey ||
                    loaded.enableFullWidthHotkey || loaded.enableTraditionalHotkey ||
                    loaded.traditionalHotkeyLetter != 'K' ||
+                   loaded.smartCandidateEmoji || loaded.smartCandidateOthers ||
+                   loaded.enableVMode ||
                    loaded.conversionHotkeyTarget != ChineseConversion::Taiwan) {
             std::fprintf(stderr, "FAIL: new settings round-trip\n");
             ++failures;
@@ -155,6 +163,9 @@ int main() {
     jsonSettings.enableTraditionalHotkey = false;
     jsonSettings.traditionalHotkeyLetter = 'K';
     jsonSettings.conversionHotkeyTarget = ChineseConversion::HongKong;
+    jsonSettings.smartCandidateEmoji = false;
+    jsonSettings.smartCandidateOthers = false;
+    jsonSettings.enableVMode = false;
     if (!jsonSettings.saveToFile(jsonPath)) {
         std::fprintf(stderr, "FAIL: save JSON config\n");
         ++failures;
@@ -175,6 +186,8 @@ int main() {
                    loaded.chineseEnglishShiftHotkey || !loaded.chineseEnglishCtrlHotkey ||
                    loaded.enableFullWidthHotkey || loaded.enableTraditionalHotkey ||
                    loaded.traditionalHotkeyLetter != 'K' ||
+                   loaded.smartCandidateEmoji || loaded.smartCandidateOthers ||
+                   loaded.enableVMode ||
                    loaded.conversionHotkeyTarget != ChineseConversion::HongKong) {
             std::fprintf(stderr, "FAIL: JSON settings round-trip\n");
             ++failures;
@@ -199,7 +212,9 @@ int main() {
         } else if (loaded.candidateCount != 6 || loaded.followSystemTheme ||
                    !loaded.chineseEnglishShiftHotkey || loaded.chineseEnglishCtrlHotkey ||
                    !loaded.enableFullWidthHotkey || !loaded.enableTraditionalHotkey ||
-                   loaded.traditionalHotkeyLetter != 'H') {
+                   loaded.traditionalHotkeyLetter != 'H' ||
+                   !loaded.smartCandidateEmoji || !loaded.smartCandidateOthers ||
+                   !loaded.enableVMode) {
             std::fprintf(stderr, "FAIL: old JSON defaults\n");
             ++failures;
         }

@@ -166,3 +166,5 @@ cmake --build build --config Release --target package_installer
 本项目采用 **GNU General Public License v3.0 (GPL-3.0)** 授权，完整条款见 [LICENSE](LICENSE)。
 
 你可以自由使用、研究、修改和再分发本项目。分发修改后的版本时，需要继续以 GPL-3.0 授权，并按许可证要求提供对应的源代码。
+
+彩色 emoji 渲染使用 [Twemoji Mozilla](https://github.com/mozilla/twemoji-colr) 字体，Emoji 图形来自 [Twemoji](https://github.com/jdecked/twemoji)，按 CC-BY 4.0 授权；完整条款见 [assets/TWEMOJI_LICENSE.md](assets/TWEMOJI_LICENSE.md)。

@@ -158,7 +158,10 @@ private:
             L"opencc\\STPhrases_GeneratedFromRegionalPhrases.ocd2",
             L"opencc\\TWVariants.ocd2", L"opencc\\TWVariantsPhrases.ocd2",
             L"opencc\\TWPhrases.ocd2", L"opencc\\HKVariants.ocd2",
-            L"opencc\\HKVariantsPhrases.ocd2"
+            L"opencc\\HKVariantsPhrases.ocd2",
+            L"cn_dicts\\symbols_v.yaml", L"cn_dicts\\symbols_caps_v.yaml",
+            L"cn_dicts\\emoji.txt", L"cn_dicts\\others.txt",
+            L"cn_dicts\\Twemoji.Mozilla.ttf", L"TWEMOJI_LICENSE.md"
         };
         for (const wchar_t* name : required) {
             if (!FileExists(pinyin_paths::JoinPath(directory, name))) return false;

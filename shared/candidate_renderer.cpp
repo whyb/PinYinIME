@@ -1,4 +1,5 @@
 #include "candidate_renderer.h"
+#include "emoji_text_renderer.h"
 #include "ui_utils.h"
 
 #include <gdiplus.h>
@@ -102,7 +103,8 @@ CandidateRenderLayout MeasureCandidateWindow(HDC hdc,
     Graphics measureGraphics(hdc);
     measureGraphics.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
     measureGraphics.SetPixelOffsetMode(PixelOffsetModeNone);
-    Font font(settings.fontName.c_str(), static_cast<REAL>(S(settings.fontSize, dpi)),
+    const REAL fontSizePx = static_cast<REAL>(S(settings.fontSize, dpi));
+    Font font(settings.fontName.c_str(), fontSizePx,
               FontStyleRegular, UnitPixel);
     const REAL fontHeight = font.GetHeight(&measureGraphics);
 
@@ -326,7 +328,8 @@ void DrawCandidateWindow(Graphics& graphics,
     const int selectionRadius = settings.roundedCorner ? S(5, dpi) : 0;
     const BYTE candidateHoverAlpha = 28;  // ~11% inputColor over bgColor
 
-    Font font(settings.fontName.c_str(), static_cast<REAL>(S(settings.fontSize, dpi)),
+    const REAL fontSizePx = static_cast<REAL>(S(settings.fontSize, dpi));
+    Font font(settings.fontName.c_str(), fontSizePx,
               FontStyleRegular, UnitPixel);
 
     if (layout.composition.right && layout.composition.bottom && !options.composition.empty()) {
@@ -360,9 +363,31 @@ void DrawCandidateWindow(Graphics& graphics,
                    item.selected ? selectionText : settings.indexColor);
         const REAL candidateWidth = static_cast<REAL>(std::max<int>(
             1, static_cast<int>(itemRect.right - (textX + indexWidth) - S(7, dpi))));
-        DrawTextAt(graphics, font, candidate, textX + indexWidth,
-                   static_cast<REAL>(itemRect.top), candidateWidth, itemHeight,
-                   item.selected ? selectionText : settings.textColor);
+        const COLORREF candidateColor = item.selected ? selectionText : settings.textColor;
+        const REAL candidateX = textX + indexWidth;
+        bool candidateDrawn = false;
+        if (pinyin_emoji::containsEmoji(candidate)) {
+            const int candidateLeft = static_cast<int>(candidateX);
+            const RECT candidateRect{candidateLeft, itemRect.top,
+                                     candidateLeft + static_cast<int>(candidateWidth),
+                                     itemRect.bottom};
+            candidateDrawn = pinyin_emoji::drawText(
+                graphics, candidate, settings.fontName, fontSizePx,
+                candidateColor, candidateRect);
+            if (!candidateDrawn) {
+                Font emojiFont(L"Segoe UI Emoji", fontSizePx,
+                               FontStyleRegular, UnitPixel);
+                DrawTextAt(graphics, emojiFont, candidate, candidateX,
+                           static_cast<REAL>(itemRect.top), candidateWidth,
+                           itemHeight, candidateColor);
+                candidateDrawn = true;
+            }
+        }
+        if (!candidateDrawn) {
+            DrawTextAt(graphics, font, candidate, candidateX,
+                       static_cast<REAL>(itemRect.top), candidateWidth, itemHeight,
+                       candidateColor);
+        }
     }
 
     if (layout.overflow.right && layout.overflow.bottom) {

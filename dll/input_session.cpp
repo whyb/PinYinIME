@@ -20,6 +20,11 @@ bool IsRawPinyinCharacter(char ch) {
     return (ch >= 'a' && ch <= 'z') || ch == ';';
 }
 
+bool IsLiteralVModeCharacter(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9');
+}
+
 } // namespace
 
 std::size_t DisplayProjection::displayOffsetForRawCursor(
@@ -41,13 +46,16 @@ void InputSession::setInputMode(
     Touch();
 }
 
-bool InputSession::insert(char ch) {
+bool InputSession::insert(char ch, bool preserveCase) {
     if (ch == '\'') {
         return insertBoundary();
     }
 
-    ch = NormalizePinyinCharacter(ch);
-    if (!IsRawPinyinCharacter(ch)) {
+    if (!preserveCase) ch = NormalizePinyinCharacter(ch);
+    const bool allowed = preserveCase
+        ? IsLiteralVModeCharacter(ch)
+        : IsRawPinyinCharacter(ch);
+    if (!allowed) {
         return false;
     }
 
@@ -184,7 +192,8 @@ bool InputSession::applyPartialCommit(
 
 void InputSession::replaceRawInputForTest(
     const std::string& input,
-    std::size_t cursor) {
+    std::size_t cursor,
+    bool preserveCase) {
     m_rawInput.clear();
     m_rawInput.reserve(input.size());
     m_explicitBoundaries.clear();
@@ -196,7 +205,7 @@ void InputSession::replaceRawInputForTest(
             }
             continue;
         }
-        ch = NormalizePinyinCharacter(ch);
+        if (!preserveCase) ch = NormalizePinyinCharacter(ch);
         if (ch != '\0') {
             m_rawInput.push_back(ch);
         }

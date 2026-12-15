@@ -41,6 +41,7 @@ public:
     int m_surfacePadding = 0;
     std::function<void(int)> m_onCandidateClick;
     std::function<void()> m_onThemeChanged;
+    std::function<void()> m_onSettingsChanged;
     std::function<std::wstring(const std::wstring&)> m_convertForDisplay;
     ULONGLONG m_themeRefreshDeadline = 0;
     int m_selectedIndex = 0;  // 当前选中的候选词索引 (相对当前页)
@@ -54,6 +55,7 @@ public:
     POINT m_frameOrigin = {0, 0};
     RECT m_workArea = {};
     float m_dpiScale = 1.0f;
+    PinyinEngine* m_pEngine = nullptr;
     PinyinSettings* m_pSettings = nullptr;
     PinyinSettings m_resolvedSettings;
     CandidateRenderOptions m_renderOptions;
@@ -72,6 +74,10 @@ public:
     COLORREF getTextColor()   { return m_resolvedSettings.textColor; }
     COLORREF getIndexColor()  { return m_resolvedSettings.indexColor; }
     COLORREF getInputColor()  { return m_resolvedSettings.inputColor; }
+
+    PinyinEngine* activeEngine() const {
+        return m_pEngine ? m_pEngine : g_pSharedEngine;
+    }
 
     void create(HINSTANCE hInst) {
         // 获取主显示器 DPI 缩放比例
@@ -103,6 +109,11 @@ public:
             const UINT windowDpi = DpiHelper::GetDpiForWindowCompat(m_hwnd);
             if (windowDpi) m_dpiScale = windowDpi / 96.0f;
             SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
+            const UINT settingsChangedMsg = candidateSettingsChangedMessageId();
+            if (settingsChangedMsg) {
+                ChangeWindowMessageFilterEx(m_hwnd, settingsChangedMsg,
+                                            MSGFLT_ALLOW, nullptr);
+            }
         }
     }
 
@@ -362,7 +373,8 @@ public:
         options.hoveredIndex = m_hoverIndex;
         options.candidates.reserve(candidates.size());
         for (const auto& entry : candidates) {
-            std::wstring text = utf8ToWide(entry.text);
+            const std::wstring sourceText = utf8ToWide(entry.text);
+            std::wstring text = sourceText;
             if (m_convertForDisplay) text = m_convertForDisplay(text);
             options.candidates.push_back(std::move(text));
         }
@@ -460,8 +472,8 @@ public:
         if (!m_hwnd || !m_visible) return;
         const int oldMaxWidth = m_renderOptions.maxWidth;
         const int oldMaxHeight = m_renderOptions.maxHeight;
-        if (g_pSharedEngine) {
-            m_renderOptions = makeRenderOptions(g_pSharedEngine->getPageCandidates());
+        if (PinyinEngine* engine = activeEngine()) {
+            m_renderOptions = makeRenderOptions(engine->getPageCandidates());
         }
         m_renderOptions.maxWidth = oldMaxWidth;
         m_renderOptions.maxHeight = oldMaxHeight;
@@ -471,9 +483,9 @@ public:
     void reflow() {
         if (!m_hwnd || !m_visible) return;
         updateMonitorBounds(getCaretPosition());
+        PinyinEngine* engine = activeEngine();
         m_renderOptions = makeRenderOptions(
-            g_pSharedEngine ? g_pSharedEngine->getPageCandidates()
-                            : std::vector<CandidateMeta>{});
+            engine ? engine->getPageCandidates() : std::vector<CandidateMeta>{});
         m_renderOptions.maxWidth =
             static_cast<int>((m_workArea.right - m_workArea.left) * 0.85f);
         m_renderOptions.maxHeight =
@@ -481,8 +493,7 @@ public:
         updateLayeredWindow(true);
     }
 
-    void show(const std::vector<CandidateMeta>& candidates, int pageIndex) {
-        (void)pageIndex;
+    void show(const std::vector<CandidateMeta>& candidates) {
         if (!m_hwnd) return;
         m_selectedIndex = 0;
         m_gearHovered = false;
@@ -541,8 +552,16 @@ public:
         CandidateWindow* self = (CandidateWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         const UINT settingsChangedMsg = candidateSettingsChangedMessageId();
         if (settingsChangedMsg != 0 && msg == settingsChangedMsg) {
-            if (g_pSharedEngine) g_pSharedEngine->reloadSettings();
-            if (self) self->hide();
+            if (self) {
+                if (self->m_onSettingsChanged) {
+                    self->m_onSettingsChanged();
+                } else if (self->activeEngine()) {
+                    self->activeEngine()->reloadSettings();
+                    self->refresh();
+                }
+            } else if (g_pSharedEngine) {
+                g_pSharedEngine->reloadSettings();
+            }
             return 0;
         }
         if (msg == WM_TIMER && self && wp == kThemeRefreshTimerId) {

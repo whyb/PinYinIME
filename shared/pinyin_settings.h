@@ -39,7 +39,7 @@ inline ChineseConversion chineseConversionFromConfig(const std::string& value) {
 // ==================== 设置数据结构 ====================
 struct PinyinSettings {
     // === 输入方式 ===
-    int configVersion = 7;
+    int configVersion = 9;
     InputMode inputMode = InputMode::FullPinyin;
     DoublePinyinScheme doublePinyinScheme = DoublePinyinScheme::Natural;
 
@@ -73,6 +73,9 @@ struct PinyinSettings {
 
     // === 智能功能 ===
     bool chinesePunctuation = true;
+    bool smartCandidateEmoji = true;
+    bool smartCandidateOthers = true;
+    bool enableVMode = true;
 
     // === 候选翻页 ===
     bool enablePageUpDown = true;        // 启用 PgUp/PgDn 翻页
@@ -119,7 +122,7 @@ struct PinyinSettings {
         // New fields must fall back safely when a file, key, or value is
         // missing. Other existing settings keep their prior in-memory values
         // when a key is absent.
-        configVersion = 7;
+        configVersion = 9;
         inputMode = InputMode::FullPinyin;
         doublePinyinScheme = DoublePinyinScheme::Natural;
         conversion = ChineseConversion::None;
@@ -131,6 +134,9 @@ struct PinyinSettings {
         enableTraditionalHotkey = true;
         traditionalHotkeyLetter = 'H';
         conversionHotkeyTarget = ChineseConversion::OpenCCStandard;
+        smartCandidateEmoji = true;
+        smartCandidateOthers = true;
+        enableVMode = true;
 
         bool sawConversionTarget = false;
 
@@ -157,7 +163,7 @@ struct PinyinSettings {
             val.erase(0, val.find_first_not_of(" \t"));
             val.erase(val.find_last_not_of(" \t") + 1);
 
-            if (key == "configVersion") configVersion = safeStoi(val, 7);
+            if (key == "configVersion") configVersion = safeStoi(val, 9);
             else if (key == "inputMode") inputMode = inputModeFromConfig(val);
             else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
             else if (key == "conversion") conversion = chineseConversionFromConfig(val);
@@ -184,6 +190,9 @@ struct PinyinSettings {
             else if (key == "fuzzyIn_Ing") fuzzyIn_Ing = (val == "1");
             else if (key == "fuzzyHuang_Wang") fuzzyHuang_Wang = (val == "1");
             else if (key == "chinesePunctuation") chinesePunctuation = (val == "1");
+            else if (key == "smartCandidateEmoji") smartCandidateEmoji = (val == "1" || val == "true");
+            else if (key == "smartCandidateOthers") smartCandidateOthers = (val == "1" || val == "true");
+            else if (key == "enableVMode") enableVMode = (val == "1" || val == "true");
             else if (key == "enablePageUpDown") enablePageUpDown = (val == "1");
             else if (key == "enableMinusEqualsPage") enableMinusEqualsPage = (val == "1");
             else if (key == "enableCommaPeriodPage") enableCommaPeriodPage = (val == "1");
@@ -255,6 +264,9 @@ struct PinyinSettings {
             fout << "fuzzyIn_Ing=" << fuzzyIn_Ing << "\n";
             fout << "fuzzyHuang_Wang=" << fuzzyHuang_Wang << "\n";
             fout << "chinesePunctuation=" << chinesePunctuation << "\n";
+            fout << "smartCandidateEmoji=" << (smartCandidateEmoji ? 1 : 0) << "\n";
+            fout << "smartCandidateOthers=" << (smartCandidateOthers ? 1 : 0) << "\n";
+            fout << "enableVMode=" << (enableVMode ? 1 : 0) << "\n";
             fout << "enablePageUpDown=" << enablePageUpDown << "\n";
             fout << "enableMinusEqualsPage=" << enableMinusEqualsPage << "\n";
             fout << "enableCommaPeriodPage=" << enableCommaPeriodPage << "\n";
@@ -352,7 +364,7 @@ struct PinyinSettings {
             try { return std::stoi(s); } catch (...) { return def; }
         };
 
-        if (key == "configVersion") configVersion = safeStoi(val, 7);
+        if (key == "configVersion") configVersion = safeStoi(val, 9);
         else if (key == "inputMode") inputMode = inputModeFromConfig(val);
         else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
         else if (key == "conversion") conversion = chineseConversionFromConfig(val);
@@ -379,6 +391,9 @@ struct PinyinSettings {
         else if (key == "fuzzyIn_Ing") fuzzyIn_Ing = boolValue(val);
         else if (key == "fuzzyHuang_Wang") fuzzyHuang_Wang = boolValue(val);
         else if (key == "chinesePunctuation") chinesePunctuation = boolValue(val);
+        else if (key == "smartCandidateEmoji") smartCandidateEmoji = boolValue(val);
+        else if (key == "smartCandidateOthers") smartCandidateOthers = boolValue(val);
+        else if (key == "enableVMode") enableVMode = boolValue(val);
         else if (key == "enablePageUpDown") enablePageUpDown = boolValue(val);
         else if (key == "enableMinusEqualsPage") enableMinusEqualsPage = boolValue(val);
         else if (key == "enableCommaPeriodPage") enableCommaPeriodPage = boolValue(val);
@@ -397,7 +412,7 @@ struct PinyinSettings {
     }
 
     bool loadFromJsonFile(const std::string& path) {
-        configVersion = 7;
+        configVersion = 9;
         inputMode = InputMode::FullPinyin;
         doublePinyinScheme = DoublePinyinScheme::Natural;
         conversion = ChineseConversion::None;
@@ -409,6 +424,9 @@ struct PinyinSettings {
         enableTraditionalHotkey = true;
         traditionalHotkeyLetter = 'H';
         conversionHotkeyTarget = ChineseConversion::OpenCCStandard;
+        smartCandidateEmoji = true;
+        smartCandidateOthers = true;
+        enableVMode = true;
 
         bool sawConversionTarget = false;
 
@@ -490,6 +508,9 @@ struct PinyinSettings {
             fout << "  \"fuzzyIn_Ing\": " << (fuzzyIn_Ing ? "true" : "false") << ",\n";
             fout << "  \"fuzzyHuang_Wang\": " << (fuzzyHuang_Wang ? "true" : "false") << ",\n";
             fout << "  \"chinesePunctuation\": " << (chinesePunctuation ? "true" : "false") << ",\n";
+            fout << "  \"smartCandidateEmoji\": " << (smartCandidateEmoji ? "true" : "false") << ",\n";
+            fout << "  \"smartCandidateOthers\": " << (smartCandidateOthers ? "true" : "false") << ",\n";
+            fout << "  \"enableVMode\": " << (enableVMode ? "true" : "false") << ",\n";
             fout << "  \"enablePageUpDown\": " << (enablePageUpDown ? "true" : "false") << ",\n";
             fout << "  \"enableMinusEqualsPage\": " << (enableMinusEqualsPage ? "true" : "false") << ",\n";
             fout << "  \"enableCommaPeriodPage\": " << (enableCommaPeriodPage ? "true" : "false") << ",\n";
