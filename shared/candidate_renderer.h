@@ -20,6 +20,7 @@ struct CandidateRenderLayout {
     int height = 0;
     bool vertical = false;
     int rowHeight = 0;
+    int itemPadX = 0;
     int visibleCandidates = 0;
     int hiddenCandidates = 0;
     RECT frame{};

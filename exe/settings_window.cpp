@@ -50,6 +50,7 @@ enum UiId : int {
     InputModeControl = 200,
     DoubleSchemeControl,
     CandidateCountControl,
+    CandidateCompactnessControl,
     ChineseEnglishCtrlSpaceControl,
     ChineseEnglishShiftControl,
     ChineseEnglishCtrlControl,
@@ -490,6 +491,8 @@ struct SettingsWindow::Impl {
                        MakeRect(496, 314, 596, 344, dpi), panel);
             AddControl(CandidateCountControl, UiKind::Combo,
                        MakeRect(334, 351, 416, 381, dpi), panel);
+            AddControl(CandidateCompactnessControl, UiKind::Combo,
+                       MakeRect(512, 351, 632, 381, dpi), panel);
             AddControl(ShowGearControl, UiKind::Switch,
                        MakeRect(224, 386, 430, 414, dpi), panel);
             AddControl(RoundedCornerControl, UiKind::Switch,
@@ -633,6 +636,12 @@ struct SettingsWindow::Impl {
             return doublePinyinSchemeDisplayName(settings.doublePinyinScheme);
         case CandidateCountControl:
             return std::to_wstring(settings.candidateCount);
+        case CandidateCompactnessControl:
+            switch (settings.compactness) {
+            case CandidateCompactness::Low: return L"低";
+            case CandidateCompactness::High: return L"高";
+            default: return L"中";
+            }
         case TraditionalLetterControl:
             return std::wstring(1, static_cast<wchar_t>(
                 settings.traditionalHotkeyLetter >= 'A' && settings.traditionalHotkeyLetter <= 'Z'
@@ -661,6 +670,8 @@ struct SettingsWindow::Impl {
             }
         } else if (id == CandidateCountControl) {
             for (int n = 3; n <= 9; ++n) result.push_back(std::to_wstring(n));
+        } else if (id == CandidateCompactnessControl) {
+            result = {L"低", L"中", L"高"};
         } else if (id == TraditionalLetterControl) {
             for (wchar_t letter = L'A'; letter <= L'Z'; ++letter) {
                 result.emplace_back(1, letter);
@@ -686,6 +697,10 @@ struct SettingsWindow::Impl {
             return static_cast<int>(settings.doublePinyinScheme);
         case CandidateCountControl:
             return std::clamp(settings.candidateCount, 3, 9) - 3;
+        case CandidateCompactnessControl: {
+            const int value = static_cast<int>(settings.compactness);
+            return value >= 0 && value <= 2 ? value : 1;
+        }
         case TraditionalLetterControl: {
             const DWORD letter = settings.traditionalHotkeyLetter;
             return letter >= 'A' && letter <= 'Z' ? static_cast<int>(letter - 'A') : 7;
@@ -1150,6 +1165,8 @@ struct SettingsWindow::Impl {
                      fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"候选词数量", MakeRect(224, 351, 324, 381, dpi),
                      fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextLine(hdc, L"紧凑程度", MakeRect(436, 351, 512, 381, dpi),
+                     fontBody, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
     void DrawFuzzyPanel(HDC hdc) {
@@ -1504,6 +1521,11 @@ struct SettingsWindow::Impl {
         case CandidateCountControl:
             if (index >= 0 && index <= 6) settings.candidateCount = index + 3;
             break;
+        case CandidateCompactnessControl:
+            if (index >= 0 && index <= 2) {
+                settings.compactness = static_cast<CandidateCompactness>(index);
+            }
+            break;
         case TraditionalLetterControl:
             if (index >= 0 && index < 26) {
                 settings.traditionalHotkeyLetter = static_cast<DWORD>('A' + index);
@@ -1554,6 +1576,7 @@ struct SettingsWindow::Impl {
             return;
         }
         if (id == SkinControl || id == DoubleSchemeControl || id == CandidateCountControl ||
+            id == CandidateCompactnessControl ||
             id == ConversionControl || id == TraditionalLetterControl ||
             id == FontNameControl || id == FontSizeControl) {
             int count = static_cast<int>(ComboItems(id).size());
@@ -1626,6 +1649,7 @@ struct SettingsWindow::Impl {
         case DoubleSchemeControl:
         case ConversionControl:
         case CandidateCountControl:
+        case CandidateCompactnessControl:
         case TraditionalLetterControl:
         case SkinControl:
         case FontNameControl:
@@ -2069,6 +2093,13 @@ bool SettingsWindow::activateExisting() {
     BringWindowToTop(existing);
     SetForegroundWindow(existing);
     return true;
+}
+
+void SettingsWindow::refreshExisting() {
+    HWND existing = FindWindowW(kSettingsClass, kSettingsTitle);
+    if (existing) {
+        PostMessageW(existing, kRefreshPreviewMessage, 0, 0);
+    }
 }
 
 void SettingsWindow::show(HINSTANCE instance, HWND parent, SettingsWindowCallbacks callbacks) {

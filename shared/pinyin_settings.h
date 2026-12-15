@@ -18,6 +18,12 @@ enum class ChineseConversion : int {
     TaiwanPhrases = 4,
 };
 
+enum class CandidateCompactness : int {
+    Low = 0,
+    Medium = 1,
+    High = 2,
+};
+
 inline const char* chineseConversionToConfig(ChineseConversion value) {
     switch (value) {
     case ChineseConversion::OpenCCStandard: return "opencc_standard";
@@ -34,6 +40,22 @@ inline ChineseConversion chineseConversionFromConfig(const std::string& value) {
     if (value == "3" || value == "hong_kong" || value == "hongkong") return ChineseConversion::HongKong;
     if (value == "4" || value == "taiwan_phrases" || value == "taiwan_phrases_common") return ChineseConversion::TaiwanPhrases;
     return ChineseConversion::None;
+}
+
+inline const char* candidateCompactnessToConfig(CandidateCompactness value) {
+    switch (value) {
+    case CandidateCompactness::Low: return "low";
+    case CandidateCompactness::Medium: return "medium";
+    case CandidateCompactness::High: return "high";
+    default: return "medium";
+    }
+}
+
+inline CandidateCompactness candidateCompactnessFromConfig(const std::string& value) {
+    if (value == "0" || value == "low") return CandidateCompactness::Low;
+    if (value == "1" || value == "medium") return CandidateCompactness::Medium;
+    if (value == "2" || value == "high") return CandidateCompactness::High;
+    return CandidateCompactness::Medium;
 }
 
 // ==================== 设置数据结构 ====================
@@ -57,6 +79,7 @@ struct PinyinSettings {
     std::wstring fontName = L"Microsoft YaHei"; // 字体名称
     int fontSize         = 18;   // 字体高度 (负值=像素)
     int candidateCount   = 5;    // 候选词数量 5-9
+    CandidateCompactness compactness = CandidateCompactness::Medium; // 候选窗紧凑程度
     bool verticalLayout  = false; // 候选框竖排
 
     // === 模糊音 ===
@@ -128,6 +151,7 @@ struct PinyinSettings {
         conversion = ChineseConversion::None;
         mixedChineseEnglishInput = false;
         followSystemTheme = false;
+        compactness = CandidateCompactness::Medium;
         chineseEnglishShiftHotkey = true;
         chineseEnglishCtrlHotkey = false;
         enableFullWidthHotkey = true;
@@ -178,6 +202,7 @@ struct PinyinSettings {
             else if (key == "fontName") fontName = utf8ToWide(val);
             else if (key == "fontSize") fontSize = safeStoi(val, 18);
             else if (key == "candidateCount") candidateCount = safeStoi(val, 5);
+            else if (key == "candidateCompactness") compactness = candidateCompactnessFromConfig(val);
             else if (key == "verticalLayout") verticalLayout = (val == "1");
             else if (key == "fuzzyZ_Zh") fuzzyZ_Zh = (val == "1");
             else if (key == "fuzzyC_Ch") fuzzyC_Ch = (val == "1");
@@ -252,6 +277,7 @@ struct PinyinSettings {
             fout << "fontName=" << wideToUtf8(fontName) << "\n";
             fout << "fontSize=" << fontSize << "\n";
             fout << "candidateCount=" << candidateCount << "\n";
+            fout << "candidateCompactness=" << candidateCompactnessToConfig(compactness) << "\n";
             fout << "verticalLayout=" << verticalLayout << "\n";
             fout << "fuzzyZ_Zh=" << fuzzyZ_Zh << "\n";
             fout << "fuzzyC_Ch=" << fuzzyC_Ch << "\n";
@@ -379,6 +405,7 @@ struct PinyinSettings {
         else if (key == "fontName") fontName = utf8ToWide(val);
         else if (key == "fontSize") fontSize = safeStoi(val, 18);
         else if (key == "candidateCount") candidateCount = safeStoi(val, 5);
+        else if (key == "candidateCompactness") compactness = candidateCompactnessFromConfig(val);
         else if (key == "verticalLayout") verticalLayout = boolValue(val);
         else if (key == "fuzzyZ_Zh") fuzzyZ_Zh = boolValue(val);
         else if (key == "fuzzyC_Ch") fuzzyC_Ch = boolValue(val);
@@ -418,6 +445,7 @@ struct PinyinSettings {
         conversion = ChineseConversion::None;
         mixedChineseEnglishInput = false;
         followSystemTheme = false;
+        compactness = CandidateCompactness::Medium;
         chineseEnglishShiftHotkey = true;
         chineseEnglishCtrlHotkey = false;
         enableFullWidthHotkey = true;
@@ -496,6 +524,7 @@ struct PinyinSettings {
             fout << "  \"fontName\": \"" << jsonEscape(wideToUtf8(fontName)) << "\",\n";
             fout << "  \"fontSize\": " << fontSize << ",\n";
             fout << "  \"candidateCount\": " << candidateCount << ",\n";
+            fout << "  \"candidateCompactness\": \"" << candidateCompactnessToConfig(compactness) << "\",\n";
             fout << "  \"verticalLayout\": " << (verticalLayout ? "true" : "false") << ",\n";
             fout << "  \"fuzzyZ_Zh\": " << (fuzzyZ_Zh ? "true" : "false") << ",\n";
             fout << "  \"fuzzyC_Ch\": " << (fuzzyC_Ch ? "true" : "false") << ",\n";

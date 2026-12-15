@@ -17,6 +17,19 @@ bool WriteFile(const std::string& path, const char* text) {
     return out.good();
 }
 
+bool RoundTripCompactness(const std::string& path, CandidateCompactness value) {
+    PinyinSettings saved;
+    saved.compactness = value;
+    if (!saved.saveToFile(path)) return false;
+    PinyinSettings loaded;
+    return loaded.loadFromFile(path) && loaded.compactness == value;
+}
+
+bool LoadsMediumCompactness(const std::string& path) {
+    PinyinSettings loaded;
+    return loaded.loadFromFile(path) && loaded.compactness == CandidateCompactness::Medium;
+}
+
 }  // namespace
 
 int main() {
@@ -32,6 +45,11 @@ int main() {
     const std::string oldJsonPath = std::string(tempDir) + "pinyinime_settings_old.json";
 
     int failures = 0;
+    PinyinSettings defaultSettings;
+    if (defaultSettings.compactness != CandidateCompactness::Medium) {
+        std::fprintf(stderr, "FAIL: default compactness must be medium\n");
+        ++failures;
+    }
     if (!WriteFile(oldPath,
                    "# old config without new keys\n"
                    "useTraditional=1\n"
@@ -70,6 +88,7 @@ int main() {
         }
         if (oldSettings.conversion != ChineseConversion::OpenCCStandard ||
             oldSettings.candidateCount != 7 ||
+            oldSettings.compactness != CandidateCompactness::Medium ||
             !oldSettings.fuzzyZ_Zh || oldSettings.enableBracketPage) {
             std::fprintf(stderr, "FAIL: old settings were not preserved\n");
             ++failures;
@@ -209,7 +228,9 @@ int main() {
         if (!loaded.loadFromFile(oldJsonPath)) {
             std::fprintf(stderr, "FAIL: load old JSON config\n");
             ++failures;
-        } else if (loaded.candidateCount != 6 || loaded.followSystemTheme ||
+        } else if (loaded.candidateCount != 6 ||
+                   loaded.compactness != CandidateCompactness::Medium ||
+                   loaded.followSystemTheme ||
                    !loaded.chineseEnglishShiftHotkey || loaded.chineseEnglishCtrlHotkey ||
                    !loaded.enableFullWidthHotkey || !loaded.enableTraditionalHotkey ||
                    loaded.traditionalHotkeyLetter != 'H' ||
@@ -235,6 +256,40 @@ int main() {
         } else if (loaded.traditionalHotkeyLetter != 'H' ||
                    loaded.conversionHotkeyTarget != ChineseConversion::OpenCCStandard) {
             std::fprintf(stderr, "FAIL: invalid hotkey values did not fall back\n");
+            ++failures;
+        }
+    }
+
+    if (!WriteFile(oldPath, "candidateCompactness=high\ncandidateCompactness=invalid\n")) {
+        std::fprintf(stderr, "FAIL: write invalid compactness INI\n");
+        ++failures;
+    } else if (!LoadsMediumCompactness(oldPath)) {
+        std::fprintf(stderr, "FAIL: invalid INI compactness did not fall back to medium\n");
+        ++failures;
+    }
+    if (!WriteFile(oldJsonPath,
+                   "{\n"
+                   "  \"candidateCompactness\": \"high\",\n"
+                   "  \"candidateCompactness\": \"invalid\"\n"
+                   "}\n")) {
+        std::fprintf(stderr, "FAIL: write invalid compactness JSON\n");
+        ++failures;
+    } else if (!LoadsMediumCompactness(oldJsonPath)) {
+        std::fprintf(stderr, "FAIL: invalid JSON compactness did not fall back to medium\n");
+        ++failures;
+    }
+
+    const CandidateCompactness compactnessLevels[] = {
+        CandidateCompactness::Low,
+        CandidateCompactness::High,
+    };
+    for (CandidateCompactness level : compactnessLevels) {
+        if (!RoundTripCompactness(newPath, level)) {
+            std::fprintf(stderr, "FAIL: INI compactness round-trip\n");
+            ++failures;
+        }
+        if (!RoundTripCompactness(jsonPath, level)) {
+            std::fprintf(stderr, "FAIL: JSON compactness round-trip\n");
             ++failures;
         }
     }

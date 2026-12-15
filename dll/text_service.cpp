@@ -333,6 +333,68 @@ Gdiplus::Color ModeIconTextColor(bool darkTaskbar) {
 
 constexpr Gdiplus::REAL kModeIconLayoutSize = 64.0f;
 
+constexpr UINT kLangBarCommandChineseMode = 1;
+constexpr UINT kLangBarCommandEnglishMode = 2;
+constexpr UINT kLangBarCommandSettings = 3;
+constexpr UINT kLangBarCommandFeedback = 4;
+constexpr UINT kLangBarCommandInputSchemeFirst = 100;
+constexpr UINT kLangBarCommandInputSchemeSubmenu = kLangBarCommandInputSchemeFirst - 1;
+constexpr UINT kLangBarCommandFullPinyin = kLangBarCommandInputSchemeFirst;
+constexpr UINT kLangBarCommandDoublePinyinFirst = kLangBarCommandInputSchemeFirst + 1;
+constexpr UINT kLangBarCommandInputSchemeLast =
+    kLangBarCommandDoublePinyinFirst + static_cast<UINT>(kDoublePinyinSchemeCount) - 1;
+std::atomic<bool> g_langBarThemedMenuActive{false};
+
+bool IsInputSchemeChecked(const PinyinSettings& settings, bool doublePinyin, size_t index) {
+    if (!doublePinyin) return settings.inputMode == InputMode::FullPinyin;
+    return settings.inputMode == InputMode::DoublePinyin &&
+           index < kDoublePinyinSchemeCount &&
+           settings.doublePinyinScheme == static_cast<DoublePinyinScheme>(index);
+}
+
+bool DecodeInputSchemeCommand(
+    UINT command,
+    InputMode* inputMode,
+    DoublePinyinScheme* scheme) {
+    if (command == kLangBarCommandFullPinyin) {
+        if (inputMode) *inputMode = InputMode::FullPinyin;
+        return true;
+    }
+    if (command < kLangBarCommandDoublePinyinFirst ||
+        command > kLangBarCommandInputSchemeLast) {
+        return false;
+    }
+    const UINT index = command - kLangBarCommandDoublePinyinFirst;
+    if (static_cast<size_t>(index) >= kDoublePinyinSchemeCount) return false;
+    if (inputMode) *inputMode = InputMode::DoublePinyin;
+    if (scheme) *scheme = static_cast<DoublePinyinScheme>(index);
+    return true;
+}
+
+HRESULT AddInputSchemeItemsToTfMenu(ITfMenu* menu, const PinyinSettings& settings) {
+    if (!menu) return E_INVALIDARG;
+    auto addItem = [&](UINT commandId, DWORD flags, const wchar_t* text) -> HRESULT {
+        return menu->AddMenuItem(
+            commandId, flags, nullptr, nullptr, text,
+            static_cast<ULONG>(wcslen(text)), nullptr);
+    };
+
+    HRESULT hr = addItem(
+        kLangBarCommandFullPinyin,
+        IsInputSchemeChecked(settings, false, 0) ? TF_LBMENUF_CHECKED : 0,
+        L"全拼");
+    if (FAILED(hr)) return hr;
+    for (size_t i = 0; i < kDoublePinyinSchemeCount; ++i) {
+        const UINT commandId =
+            kLangBarCommandDoublePinyinFirst + static_cast<UINT>(i);
+        const DWORD flags =
+            IsInputSchemeChecked(settings, true, i) ? TF_LBMENUF_CHECKED : 0;
+        hr = addItem(commandId, flags, kDoublePinyinSchemes[i].displayName);
+        if (FAILED(hr)) return hr;
+    }
+    return S_OK;
+}
+
 Gdiplus::RectF GetModeIconGlyphBounds(const wchar_t* glyph, Gdiplus::REAL emSize) {
     // 这里只提供足够大的排版矩形，最终位置统一由实际字形轮廓包围盒计算。
     // 不能再叠加 StringAlignment，否则会重复居中，并放大中英文字体的度量差异。
@@ -347,6 +409,1237 @@ Gdiplus::RectF GetModeIconGlyphBounds(const wchar_t* glyph, Gdiplus::REAL emSize
     Gdiplus::RectF bounds;
     return path.GetBounds(&bounds) == Gdiplus::Ok ? bounds : Gdiplus::RectF{};
 }
+
+struct ThemedMenuItem {
+    enum class Kind { Command, Submenu, Separator };
+    Kind kind = Kind::Command;
+    UINT commandId = 0;
+    std::wstring label;
+    bool checked = false;
+    bool disabled = false;
+};
+
+class ThemedLangBarMenu {
+public:
+    static UINT Show(
+        HINSTANCE instance,
+        HWND owner,
+        POINT anchor,
+        const PinyinSettings& settings,
+        bool chineseMode,
+        bool capsLock) {
+        ScopedThreadDpiAwareness dpiScope;
+        ThemedLangBarMenu menu;
+        return menu.Execute(instance, owner, anchor, settings, chineseMode, capsLock);
+    }
+
+private:
+    static constexpr wchar_t kWindowClassName[] = L"PinyinIMEThemedLangBarMenuDLL";
+    static constexpr UINT_PTR kSubmenuCloseTimerId = 0x504D4D31;
+    static constexpr UINT kSubmenuCloseDelayMs = 220;
+
+    enum class PressRegion { None, Top, Submenu };
+    struct PressState {
+        PressRegion region = PressRegion::None;
+        int index = -1;
+    };
+
+    HINSTANCE m_instance = nullptr;
+    HWND m_owner = nullptr;
+    HWND m_hwnd = nullptr;
+    bool m_done = false;
+    UINT m_result = 0;
+
+    POINT m_anchor{};
+    PinyinSettings m_settings;
+    pinyin_theme::UiPalette m_theme;
+    UINT m_dpi = 96;
+    bool m_chineseMode = true;
+    bool m_capsLock = false;
+
+    HFONT m_fontBody = nullptr;
+    HFONT m_fontBold = nullptr;
+    HDC m_memDc = nullptr;
+    HBITMAP m_memBitmap = nullptr;
+    HGDIOBJ m_oldBitmap = nullptr;
+    SIZE m_memSize{};
+
+    std::vector<ThemedMenuItem> m_topItems;
+    std::vector<ThemedMenuItem> m_subItems;
+    std::vector<RECT> m_topRects;
+    std::vector<RECT> m_subRects;
+
+    SIZE m_topPanelSize{};
+    SIZE m_subPanelSize{};
+    RECT m_topPanelScreen{};
+    RECT m_subPanelScreen{};
+    RECT m_topPanel{};
+    RECT m_subPanel{};
+    POINT m_windowOrigin{};
+    int m_submenuTopIndex = 0;
+    bool m_submenuOpen = false;
+
+    int m_activeTop = -1;
+    int m_activeSub = -1;
+    PressState m_pressed;
+
+    int m_rowHeight = 0;
+    int m_separatorHeight = 0;
+    int m_panelPadX = 0;
+    int m_panelPadY = 0;
+    int m_rowPadLeft = 0;
+    int m_rowPadRight = 0;
+    int m_checkColumnWidth = 0;
+    int m_arrowColumnWidth = 0;
+    int m_panelRadius = 0;
+    int m_rowRadius = 0;
+
+    ~ThemedLangBarMenu() {
+        g_langBarThemedMenuActive.store(false, std::memory_order_relaxed);
+        if (m_hwnd) {
+            if (GetCapture() == m_hwnd) ReleaseCapture();
+            DestroyWindow(m_hwnd);
+            m_hwnd = nullptr;
+        }
+        ReleaseResources();
+    }
+
+    int px(int logical) const {
+        return pinyin_ui::ScalePx(logical, m_dpi);
+    }
+
+    static RECT OffsetRectCopy(const RECT& rect, int dx, int dy) {
+        return RECT{rect.left + dx, rect.top + dy, rect.right + dx, rect.bottom + dy};
+    }
+
+    bool RegisterWindowClass() {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_DROPSHADOW;
+        wc.lpfnWndProc = WndProc;
+        wc.hInstance = m_instance;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = nullptr;
+        wc.lpszClassName = kWindowClassName;
+        if (RegisterClassExW(&wc)) return true;
+        return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    }
+
+    bool CreateFonts() {
+        ReleaseFonts();
+        m_fontBody = pinyin_ui::CreateUiFont(
+            13, FW_NORMAL, m_dpi, L"Microsoft YaHei UI");
+        m_fontBold = pinyin_ui::CreateUiFont(
+            13, FW_SEMIBOLD, m_dpi, L"Microsoft YaHei UI");
+        return m_fontBody && m_fontBold;
+    }
+
+    void ReleaseFonts() {
+        if (m_fontBody) {
+            DeleteObject(m_fontBody);
+            m_fontBody = nullptr;
+        }
+        if (m_fontBold) {
+            DeleteObject(m_fontBold);
+            m_fontBold = nullptr;
+        }
+    }
+
+    void ReleaseBackBuffer() {
+        if (m_memDc && m_oldBitmap) {
+            SelectObject(m_memDc, m_oldBitmap);
+            m_oldBitmap = nullptr;
+        }
+        if (m_memBitmap) {
+            DeleteObject(m_memBitmap);
+            m_memBitmap = nullptr;
+        }
+        if (m_memDc) {
+            DeleteDC(m_memDc);
+            m_memDc = nullptr;
+        }
+        m_memSize = {};
+    }
+
+    void ReleaseResources() {
+        ReleaseBackBuffer();
+        ReleaseFonts();
+    }
+
+    UINT Execute(
+        HINSTANCE instance,
+        HWND owner,
+        POINT anchor,
+        const PinyinSettings& settings,
+        bool chineseMode,
+        bool capsLock) {
+        m_instance = instance;
+        m_owner = owner;
+        m_anchor = anchor;
+        m_settings = settings;
+        m_chineseMode = chineseMode;
+        m_capsLock = capsLock;
+        m_theme = pinyin_theme::ResolveUiPalette(m_settings);
+        m_dpi = DpiHelper::GetDpiForPoint(anchor);
+        if (!m_dpi) m_dpi = 96;
+        if (m_owner && IsWindow(m_owner)) SetForegroundWindow(m_owner);
+
+        if (!RegisterWindowClass()) return 0;
+        HWND popupOwner = nullptr;
+        if (m_owner && IsWindow(m_owner)) {
+            DWORD ownerProcessId = 0;
+            GetWindowThreadProcessId(m_owner, &ownerProcessId);
+            if (ownerProcessId == GetCurrentProcessId()) popupOwner = m_owner;
+        }
+        m_hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            kWindowClassName, L"", WS_POPUP,
+            anchor.x, anchor.y, 1, 1,
+            popupOwner, nullptr, m_instance, this);
+        if (!m_hwnd) return 0;
+
+        const UINT windowDpi = DpiHelper::GetDpiForWindowCompat(m_hwnd);
+        if (windowDpi) m_dpi = windowDpi;
+        if (!CreateFonts()) {
+            Shutdown();
+            return 0;
+        }
+        BuildItems();
+        if (!ComputeMetrics()) {
+            Shutdown();
+            return 0;
+        }
+        PositionPanels();
+        ApplyGeometry(false);
+
+        // 菜单期间让 TSF 键事件接收直接放行，由下面的无激活模态循环统一处理。
+        g_langBarThemedMenuActive.store(true, std::memory_order_relaxed);
+        ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+        if (GetCapture() != m_hwnd) SetCapture(m_hwnd);
+        UpdateWindow(m_hwnd);
+
+        MessageLoop();
+        Shutdown();
+        return m_result;
+    }
+
+    void MessageLoop() {
+        while (!m_done) {
+            MSG msg{};
+            const BOOL result = GetMessageW(&msg, nullptr, 0, 0);
+            if (result <= 0) {
+                if (result == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+                m_result = 0;
+                m_done = true;
+                break;
+            }
+            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+                if (msg.wParam == VK_F4 && (GetKeyState(VK_MENU) & 0x8000)) {
+                    Finish(0);
+                    continue;
+                }
+                HandleKeyDown(msg.wParam);
+                continue;
+            }
+            if (msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP ||
+                msg.message == WM_CHAR || msg.message == WM_DEADCHAR ||
+                msg.message == WM_SYSCHAR || msg.message == WM_SYSDEADCHAR) {
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    void Shutdown() {
+        m_done = true;
+        g_langBarThemedMenuActive.store(false, std::memory_order_relaxed);
+        if (m_hwnd) {
+            if (GetCapture() == m_hwnd) ReleaseCapture();
+            DestroyWindow(m_hwnd);
+            m_hwnd = nullptr;
+        }
+        ReleaseResources();
+    }
+
+    void Finish(UINT result) {
+        if (m_done) return;
+        m_result = result;
+        m_done = true;
+    }
+
+    void Refresh() {
+        if (!m_hwnd) return;
+        RedrawWindow(
+            m_hwnd, nullptr, nullptr,
+            RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+    }
+
+    void BuildItems() {
+        m_topItems.clear();
+        m_subItems.clear();
+        m_submenuTopIndex = 0;
+
+        auto addTop = [&](ThemedMenuItem::Kind kind, UINT commandId,
+                          const wchar_t* label, bool checked, bool disabled) {
+            ThemedMenuItem item;
+            item.kind = kind;
+            item.commandId = commandId;
+            item.label = label ? label : L"";
+            item.checked = checked;
+            item.disabled = disabled;
+            m_topItems.push_back(item);
+        };
+        addTop(ThemedMenuItem::Kind::Submenu,
+               kLangBarCommandInputSchemeSubmenu, L"输入方案", false, false);
+        addTop(ThemedMenuItem::Kind::Separator, 0, L"", false, false);
+        addTop(ThemedMenuItem::Kind::Command, kLangBarCommandChineseMode,
+               L"中文模式", m_chineseMode, m_capsLock);
+        addTop(ThemedMenuItem::Kind::Command, kLangBarCommandEnglishMode,
+               L"英文模式", !m_chineseMode, m_capsLock);
+        addTop(ThemedMenuItem::Kind::Separator, 0, L"", false, false);
+        addTop(ThemedMenuItem::Kind::Command, kLangBarCommandSettings,
+               L"设置", false, false);
+        addTop(ThemedMenuItem::Kind::Command, kLangBarCommandFeedback,
+               L"反馈", false, false);
+
+        auto addSub = [&](UINT commandId, const wchar_t* label, bool checked) {
+            ThemedMenuItem item;
+            item.kind = ThemedMenuItem::Kind::Command;
+            item.commandId = commandId;
+            item.label = label ? label : L"";
+            item.checked = checked;
+            m_subItems.push_back(item);
+        };
+        addSub(kLangBarCommandFullPinyin, L"全拼",
+               IsInputSchemeChecked(m_settings, false, 0));
+        for (size_t i = 0; i < kDoublePinyinSchemeCount; ++i) {
+            addSub(
+                kLangBarCommandDoublePinyinFirst + static_cast<UINT>(i),
+                kDoublePinyinSchemes[i].displayName,
+                IsInputSchemeChecked(m_settings, true, i));
+        }
+    }
+
+    int MeasureItemWidth(HDC dc, const std::wstring& text) const {
+        auto measure = [&](HFONT font) -> int {
+            HGDIOBJ oldFont = SelectObject(dc, font);
+            SIZE size{};
+            if (oldFont && oldFont != HGDI_ERROR) {
+                GetTextExtentPoint32W(
+                    dc, text.c_str(), static_cast<int>(text.size()), &size);
+                SelectObject(dc, oldFont);
+            }
+            return size.cx;
+        };
+        return std::max(measure(m_fontBody), measure(m_fontBold));
+    }
+
+    int ComputePanelHeight(
+        const std::vector<ThemedMenuItem>& items) const {
+        int height = m_panelPadY * 2;
+        for (const auto& item : items) {
+            height += item.kind == ThemedMenuItem::Kind::Separator
+                ? m_separatorHeight
+                : m_rowHeight;
+        }
+        return height;
+    }
+
+    bool ComputeMetrics() {
+        HDC dc = GetDC(nullptr);
+        if (!dc) return false;
+
+        TEXTMETRICW metrics{};
+        HGDIOBJ oldFont = SelectObject(dc, m_fontBold);
+        if (oldFont && oldFont != HGDI_ERROR) {
+            GetTextMetricsW(dc, &metrics);
+            SelectObject(dc, oldFont);
+        }
+
+        m_rowHeight = std::max(px(34), static_cast<int>(metrics.tmHeight) + px(12));
+        m_separatorHeight = px(9);
+        m_panelPadX = px(6);
+        m_panelPadY = px(6);
+        m_rowPadLeft = px(8);
+        m_rowPadRight = px(8);
+        m_checkColumnWidth = px(22);
+        m_arrowColumnWidth = px(22);
+        m_panelRadius = px(8);
+        m_rowRadius = px(5);
+
+        int maxTopText = 0;
+        int maxSubText = 0;
+        for (const auto& item : m_topItems) {
+            if (item.kind == ThemedMenuItem::Kind::Separator) continue;
+            maxTopText = std::max(maxTopText, MeasureItemWidth(dc, item.label));
+        }
+        for (const auto& item : m_subItems) {
+            if (item.kind == ThemedMenuItem::Kind::Separator) continue;
+            maxSubText = std::max(maxSubText, MeasureItemWidth(dc, item.label));
+        }
+        ReleaseDC(nullptr, dc);
+
+        const int topTextGap = px(10);
+        const int topContentWidth =
+            m_rowPadLeft + m_checkColumnWidth + maxTopText +
+            topTextGap + m_arrowColumnWidth + m_rowPadRight;
+        const int subTextSlack = px(6);
+        const int subContentWidth =
+            m_rowPadLeft + m_checkColumnWidth + maxSubText +
+            subTextSlack + m_rowPadRight;
+
+        // 由实际文字测量宽度计算，最小宽度只保证菜单观感不过分狭窄。
+        m_topPanelSize.cx = std::max(topContentWidth + m_panelPadX * 2, px(176));
+        m_topPanelSize.cy = ComputePanelHeight(m_topItems);
+        m_subPanelSize.cx = std::max(subContentWidth + m_panelPadX * 2, px(184));
+        m_subPanelSize.cy = ComputePanelHeight(m_subItems);
+        return true;
+    }
+
+    void PositionPanels() {
+        RECT work{};
+        const HMONITOR monitor =
+            MonitorFromPoint(m_anchor, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(monitor, &info)) {
+            work = info.rcWork;
+        } else {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        }
+
+        const int margin = px(6);
+        const int leftLimit = work.left + margin;
+        const int topLimit = work.top + margin;
+        const int rightLimit = work.right - margin;
+        const int bottomLimit = work.bottom - margin;
+
+        int x = m_anchor.x;
+        if (x + m_topPanelSize.cx > rightLimit) {
+            x = m_anchor.x - m_topPanelSize.cx;
+        }
+        const int maxX = std::max(
+            leftLimit, static_cast<int>(rightLimit - m_topPanelSize.cx));
+        x = std::clamp(x, leftLimit, maxX);
+
+        int y = m_anchor.y;
+        if (y + m_topPanelSize.cy > bottomLimit) {
+            y = m_anchor.y - m_topPanelSize.cy;
+        }
+        const int maxY = std::max(
+            topLimit, static_cast<int>(bottomLimit - m_topPanelSize.cy));
+        y = std::clamp(y, topLimit, maxY);
+        m_topPanelScreen = RECT{
+            x, y, x + m_topPanelSize.cx, y + m_topPanelSize.cy};
+
+        if (!m_submenuOpen) {
+            m_subPanelScreen = {};
+            return;
+        }
+
+        int subX = m_topPanelScreen.right - px(1);
+        if (subX + m_subPanelSize.cx > rightLimit) {
+            const int leftCandidate =
+                m_topPanelScreen.left - m_subPanelSize.cx + px(1);
+            if (leftCandidate >= leftLimit) {
+                subX = leftCandidate;
+            } else {
+                const int rightSpace = rightLimit - m_topPanelScreen.right;
+                const int leftSpace = m_topPanelScreen.left - leftLimit;
+                subX = rightSpace >= leftSpace
+                    ? m_topPanelScreen.right - px(1)
+                    : m_topPanelScreen.left - m_subPanelSize.cx + px(1);
+            }
+        }
+        const int maxSubX =
+            std::max(leftLimit, static_cast<int>(rightLimit - m_subPanelSize.cx));
+        subX = std::clamp(subX, leftLimit, maxSubX);
+
+        int subY = m_topPanelScreen.top;
+        const int maxSubY =
+            std::max(topLimit, static_cast<int>(bottomLimit - m_subPanelSize.cy));
+        subY = std::clamp(subY, topLimit, maxSubY);
+        m_subPanelScreen = RECT{
+            subX, subY, subX + m_subPanelSize.cx, subY + m_subPanelSize.cy};
+    }
+
+    void BuildItemRects(
+        const RECT& panel,
+        const std::vector<ThemedMenuItem>& items,
+        std::vector<RECT>& rects) const {
+        rects.assign(items.size(), RECT{});
+        int y = panel.top + m_panelPadY;
+        const int left = panel.left + m_panelPadX;
+        const int right = panel.right - m_panelPadX;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const int height = items[i].kind == ThemedMenuItem::Kind::Separator
+                ? m_separatorHeight
+                : m_rowHeight;
+            if (right > left && height > 0) {
+                rects[i] = RECT{left, y, right, y + height};
+            }
+            y += height;
+        }
+    }
+
+    void UpdateWindowRegion() {
+        if (!m_hwnd) return;
+        const int diameter = std::max(2, m_panelRadius * 2);
+        HRGN region = CreateRoundRectRgn(
+            m_topPanel.left, m_topPanel.top,
+            m_topPanel.right, m_topPanel.bottom,
+            diameter, diameter);
+        if (!region) return;
+
+        if (m_submenuOpen) {
+            HRGN subRegion = CreateRoundRectRgn(
+                m_subPanel.left, m_subPanel.top,
+                m_subPanel.right, m_subPanel.bottom,
+                diameter, diameter);
+            if (subRegion) {
+                HRGN combined = CreateRectRgn(0, 0, 0, 0);
+                if (combined &&
+                    CombineRgn(combined, region, subRegion, RGN_OR) != ERROR) {
+                    DeleteObject(region);
+                    region = combined;
+                } else if (combined) {
+                    DeleteObject(combined);
+                }
+                DeleteObject(subRegion);
+            }
+        }
+        if (!SetWindowRgn(m_hwnd, region, TRUE)) DeleteObject(region);
+    }
+
+    void ApplyGeometry(bool updateNow) {
+        if (!m_hwnd) return;
+        RECT bounds = m_topPanelScreen;
+        if (m_submenuOpen) {
+            RECT united{};
+            if (UnionRect(&united, &m_topPanelScreen, &m_subPanelScreen)) {
+                bounds = united;
+            }
+        }
+        m_windowOrigin = POINT{bounds.left, bounds.top};
+        m_topPanel = OffsetRectCopy(
+            m_topPanelScreen, -m_windowOrigin.x, -m_windowOrigin.y);
+        m_subPanel = m_submenuOpen
+            ? OffsetRectCopy(
+                m_subPanelScreen, -m_windowOrigin.x, -m_windowOrigin.y)
+            : RECT{};
+        BuildItemRects(m_topPanel, m_topItems, m_topRects);
+        if (m_submenuOpen) {
+            BuildItemRects(m_subPanel, m_subItems, m_subRects);
+        } else {
+            m_subRects.clear();
+        }
+
+        SetWindowPos(
+            m_hwnd, nullptr,
+            bounds.left, bounds.top,
+            bounds.right - bounds.left, bounds.bottom - bounds.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        UpdateWindowRegion();
+        if (updateNow) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            UpdateWindow(m_hwnd);
+        }
+    }
+
+    void EnsureBackBuffer(HDC reference, int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        if (m_memDc && m_memBitmap &&
+            m_memSize.cx == width && m_memSize.cy == height) {
+            return;
+        }
+        ReleaseBackBuffer();
+        HDC dc = CreateCompatibleDC(reference);
+        HBITMAP bitmap = dc ? CreateCompatibleBitmap(reference, width, height) : nullptr;
+        if (!dc || !bitmap) {
+            if (bitmap) DeleteObject(bitmap);
+            if (dc) DeleteDC(dc);
+            return;
+        }
+        m_memDc = dc;
+        m_memBitmap = bitmap;
+        m_oldBitmap = SelectObject(m_memDc, m_memBitmap);
+        m_memSize = SIZE{width, height};
+    }
+
+    void OnPaint(HWND hwnd) {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(hwnd, &paint);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const int width = client.right - client.left;
+        const int height = client.bottom - client.top;
+        if (width <= 0 || height <= 0) {
+            EndPaint(hwnd, &paint);
+            return;
+        }
+        EnsureBackBuffer(dc, width, height);
+        if (m_memDc && m_memBitmap) {
+            DrawMenu(m_memDc);
+            BitBlt(dc, 0, 0, width, height, m_memDc, 0, 0, SRCCOPY);
+        } else {
+            DrawMenu(dc);
+        }
+        EndPaint(hwnd, &paint);
+    }
+
+    RECT CheckColumnRect(const RECT& row) const {
+        return RECT{
+            row.left + m_rowPadLeft,
+            row.top,
+            row.left + m_rowPadLeft + m_checkColumnWidth,
+            row.bottom};
+    }
+
+    RECT ArrowColumnRect(const RECT& row) const {
+        return RECT{
+            row.right - m_rowPadRight - m_arrowColumnWidth,
+            row.top,
+            row.right - m_rowPadRight,
+            row.bottom};
+    }
+
+    RECT RowTextRect(const RECT& row, bool isSubmenu) const {
+        RECT text = row;
+        text.left += m_rowPadLeft + m_checkColumnWidth;
+        text.right -= m_rowPadRight + (isSubmenu ? 0 : m_arrowColumnWidth);
+        return text;
+    }
+
+    void DrawCheckMark(
+        Gdiplus::Graphics& graphics,
+        const RECT& rect,
+        COLORREF color) const {
+        const int cx = (rect.left + rect.right) / 2;
+        const int cy = (rect.top + rect.bottom) / 2;
+        Gdiplus::Pen pen(
+            pinyin_ui::ToColor(color),
+            static_cast<Gdiplus::REAL>(std::max(1, px(2))));
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        const Gdiplus::Point points[3] = {
+            Gdiplus::Point(cx - px(5), cy),
+            Gdiplus::Point(cx - px(1), cy + px(4)),
+            Gdiplus::Point(cx + px(6), cy - px(4)),
+        };
+        graphics.DrawLines(&pen, points, 3);
+    }
+
+    void DrawSubmenuArrow(
+        Gdiplus::Graphics& graphics,
+        const RECT& rect,
+        COLORREF color) const {
+        const int cx = (rect.left + rect.right) / 2;
+        const int cy = (rect.top + rect.bottom) / 2;
+        Gdiplus::Pen pen(
+            pinyin_ui::ToColor(color),
+            static_cast<Gdiplus::REAL>(std::max(1, px(2))));
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
+        const Gdiplus::Point points[3] = {
+            Gdiplus::Point(cx - px(3), cy - px(5)),
+            Gdiplus::Point(cx + px(3), cy),
+            Gdiplus::Point(cx - px(3), cy + px(5)),
+        };
+        graphics.DrawLines(&pen, points, 3);
+    }
+
+    void DrawPanelDecorations(
+        Gdiplus::Graphics& graphics,
+        const RECT& panel,
+        const std::vector<ThemedMenuItem>& items,
+        const std::vector<RECT>& rects,
+        int activeIndex,
+        bool isSubmenu) const {
+        pinyin_ui::FillRoundedRect(
+            graphics, panel, m_panelRadius, m_theme.control);
+        RECT border = panel;
+        const int borderInset = px(1);
+        InflateRect(&border, -borderInset, -borderInset);
+        pinyin_ui::StrokeRoundedRect(
+            graphics, border,
+            std::max(1, m_panelRadius - borderInset),
+            m_theme.borderStrong,
+            std::max(1, px(1)));
+
+        for (size_t i = 0; i < items.size() && i < rects.size(); ++i) {
+            const ThemedMenuItem& item = items[i];
+            const RECT& row = rects[i];
+            const int rowBottom = row.bottom - row.top;
+            if (rowBottom <= 0) continue;
+            if (item.kind == ThemedMenuItem::Kind::Separator) {
+                const int midY = (row.top + row.bottom) / 2;
+                Gdiplus::Pen pen(
+                    pinyin_ui::ToColor(m_theme.border),
+                    static_cast<Gdiplus::REAL>(std::max(1, px(1))));
+                graphics.DrawLine(
+                    &pen,
+                    panel.left + px(10), midY,
+                    panel.right - px(10), midY);
+                continue;
+            }
+
+            const bool active =
+                i == static_cast<size_t>(activeIndex) && !item.disabled;
+            if (item.disabled) {
+                RECT fill = row;
+                const int inset = px(1);
+                InflateRect(&fill, -inset, -inset);
+                pinyin_ui::FillRoundedRect(
+                    graphics, fill, m_rowRadius, m_theme.disabled);
+            } else if (active) {
+                RECT fill = row;
+                const int inset = px(1);
+                InflateRect(&fill, -inset, -inset);
+                pinyin_ui::FillRoundedRect(
+                    graphics, fill, m_rowRadius, m_theme.accentSoft);
+            }
+            if (item.checked) {
+                const RECT checkColumn = CheckColumnRect(row);
+                if (item.disabled) {
+                    DrawCheckMark(graphics, checkColumn, m_theme.muted);
+                } else {
+                    const int cx = (checkColumn.left + checkColumn.right) / 2;
+                    const int cy = (checkColumn.top + checkColumn.bottom) / 2;
+                    const int badgeSize = px(16);
+                    const RECT badge{
+                        cx - badgeSize / 2,
+                        cy - badgeSize / 2,
+                        cx + (badgeSize + 1) / 2,
+                        cy + (badgeSize + 1) / 2};
+                    pinyin_ui::FillRoundedRect(
+                        graphics, badge, px(4), m_theme.accent);
+                    DrawCheckMark(graphics, badge, m_theme.onAccent);
+                }
+            }
+            if (!isSubmenu && item.kind == ThemedMenuItem::Kind::Submenu) {
+                const COLORREF arrowColor = item.disabled
+                    ? m_theme.muted
+                    : ((active || m_submenuOpen) ? m_theme.accent : m_theme.muted);
+                DrawSubmenuArrow(graphics, ArrowColumnRect(row), arrowColor);
+            }
+        }
+    }
+
+    void DrawPanelText(
+        HDC dc,
+        const std::vector<ThemedMenuItem>& items,
+        const std::vector<RECT>& rects,
+        int activeIndex,
+        bool isSubmenu) const {
+        for (size_t i = 0; i < items.size() && i < rects.size(); ++i) {
+            const ThemedMenuItem& item = items[i];
+            if (item.kind == ThemedMenuItem::Kind::Separator) continue;
+            const bool active =
+                i == static_cast<size_t>(activeIndex) && !item.disabled;
+            const bool emphasized = !item.disabled && (active || item.checked);
+            const COLORREF color = item.disabled
+                ? m_theme.muted
+                : (emphasized ? m_theme.accent : m_theme.text);
+            pinyin_ui::DrawTextLine(
+                dc, item.label, RowTextRect(rects[i], isSubmenu),
+                emphasized ? m_fontBold : m_fontBody,
+                color,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+    }
+
+    void DrawMenu(HDC dc) {
+        {
+            Gdiplus::Graphics graphics(dc);
+            graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            graphics.Clear(pinyin_ui::ToColor(m_theme.control));
+            DrawPanelDecorations(
+                graphics, m_topPanel, m_topItems, m_topRects,
+                m_activeTop, false);
+            if (m_submenuOpen) {
+                DrawPanelDecorations(
+                    graphics, m_subPanel, m_subItems, m_subRects,
+                    m_activeSub, true);
+            }
+        }
+        DrawPanelText(dc, m_topItems, m_topRects, m_activeTop, false);
+        if (m_submenuOpen) {
+            DrawPanelText(dc, m_subItems, m_subRects, m_activeSub, true);
+        }
+    }
+
+    int HitTestItems(
+        const std::vector<ThemedMenuItem>& items,
+        const std::vector<RECT>& rects,
+        POINT pt) const {
+        for (size_t i = 0; i < items.size() && i < rects.size(); ++i) {
+            if (items[i].kind == ThemedMenuItem::Kind::Separator) continue;
+            if (PtInRect(&rects[i], pt)) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    int FindFirstSelectable(
+        const std::vector<ThemedMenuItem>& items) const {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].kind != ThemedMenuItem::Kind::Separator &&
+                !items[i].disabled) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+
+    int FindLastSelectable(
+        const std::vector<ThemedMenuItem>& items) const {
+        for (int i = static_cast<int>(items.size()) - 1; i >= 0; --i) {
+            if (items[static_cast<size_t>(i)].kind !=
+                    ThemedMenuItem::Kind::Separator &&
+                !items[static_cast<size_t>(i)].disabled) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    int FindNextSelectable(
+        const std::vector<ThemedMenuItem>& items,
+        int from,
+        int delta) const {
+        const int count = static_cast<int>(items.size());
+        if (count <= 0) return -1;
+        if (from < 0) {
+            return delta > 0 ? FindFirstSelectable(items) : FindLastSelectable(items);
+        }
+        int index = from;
+        for (int step = 0; step < count; ++step) {
+            index = (index + delta + count) % count;
+            const ThemedMenuItem& item = items[static_cast<size_t>(index)];
+            if (item.kind != ThemedMenuItem::Kind::Separator && !item.disabled) {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    int FindCheckedSubmenuIndex() const {
+        for (size_t i = 0; i < m_subItems.size(); ++i) {
+            if (m_subItems[i].checked) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    void OpenSubmenu(bool viaKeyboard) {
+        if (m_submenuOpen) {
+            if (viaKeyboard && m_activeSub < 0) {
+                const int checked = FindCheckedSubmenuIndex();
+                m_activeSub = checked >= 0 ? checked : FindFirstSelectable(m_subItems);
+            }
+            Refresh();
+            return;
+        }
+        m_activeTop = m_submenuTopIndex;
+        m_submenuOpen = true;
+        if (viaKeyboard) {
+            const int checked = FindCheckedSubmenuIndex();
+            m_activeSub = checked >= 0 ? checked : FindFirstSelectable(m_subItems);
+        } else {
+            m_activeSub = -1;
+        }
+        PositionPanels();
+        ApplyGeometry(true);
+    }
+
+    void CloseSubmenu() {
+        if (!m_submenuOpen) return;
+        m_submenuOpen = false;
+        m_activeSub = -1;
+        m_subPanel = {};
+        m_subRects.clear();
+        ApplyGeometry(true);
+    }
+
+    void OnMouseMove(POINT pt) {
+        KillTimer(m_hwnd, kSubmenuCloseTimerId);
+
+        if (m_submenuOpen) {
+            const int subHit = HitTestItems(m_subItems, m_subRects, pt);
+            if (subHit >= 0) {
+                if (m_activeTop != m_submenuTopIndex || m_activeSub != subHit) {
+                    m_activeTop = m_submenuTopIndex;
+                    m_activeSub = subHit;
+                    Refresh();
+                }
+                return;
+            }
+        }
+
+        const int topHit = HitTestItems(m_topItems, m_topRects, pt);
+        if (topHit >= 0) {
+            const ThemedMenuItem& item = m_topItems[static_cast<size_t>(topHit)];
+            if (item.disabled) {
+                const bool changed = m_activeTop != -1 || m_activeSub != -1 ||
+                    m_submenuOpen;
+                m_activeTop = -1;
+                m_activeSub = -1;
+                if (m_submenuOpen) {
+                    CloseSubmenu();
+                } else if (changed) {
+                    Refresh();
+                }
+                return;
+            }
+            if (item.kind == ThemedMenuItem::Kind::Submenu) {
+                if (!m_submenuOpen) {
+                    m_activeTop = topHit;
+                    m_activeSub = -1;
+                    OpenSubmenu(false);
+                } else if (m_activeTop != topHit || m_activeSub != -1) {
+                    m_activeTop = topHit;
+                    m_activeSub = -1;
+                    Refresh();
+                }
+                return;
+            }
+
+            const bool changed =
+                m_activeTop != topHit || m_activeSub != -1 || m_submenuOpen;
+            m_activeTop = topHit;
+            m_activeSub = -1;
+            if (m_submenuOpen) {
+                CloseSubmenu();
+            } else if (changed) {
+                Refresh();
+            }
+            return;
+        }
+
+        if (m_activeTop != -1 || m_activeSub != -1) {
+            m_activeTop = -1;
+            m_activeSub = -1;
+            Refresh();
+        }
+        if (m_submenuOpen && !PtInRect(&m_topPanel, pt) &&
+            !PtInRect(&m_subPanel, pt)) {
+            SetTimer(m_hwnd, kSubmenuCloseTimerId, kSubmenuCloseDelayMs, nullptr);
+        }
+    }
+
+    void OnLButtonDown(POINT pt) {
+        if (m_submenuOpen) {
+            const int subHit = HitTestItems(m_subItems, m_subRects, pt);
+            if (subHit >= 0) {
+                m_activeTop = m_submenuTopIndex;
+                m_activeSub = subHit;
+                m_pressed = PressState{PressRegion::Submenu, subHit};
+                Refresh();
+                return;
+            }
+        }
+
+        const int topHit = HitTestItems(m_topItems, m_topRects, pt);
+        if (topHit >= 0) {
+            const ThemedMenuItem& item = m_topItems[static_cast<size_t>(topHit)];
+            if (item.disabled) {
+                m_pressed = PressState{};
+                m_activeTop = -1;
+                m_activeSub = -1;
+                if (m_submenuOpen) {
+                    CloseSubmenu();
+                } else {
+                    Refresh();
+                }
+                return;
+            }
+
+            if (m_submenuOpen && item.kind != ThemedMenuItem::Kind::Submenu) {
+                m_activeTop = topHit;
+                m_activeSub = -1;
+                CloseSubmenu();
+            } else {
+                m_activeTop = topHit;
+                m_activeSub = -1;
+            }
+            m_pressed = PressState{PressRegion::Top, topHit};
+            if (item.kind == ThemedMenuItem::Kind::Submenu && !m_submenuOpen) {
+                OpenSubmenu(false);
+            } else {
+                Refresh();
+            }
+            return;
+        }
+
+        if (PtInRect(&m_topPanel, pt) ||
+            (m_submenuOpen && PtInRect(&m_subPanel, pt))) {
+            m_pressed = PressState{};
+            m_activeTop = -1;
+            m_activeSub = -1;
+            Refresh();
+            return;
+        }
+        Finish(0);
+    }
+
+    void OnLButtonUp(POINT pt) {
+        const PressState pressed = m_pressed;
+        m_pressed = PressState{};
+        if (pressed.region == PressRegion::None) return;
+
+        if (pressed.region == PressRegion::Top) {
+            const int hit = HitTestItems(m_topItems, m_topRects, pt);
+            if (hit == pressed.index && hit >= 0) {
+                const ThemedMenuItem& item =
+                    m_topItems[static_cast<size_t>(hit)];
+                if (!item.disabled) {
+                    if (item.kind == ThemedMenuItem::Kind::Submenu) {
+                        if (!m_submenuOpen) {
+                            OpenSubmenu(false);
+                        } else {
+                            Refresh();
+                        }
+                        return;
+                    }
+                    Finish(item.commandId);
+                    return;
+                }
+            }
+        } else if (pressed.region == PressRegion::Submenu) {
+            const int hit = HitTestItems(m_subItems, m_subRects, pt);
+            if (hit == pressed.index && hit >= 0) {
+                const ThemedMenuItem& item =
+                    m_subItems[static_cast<size_t>(hit)];
+                if (!item.disabled) {
+                    Finish(item.commandId);
+                    return;
+                }
+            }
+        }
+        Refresh();
+    }
+
+    void OnTimer(UINT_PTR timerId) {
+        if (timerId != kSubmenuCloseTimerId) return;
+        KillTimer(m_hwnd, kSubmenuCloseTimerId);
+        if (!m_submenuOpen) return;
+
+        POINT screenPt{};
+        if (!GetCursorPos(&screenPt)) {
+            CloseSubmenu();
+            return;
+        }
+        POINT clientPt = screenPt;
+        ScreenToClient(m_hwnd, &clientPt);
+        const bool insideSubmenu = PtInRect(&m_subPanel, clientPt) != 0;
+        const bool onParent =
+            HitTestItems(m_topItems, m_topRects, clientPt) == m_submenuTopIndex;
+        if (!insideSubmenu && !onParent) {
+            m_activeTop = -1;
+            m_activeSub = -1;
+            CloseSubmenu();
+        }
+    }
+
+    void ActivateItem(
+        const std::vector<ThemedMenuItem>& items,
+        int index) {
+        if (index < 0 || index >= static_cast<int>(items.size())) return;
+        const ThemedMenuItem& item = items[static_cast<size_t>(index)];
+        if (item.kind == ThemedMenuItem::Kind::Separator || item.disabled) return;
+        Finish(item.commandId);
+    }
+
+    bool HandleKeyDown(WPARAM key) {
+        switch (key) {
+        case VK_ESCAPE:
+            if (m_submenuOpen) {
+                m_activeTop = m_submenuTopIndex;
+                CloseSubmenu();
+            } else {
+                Finish(0);
+            }
+            return true;
+        case VK_LEFT:
+            if (m_submenuOpen) {
+                m_activeTop = m_submenuTopIndex;
+                CloseSubmenu();
+            }
+            return true;
+        case VK_RIGHT:
+            if (!m_submenuOpen) {
+                if (m_activeTop < 0) {
+                    m_activeTop = FindFirstSelectable(m_topItems);
+                }
+                if (m_activeTop >= 0 &&
+                    m_topItems[static_cast<size_t>(m_activeTop)].kind ==
+                        ThemedMenuItem::Kind::Submenu) {
+                    OpenSubmenu(true);
+                } else {
+                    Refresh();
+                }
+            }
+            return true;
+        case VK_UP:
+        case VK_DOWN: {
+            const int delta = key == VK_DOWN ? 1 : -1;
+            if (m_submenuOpen) {
+                if (m_activeSub < 0) {
+                    m_activeSub = delta > 0
+                        ? FindFirstSelectable(m_subItems)
+                        : FindLastSelectable(m_subItems);
+                } else {
+                    m_activeSub = FindNextSelectable(m_subItems, m_activeSub, delta);
+                }
+            } else {
+                m_activeTop = FindNextSelectable(m_topItems, m_activeTop, delta);
+            }
+            Refresh();
+            return true;
+        }
+        case VK_HOME:
+        case VK_END: {
+            const bool first = key == VK_HOME;
+            if (m_submenuOpen) {
+                m_activeSub = first
+                    ? FindFirstSelectable(m_subItems)
+                    : FindLastSelectable(m_subItems);
+            } else {
+                m_activeTop = first
+                    ? FindFirstSelectable(m_topItems)
+                    : FindLastSelectable(m_topItems);
+            }
+            Refresh();
+            return true;
+        }
+        case VK_RETURN:
+        case VK_SPACE: {
+            if (m_submenuOpen) {
+                if (m_activeSub < 0) {
+                    const int checked = FindCheckedSubmenuIndex();
+                    m_activeSub = checked >= 0
+                        ? checked
+                        : FindFirstSelectable(m_subItems);
+                }
+                ActivateItem(m_subItems, m_activeSub);
+            } else {
+                if (m_activeTop < 0) {
+                    m_activeTop = FindFirstSelectable(m_topItems);
+                }
+                if (m_activeTop >= 0) {
+                    const ThemedMenuItem& item =
+                        m_topItems[static_cast<size_t>(m_activeTop)];
+                    if (item.kind == ThemedMenuItem::Kind::Submenu) {
+                        OpenSubmenu(true);
+                    } else {
+                        ActivateItem(m_topItems, m_activeTop);
+                    }
+                }
+            }
+            return true;
+        }
+        case VK_TAB:
+            Finish(0);
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    void OnDpiChanged(UINT newDpi) {
+        if (!newDpi || newDpi == m_dpi) return;
+        m_dpi = newDpi;
+        if (!CreateFonts() || !ComputeMetrics()) return;
+        PositionPanels();
+        ApplyGeometry(true);
+    }
+
+    void OnThemeChanged() {
+        m_theme = pinyin_theme::ResolveUiPalette(m_settings);
+        Refresh();
+    }
+
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+        auto* self = reinterpret_cast<ThemedLangBarMenu*>(
+            GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (message == WM_NCCREATE) {
+            const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+            self = static_cast<ThemedLangBarMenu*>(create->lpCreateParams);
+            if (self) self->m_hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        }
+        if (!self) return DefWindowProcW(hwnd, message, wParam, lParam);
+
+        switch (message) {
+        case WM_NCCREATE:
+        case WM_CREATE:
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        case WM_ERASEBKGND:
+            return TRUE;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_PAINT:
+            self->OnPaint(hwnd);
+            return 0;
+        case WM_MOUSEMOVE:
+            self->OnMouseMove(POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            return 0;
+        case WM_LBUTTONDOWN:
+            self->OnLButtonDown(POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            return 0;
+        case WM_LBUTTONUP:
+            self->OnLButtonUp(POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            return 0;
+        case WM_RBUTTONDOWN:
+            self->Finish(0);
+            return 0;
+        case WM_MOUSEWHEEL:
+            return 0;
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+            if (wParam == VK_F4 && (GetKeyState(VK_MENU) & 0x8000)) {
+                self->Finish(0);
+            } else {
+                self->HandleKeyDown(wParam);
+            }
+            return 0;
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+        case WM_CHAR:
+        case WM_DEADCHAR:
+        case WM_SYSCHAR:
+        case WM_SYSDEADCHAR:
+            return 0;
+        case WM_TIMER:
+            self->OnTimer(wParam);
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (!self->m_done) self->Finish(0);
+            return 0;
+        case WM_CANCELMODE:
+        case WM_CLOSE:
+            self->Finish(0);
+            return 0;
+        case WM_DPICHANGED: {
+            const UINT newDpi = HIWORD(wParam);
+            if (newDpi) self->OnDpiChanged(newDpi);
+            return 0;
+        }
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+            self->OnThemeChanged();
+            return 0;
+        case WM_DESTROY:
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        default:
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+    }
+};
 
 } // namespace
 
@@ -438,46 +1731,48 @@ STDMETHODIMP CPinyinTextService::OnClick(TfLBIClick click, POINT pt, const RECT*
 
     if (click != TF_LBI_CLK_RIGHT) return S_OK;
     syncChineseModeFromCompartment(false);
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return E_FAIL;
     const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
     const bool chinese = m_chineseModeCache;
-    AppendMenuW(menu, MF_STRING | (chinese ? MF_CHECKED : MF_UNCHECKED),
-                1, L"中文模式");
-    AppendMenuW(menu, MF_STRING | (!chinese ? MF_CHECKED : MF_UNCHECKED),
-                2, L"英文模式");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 3, L"设置");
-    AppendMenuW(menu, MF_STRING, 4, L"反馈");
-    if (capsLock) {
-        EnableMenuItem(menu, 1, MF_BYCOMMAND | MF_GRAYED);
-        EnableMenuItem(menu, 2, MF_BYCOMMAND | MF_GRAYED);
-    }
-
     HWND owner = (m_candidateWin.m_hwnd && IsWindow(m_candidateWin.m_hwnd))
         ? m_candidateWin.m_hwnd
         : GetForegroundWindow();
-    if (owner) SetForegroundWindow(owner);
-    const UINT command = TrackPopupMenuEx(
-        menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
-        pt.x, pt.y, owner, nullptr);
+    const UINT command = ThemedLangBarMenu::Show(
+        g_hDllInst, owner, pt, m_settings, chinese, capsLock);
     if (owner) PostMessageW(owner, WM_NULL, 0, 0);
-    DestroyMenu(menu);
 
-    handleLangBarMenuCommand(static_cast<UINT>(command));
+    handleLangBarMenuCommand(command);
     return S_OK;
 }
 
 void CPinyinTextService::handleLangBarMenuCommand(UINT command) {
     const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
-    if (command == 1 || command == 2) {
+    InputMode selectedMode = InputMode::FullPinyin;
+    DoublePinyinScheme selectedScheme = m_settings.doublePinyinScheme;
+    if (DecodeInputSchemeCommand(command, &selectedMode, &selectedScheme)) {
+        const bool modeChanged = m_settings.inputMode != selectedMode;
+        const bool schemeChanged =
+            selectedMode == InputMode::DoublePinyin &&
+            m_settings.doublePinyinScheme != selectedScheme;
+        if (!modeChanged && !schemeChanged) return;
+
+        m_settings.inputMode = selectedMode;
+        if (selectedMode == InputMode::DoublePinyin) {
+            m_settings.doublePinyinScheme = selectedScheme;
+        }
+        persistSettings();
+        handleSettingsChanged();
+        return;
+    }
+
+    if (command == kLangBarCommandChineseMode ||
+        command == kLangBarCommandEnglishMode) {
         if (!capsLock && commitRawInputBuffer()) {
-            setChineseMode(command == 1);
+            setChineseMode(command == kLangBarCommandChineseMode);
             updateLangBarIcon();
         }
-    } else if (command == 3) {
+    } else if (command == kLangBarCommandSettings) {
         openHelper(false);
-    } else if (command == 4) {
+    } else if (command == kLangBarCommandFeedback) {
         openHelper(true);
     }
 }
@@ -489,23 +1784,38 @@ STDMETHODIMP CPinyinTextService::InitMenu(ITfMenu* pMenu) {
     const bool chinese = m_chineseModeCache;
     DWORD modeFlags = capsLock ? TF_LBMENUF_GRAYED : 0;
 
+    ITfMenu* inputSchemeMenu = nullptr;
     HRESULT hr = pMenu->AddMenuItem(
-        1, modeFlags | (chinese ? TF_LBMENUF_RADIOCHECKED : 0),
+        kLangBarCommandInputSchemeSubmenu, TF_LBMENUF_SUBMENU, nullptr, nullptr,
+        L"输入方案", static_cast<ULONG>(wcslen(L"输入方案")), &inputSchemeMenu);
+    if (FAILED(hr)) return hr;
+    if (!inputSchemeMenu) return E_FAIL;
+    hr = AddInputSchemeItemsToTfMenu(inputSchemeMenu, m_settings);
+    inputSchemeMenu->Release();
+    if (FAILED(hr)) return hr;
+
+    hr = pMenu->AddMenuItem(0, TF_LBMENUF_SEPARATOR, nullptr, nullptr,
+                            nullptr, 0, nullptr);
+    if (FAILED(hr)) return hr;
+    hr = pMenu->AddMenuItem(
+        kLangBarCommandChineseMode,
+        modeFlags | (chinese ? TF_LBMENUF_RADIOCHECKED : 0),
         nullptr, nullptr,
         L"中文模式", static_cast<ULONG>(wcslen(L"中文模式")), nullptr);
     if (FAILED(hr)) return hr;
     hr = pMenu->AddMenuItem(
-        2, modeFlags | (!chinese ? TF_LBMENUF_RADIOCHECKED : 0),
+        kLangBarCommandEnglishMode,
+        modeFlags | (!chinese ? TF_LBMENUF_RADIOCHECKED : 0),
         nullptr, nullptr,
         L"英文模式", static_cast<ULONG>(wcslen(L"英文模式")), nullptr);
     if (FAILED(hr)) return hr;
     hr = pMenu->AddMenuItem(0, TF_LBMENUF_SEPARATOR, nullptr, nullptr,
                             nullptr, 0, nullptr);
     if (FAILED(hr)) return hr;
-    hr = pMenu->AddMenuItem(3, 0, nullptr, nullptr,
+    hr = pMenu->AddMenuItem(kLangBarCommandSettings, 0, nullptr, nullptr,
                             L"设置", static_cast<ULONG>(wcslen(L"设置")), nullptr);
     if (FAILED(hr)) return hr;
-    return pMenu->AddMenuItem(4, 0, nullptr, nullptr,
+    return pMenu->AddMenuItem(kLangBarCommandFeedback, 0, nullptr, nullptr,
                               L"反馈", static_cast<ULONG>(wcslen(L"反馈")), nullptr);
 }
 
@@ -885,6 +2195,7 @@ void CPinyinTextService::persistSettings() {
 
 STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     *pfEaten = FALSE;
+    if (g_langBarThemedMenuActive.load(std::memory_order_relaxed)) return S_OK;
 
     DWORD vk = (DWORD)wParam;
     const bool isShiftKey = vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
@@ -1114,6 +2425,7 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
 }
 STDMETHODIMP CPinyinTextService::OnTestKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
     *pfEaten = FALSE;
+    if (g_langBarThemedMenuActive.load(std::memory_order_relaxed)) return S_OK;
     const DWORD vk = (DWORD)wParam;
     if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
         handleShiftKeyUp();
@@ -1124,6 +2436,7 @@ STDMETHODIMP CPinyinTextService::OnTestKeyUp(ITfContext*, WPARAM wParam, LPARAM,
 }
 STDMETHODIMP CPinyinTextService::OnKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
     *pfEaten = FALSE;
+    if (g_langBarThemedMenuActive.load(std::memory_order_relaxed)) return S_OK;
     const DWORD vk = (DWORD)wParam;
     if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
         handleShiftKeyUp();
@@ -1138,6 +2451,7 @@ STDMETHODIMP CPinyinTextService::OnKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOO
 STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     DWORD vk = (DWORD)wParam;
     *pfEaten = FALSE;
+    if (g_langBarThemedMenuActive.load(std::memory_order_relaxed)) return S_OK;
 
     const bool isShiftKey = vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
     if (isShiftKey) {

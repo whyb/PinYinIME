@@ -22,6 +22,7 @@ public:
                      HWND parent,
                      SettingsWindowCallbacks callbacks = {});
     static bool activateExisting();
+    static void refreshExisting();
 
     // Custom notification: a host may post this to refresh the active preview
     // after changing configuration outside the settings dialog.

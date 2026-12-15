@@ -71,6 +71,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     if (g_uMsgSettingsChanged && msg == g_uMsgSettingsChanged) {
         ReloadSettingsFromDisk();
+        SettingsWindow::refreshExisting();
         return 0;
     }
 

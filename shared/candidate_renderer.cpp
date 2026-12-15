@@ -15,6 +15,54 @@ int S(int px, UINT dpi) {
     return pinyin_ui::ScalePx(px, dpi);
 }
 
+struct CandidateCompactnessMetrics {
+    int padX = 0;
+    int padY = 0;
+    int itemPadX = 0;
+    int itemGap = 0;
+    int minRowHeight = 0;
+    int rowHeightExtra = 0;
+};
+
+CandidateCompactnessMetrics ResolveCompactnessMetrics(
+    CandidateCompactness compactness, UINT dpi) {
+    int padX = 12;
+    int padY = 7;
+    int itemPadX = 7;
+    int itemGap = 5;
+    int minRowHeight = 28;
+    int rowHeightExtra = 6;
+    switch (compactness) {
+    case CandidateCompactness::Low:
+        padX = 16;
+        padY = 10;
+        itemPadX = 10;
+        itemGap = 8;
+        minRowHeight = 32;
+        rowHeightExtra = 10;
+        break;
+    case CandidateCompactness::High:
+        padX = 8;
+        padY = 4;
+        itemPadX = 4;
+        itemGap = 2;
+        minRowHeight = 22;
+        rowHeightExtra = 3;
+        break;
+    case CandidateCompactness::Medium:
+    default:
+        break;
+    }
+    return CandidateCompactnessMetrics{
+        S(padX, dpi),
+        S(padY, dpi),
+        S(itemPadX, dpi),
+        S(itemGap, dpi),
+        S(minRowHeight, dpi),
+        S(rowHeightExtra, dpi),
+    };
+}
+
 using pinyin_ui::AddRoundedRect;
 using pinyin_ui::FillRoundedRect;
 using pinyin_ui::Luminance;
@@ -109,15 +157,19 @@ CandidateRenderLayout MeasureCandidateWindow(HDC hdc,
     const REAL fontHeight = font.GetHeight(&measureGraphics);
 
     const int border = std::max(1, S(1, dpi));
-    const int padX = S(12, dpi);
-    const int padY = S(7, dpi);
-    const int itemPadX = S(7, dpi);
-    const int itemGap = S(5, dpi);
+    const CandidateCompactnessMetrics metrics =
+        ResolveCompactnessMetrics(settings.compactness, dpi);
+    const int padX = metrics.padX;
+    const int padY = metrics.padY;
+    const int itemPadX = metrics.itemPadX;
+    const int itemGap = metrics.itemGap;
     const int compositionGap = S(18, dpi);
     const int gearSize = S(20, dpi);
     const int gearGap = S(10, dpi);
-    const int rowHeight = std::max<int>(S(28, dpi), static_cast<int>(std::ceil(fontHeight)) + S(6, dpi));
+    const int rowHeight = std::max<int>(metrics.minRowHeight,
+        static_cast<int>(std::ceil(fontHeight)) + metrics.rowHeightExtra);
     layout.rowHeight = rowHeight;
+    layout.itemPadX = itemPadX;
 
     const std::wstring composition = options.includeComposition ? options.composition : L"";
     int compositionWidth = TextWidth(measureGraphics, font, composition);
@@ -357,12 +409,12 @@ void DrawCandidateWindow(Graphics& graphics,
         const std::wstring& candidate = options.candidates[static_cast<size_t>(item.index)];
         const REAL itemHeight = static_cast<REAL>(itemRect.bottom - itemRect.top);
         const REAL indexWidth = static_cast<REAL>(TextWidth(graphics, font, index));
-        const REAL textX = static_cast<REAL>(itemRect.left + S(7, dpi));
+        const REAL textX = static_cast<REAL>(itemRect.left + layout.itemPadX);
         DrawTextAt(graphics, font, index, textX, static_cast<REAL>(itemRect.top),
                    indexWidth + S(2, dpi), itemHeight,
                    item.selected ? selectionText : settings.indexColor);
         const REAL candidateWidth = static_cast<REAL>(std::max<int>(
-            1, static_cast<int>(itemRect.right - (textX + indexWidth) - S(7, dpi))));
+            1, static_cast<int>(itemRect.right - (textX + indexWidth) - layout.itemPadX)));
         const COLORREF candidateColor = item.selected ? selectionText : settings.textColor;
         const REAL candidateX = textX + indexWidth;
         bool candidateDrawn = false;
