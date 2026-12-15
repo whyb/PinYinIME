@@ -183,6 +183,7 @@ int main(int argc, char* argv[]) {
         printf("  FAIL: no non-whole-key general composition passed\n");
         ok = false;
     }
+    ok = expectCompose(reader, "jiangzeminzhuxi", "\u6c5f\u6cfd\u6c11\u4e3b\u5e2d") && ok;
 
     UnmapViewOfFile(view);
     CloseHandle(mapping);

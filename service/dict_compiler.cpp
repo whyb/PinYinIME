@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -300,7 +301,8 @@ std::vector<std::string> generatePinyinVariants(
 }
 
 int loadRimeFile(const std::string& fp, bool addAbbrev, bool buildCharMap,
-                 std::vector<RawEntry>& out, CharPinyinMap& cm) {
+                 std::vector<RawEntry>& out, CharPinyinMap& cm,
+                 std::vector<RawEntry>* deferredExplicit = nullptr) {
     std::ifstream f(fp); if (!f.is_open()) return 0;
     bool inData = false; int cnt = 0; std::string l;
     while (std::getline(f, l)) {
@@ -316,7 +318,17 @@ int loadRimeFile(const std::string& fp, bool addAbbrev, bool buildCharMap,
         if (fr <= 0) fr = 1;
         int cc = utf8CharCount(w);
         if (cc > g_maxChars) continue;
-        if (cc >= 4 && fr < g_phraseMinFreq) continue;
+
+        // Explicit readings are preferred over auto-generated combinations.
+        // Low-frequency auto-generated 4+ character phrases are filtered out
+        // to keep dict.bin compact. Explicit low-frequency phrases are deferred
+        // until all sources are parsed, then retained only when they extend an
+        // established word (for example 江泽民 -> 江泽民传). This keeps
+        // incremental completion useful without importing the entire long tail.
+        const bool explicitPinyin = !ps.empty();
+        const bool lowFrequencyPhrase = cc >= 4 && fr < g_phraseMinFreq;
+        if (lowFrequencyPhrase && !explicitPinyin) continue;
+
         std::vector<std::string> pinyins;
         if (ps.empty()) pinyins = generatePinyinVariants(w, cm);
         else pinyins.push_back(std::move(ps));
@@ -327,6 +339,12 @@ int loadRimeFile(const std::string& fp, bool addAbbrev, bool buildCharMap,
             bool valid = true;
             for (char ch : pc) if (ch < 'a' || ch > 'z') { valid = false; break; }
             if (!valid) continue;
+            if (lowFrequencyPhrase) {
+                if (deferredExplicit) {
+                    deferredExplicit->push_back({pc, w, fr});
+                }
+                continue;
+            }
             out.push_back({pc, w, fr}); cnt++;
             if (addAbbrev && cc >= 2) {
                 std::string ab; bool startOfSyllable = true;
@@ -422,15 +440,71 @@ int main(int argc, char* argv[]) {
     // Phase 1: Parse
     printf("[Phase1] Parsing...\n");
     std::vector<RawEntry> all; CharPinyinMap cm;
+    std::vector<RawEntry> deferredExplicit;
     int n1 = loadRimeFile(id + "8105.dict.yaml", false, true, all, cm);
     int n2 = loadRimeFile(id + "41448.dict.yaml", false, true, all, cm);
     printf("  chars: %d+%d\n", n1, n2);
-    int n3 = loadRimeFile(id + "base.dict.yaml", true, false, all, cm);
-    int n4 = loadRimeFile(id + "ext.dict.yaml", true, false, all, cm);
-    int n5 = loadRimeFile(id + "others.dict.yaml", true, false, all, cm);
+    int n3 = loadRimeFile(id + "base.dict.yaml", true, false, all, cm,
+                          &deferredExplicit);
+    int n4 = loadRimeFile(id + "ext.dict.yaml", true, false, all, cm,
+                          &deferredExplicit);
+    int n5 = loadRimeFile(id + "others.dict.yaml", true, false, all, cm,
+                          &deferredExplicit);
     printf("  words: %d+%d+%d\n", n3, n4, n5);
-    int n6 = loadRimeFile(id + "tencent.dict.yaml", true, false, all, cm);
-    printf("  tencent: %d  total: %zu\n", n6, all.size());
+    int n6 = loadRimeFile(id + "tencent.dict.yaml", true, false, all, cm,
+                          &deferredExplicit);
+
+    // Keep deferred explicit phrases that are one-character extensions of an
+    // established word with a matching pinyin reading. Processing shorter
+    // phrases first also permits chained extensions. Matching both text and
+    // reading avoids retaining a phrase that shares a prefix word but assigns
+    // it an unrelated pronunciation.
+    std::unordered_map<std::string, std::vector<std::string>> establishedReadings;
+    establishedReadings.reserve(all.size());
+    for (const RawEntry& entry : all) {
+        if (entry.freq >= g_phraseMinFreq) {
+            establishedReadings[entry.word].push_back(entry.pinyin);
+        }
+    }
+    std::sort(deferredExplicit.begin(), deferredExplicit.end(),
+              [](const RawEntry& left, const RawEntry& right) {
+                  const int leftChars = utf8CharCount(left.word);
+                  const int rightChars = utf8CharCount(right.word);
+                  if (leftChars != rightChars) return leftChars < rightChars;
+                  if (left.word != right.word) return left.word < right.word;
+                  return left.pinyin < right.pinyin;
+              });
+    size_t keptDeferred = 0;
+    for (RawEntry& entry : deferredExplicit) {
+        size_t cut = entry.word.size();
+        while (cut > 0 &&
+               (static_cast<unsigned char>(entry.word[cut - 1]) & 0xC0u) == 0x80u) {
+            --cut;
+        }
+        if (cut > 0) --cut;
+        if (cut == 0) continue;
+
+        const std::string prefixWord = entry.word.substr(0, cut);
+        const auto it = establishedReadings.find(prefixWord);
+        if (it == establishedReadings.end()) continue;
+        bool matchingReading = false;
+        for (const std::string& reading : it->second) {
+            if (reading.size() < entry.pinyin.size() &&
+                entry.pinyin.compare(0, reading.size(), reading) == 0) {
+                matchingReading = true;
+                break;
+            }
+        }
+        if (!matchingReading) continue;
+
+        const std::string wordCopy = entry.word;
+        const std::string pinyinCopy = entry.pinyin;
+        all.push_back(std::move(entry));
+        establishedReadings[wordCopy].push_back(pinyinCopy);
+        ++keptDeferred;
+    }
+    printf("  tencent: %d  total: %zu  explicit extensions: %zu/%zu\n",
+           n6, all.size(), keptDeferred, deferredExplicit.size());
     if (n1 == 0 || n2 == 0 || n3 == 0 || n4 == 0 || n5 == 0 || n6 == 0) {
         fprintf(stderr, "ERROR: missing or empty core dictionary source\n");
         return 1;

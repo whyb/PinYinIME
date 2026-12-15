@@ -118,6 +118,31 @@ std::vector<CandidateMeta> AssembleLattice(LatticeResult lattice) {
     return CandidateAssembler::Assemble(std::move(lattice), {}, 24, 16, 48);
 }
 
+std::size_t Utf8CharCount(const std::string& text) {
+    std::size_t count = 0;
+    for (unsigned char ch : text) {
+        if ((ch & 0xC0u) != 0x80u) ++count;
+    }
+    return count;
+}
+
+CandidateMeta MakeLatticeFullCandidate(const char* text,
+                                       int token_count,
+                                       std::size_t syllable_count,
+                                       double score) {
+    CandidateMeta candidate;
+    candidate.text = text;
+    candidate.type = CandidateType::FullSentence;
+    candidate.consumed_syllable = {0, syllable_count, true};
+    candidate.score.path_score = score;
+    candidate.score.total_score = score;
+    candidate.score.token_count = token_count;
+    candidate.stable_id = MakeStableCandidateId(
+        candidate.type, candidate.text,
+        candidate.consumed_raw, candidate.consumed_syllable);
+    return candidate;
+}
+
 Dictionary MakeLongWordDictionary() {
     Dictionary dictionary;
     Add(dictionary, "shang", "上", 1000);
@@ -224,6 +249,37 @@ void TestRankingPredictiveCompletionSurvivesFullQuota() {
            "predictive completion survives the ordinary full-candidate quota");
 }
 
+// Exact full words outrank predictive completions, but a very large exact
+// homophone tier must still leave one reserved slot for the strongest
+// completion so it cannot disappear entirely behind the full quota.
+void TestRankingPredictiveCompletionSurvivesExactQuota() {
+    LatticeResult lattice;
+    for (int i = 0; i < 32; ++i) {
+        CandidateMeta ordinary;
+        ordinary.text = "精确" + std::to_string(i);
+        ordinary.type = CandidateType::FullSentence;
+        ordinary.consumed_raw = {0, 4, true};
+        ordinary.consumed_syllable = {0, 1, true};
+        ordinary.score.total_score = 100.0 - i;
+        ordinary.score.path_score = ordinary.score.total_score;
+        ordinary.score.token_count = 1;
+        ordinary.stable_id = MakeStableCandidateId(
+            ordinary.type, ordinary.text,
+            ordinary.consumed_raw, ordinary.consumed_syllable);
+        lattice.full_sentence.push_back(std::move(ordinary));
+    }
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("目标词", 10, 4, 2, false));
+
+    const auto candidates = CandidateAssembler::Assemble(
+        std::move(lattice), {}, 24, 12, 48);
+    Expect(std::any_of(candidates.begin(), candidates.end(),
+                       [](const CandidateMeta& candidate) {
+                           return candidate.text == "目标词";
+                       }),
+           "predictive completion survives an exact-word full quota");
+}
+
 // Original failure from 4c05b51: once a shorter prefix was stable, typing the
 // rest of a different whole word kept the shorter prefix first. A composed
 // completion must be allowed to lead when the newly typed tail is stronger.
@@ -242,6 +298,97 @@ void TestRankingComposedCompletionLeadsShortPrefix() {
     const auto candidates = AssembleLattice(std::move(lattice));
     Expect(!candidates.empty() && candidates.front().text == "我为来",
            "tail completion ranks ahead of the shorter stable prefix");
+}
+
+// User-visible rule for prefix completion: an exact key wins first; when no
+// exact key exists, dictionary completions are grouped by visible character
+// count (shorter predictions first) and only then ordered by weight. A
+// character-by-character lattice composition must not jump over dictionary
+// completions.
+void TestRankingCompletionLengthBeforeWeightAndComposition() {
+    LatticeResult lattice;
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("江泽民同志", 19260817, 7, 2, false));
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("江泽民", 19260817, 7, 2, false));
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("将增加", 50970, 7, 2, false));
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("讲责任", 1600, 7, 2, false));
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("姜泽峰", 1, 7, 2, false));
+
+    // A high-scoring alternative path (ji+ang+ze -> 激昂则) must stay behind
+    // real dictionary completions for the typed jiang+ze input.
+    lattice.full_sentence.push_back(
+        MakeLatticeFullCandidate("激昂则", 2, 3, 50.0));
+    CandidateMeta prefix;
+    prefix.text = "将";
+    prefix.type = CandidateType::Prefix;
+    prefix.consumed_syllable = {0, 1, true};
+    prefix.score.token_count = 1;
+    prefix.score.path_score = 14.0;
+    prefix.score.total_score = 14.0;
+    prefix.stable_id = MakeStableCandidateId(
+        prefix.type, prefix.text, prefix.consumed_raw, prefix.consumed_syllable);
+    lattice.prefixes.push_back(std::move(prefix));
+
+    const auto candidates = AssembleLattice(std::move(lattice));
+    Expect(!candidates.empty() && candidates.front().text == "江泽民",
+           "short dictionary completion leads long high-frequency prediction");
+    Expect(IndexOf(candidates, "江泽民") < IndexOf(candidates, "将增加") &&
+               IndexOf(candidates, "将增加") < IndexOf(candidates, "讲责任") &&
+               IndexOf(candidates, "讲责任") < IndexOf(candidates, "姜泽峰"),
+           "same-length completions are ordered by weight");
+    Expect(IndexOf(candidates, "江泽民") < IndexOf(candidates, "江泽民同志") &&
+               IndexOf(candidates, "将增加") < IndexOf(candidates, "江泽民同志") &&
+               IndexOf(candidates, "姜泽峰") < IndexOf(candidates, "江泽民同志"),
+           "all three-character completions precede the five-character prediction");
+    Expect(IndexOf(candidates, "江泽民同志") < IndexOf(candidates, "激昂则"),
+           "dictionary completion precedes speculative lattice composition");
+    Expect(IndexOf(candidates, "江泽民同志") < IndexOf(candidates, "将"),
+           "dictionary completion precedes partial-commit prefix");
+}
+
+// The reporter's j case: 江泽民同志 and 江泽民 have very high weights, but a
+// single-letter input must first show one-character predictions.
+void TestRankingSingleLetterPrefersShortCompletions() {
+    LatticeResult lattice;
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("江泽民同志", 19260817, 1, 1, false));
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("江泽民", 19260817, 1, 1, false));
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("就", 11305679, 1, 1, false));
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("级", 5992040, 1, 1, false));
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("监督", 3393811, 1, 1, false));
+
+    const auto candidates = AssembleLattice(std::move(lattice));
+    Expect(!candidates.empty() && candidates.front().text == "就",
+           "single-letter input starts with the strongest one-character word");
+    Expect(IndexOf(candidates, "就") < IndexOf(candidates, "级") &&
+               IndexOf(candidates, "级") < IndexOf(candidates, "监督") &&
+               IndexOf(candidates, "监督") < IndexOf(candidates, "江泽民") &&
+               IndexOf(candidates, "江泽民") < IndexOf(candidates, "江泽民同志"),
+           "single-letter completions are grouped by length before weight");
+}
+
+// Continuing input must never let a previously predictive continuation_exact
+// candidate displace a genuine exact whole-input dictionary word.
+void TestRankingExactWordBeatsContinuationPrediction() {
+    LatticeResult lattice;
+    lattice.full_sentence.push_back(
+        CandidateAssembler::MakeInputCompletion("江泽民", 19260817, 10, 3, true));
+    CandidateMeta prediction = CandidateAssembler::MakeInputCompletion(
+        "江泽民同志", 19260817, 10, 3, false, true);
+    prediction.score.continuation_exact = true;
+    lattice.full_sentence.push_back(std::move(prediction));
+
+    const auto candidates = AssembleLattice(std::move(lattice));
+    Expect(!candidates.empty() && candidates.front().text == "江泽民",
+           "exact whole word beats a continuation-exact predictive completion");
 }
 
 // Original failure from ff67d34: the first candidate regressed from 引用/引用的
@@ -477,6 +624,110 @@ std::vector<CandidateMeta> AssembleRealKeyForMode(
                 entry.first, entry.second, rawLength, syllableCount, exactWord));
     }
     return AssembleLattice(std::move(lattice));
+}
+
+struct SimulatedContinuationState {
+    std::string previous_lookup;
+    std::string previous_leading;
+    std::string stable_leading;
+    bool previous_complete = false;
+    bool previous_predictive = false;
+};
+
+// Mirrors the relevant PinyinEngine candidate policy (exact-key classification,
+// continuation anchor filtering, compose fallback, and assembler handoff) so
+// progressive real-dictionary sequences can be tested without a live service.
+std::vector<CandidateMeta> AssembleSimulatedEngineStep(
+    const BinaryDictReader& reader,
+    IncrementalDecoder& decoder,
+    const std::string& key,
+    SimulatedContinuationState& state) {
+    const auto segments = pinyin_syllables::Segment(key);
+    const std::size_t syllableCount =
+        (std::max)(static_cast<std::size_t>(1), segments.size());
+    const bool completeKey =
+        !segments.empty() &&
+        std::all_of(segments.begin(), segments.end(),
+                    [](const auto& segment) { return segment.complete; });
+    const bool incompleteTail =
+        !segments.empty() && !segments.back().complete;
+    const bool appendCompatible =
+        !state.previous_lookup.empty() &&
+        key.size() >= state.previous_lookup.size() &&
+        key.compare(0, state.previous_lookup.size(), state.previous_lookup) == 0;
+    const std::string continuationAnchor = appendCompatible
+        ? ((state.previous_complete || state.previous_predictive)
+               ? state.previous_leading
+               : state.stable_leading)
+        : std::string();
+
+    LatticeResult lattice = decoder.decode(
+        key, key.size(), {}, true, 1,
+        [&reader](const std::string& lookup) {
+            return LookupExact(reader, lookup);
+        });
+
+    std::unordered_set<std::string> seen;
+    std::unordered_set<std::string> exactWords;
+    if (completeKey) {
+        for (const auto& entry : reader.queryExact(key, IPC_MAX_CANDIDATES)) {
+            exactWords.insert(entry.first);
+            if (!seen.insert(entry.first).second) continue;
+            CandidateMeta completion = CandidateAssembler::MakeInputCompletion(
+                entry.first, entry.second, key.size(), syllableCount, true);
+            completion.score.continuation_exact =
+                !continuationAnchor.empty() && entry.first == continuationAnchor;
+            lattice.full_sentence.push_back(std::move(completion));
+        }
+    }
+    for (const auto& entry : reader.query(key, IPC_MAX_CANDIDATES)) {
+        if (!seen.insert(entry.first).second) continue;
+        const bool exactWord = exactWords.count(entry.first) != 0;
+        const bool continuationMatch =
+            !continuationAnchor.empty() &&
+            entry.first.rfind(continuationAnchor, 0) == 0;
+        CandidateMeta completion = CandidateAssembler::MakeInputCompletion(
+            entry.first, entry.second, key.size(), syllableCount,
+            exactWord, continuationMatch);
+        completion.score.continuation_exact =
+            !continuationAnchor.empty() && entry.first == continuationAnchor;
+        lattice.full_sentence.push_back(std::move(completion));
+    }
+
+    const bool hadDictionaryEntries = !seen.empty();
+    if (incompleteTail || key.size() >= 8 || !hadDictionaryEntries) {
+        const auto composed = reader.compose(key, 64);
+        for (std::size_t i = 0; i < composed.size(); ++i) {
+            if (!seen.insert(composed[i].first).second) continue;
+            if (!continuationAnchor.empty() &&
+                composed[i].first.rfind(continuationAnchor, 0) != 0) {
+                continue;
+            }
+            const bool continuationMatch =
+                !continuationAnchor.empty() &&
+                composed[i].first.rfind(continuationAnchor, 0) == 0;
+            CandidateMeta completion = CandidateAssembler::MakeComposedCompletion(
+                composed[i].first, i, key.size(), syllableCount,
+                continuationMatch);
+            completion.score.continuation_exact =
+                !continuationAnchor.empty() &&
+                composed[i].first == continuationAnchor;
+            lattice.full_sentence.push_back(std::move(completion));
+        }
+    }
+
+    auto candidates = AssembleLattice(std::move(lattice));
+    state.previous_lookup = key;
+    state.previous_leading = candidates.empty() ? std::string() : candidates.front().text;
+    state.previous_complete = completeKey;
+    state.previous_predictive =
+        !candidates.empty() && candidates.front().score.predictive_completion;
+    if (completeKey) {
+        state.stable_leading = state.previous_leading;
+    } else if (!appendCompatible) {
+        state.stable_leading.clear();
+    }
+    return candidates;
 }
 
 // Regression from the Microsoft double-pinyin report: "bi" had only a handful
@@ -760,6 +1011,135 @@ void TestRealDictionaryCandidatePolicy(const BinaryDictReader& reader) {
     }
 }
 
+void TestRealDictionaryCompletionLengthPolicy(const BinaryDictReader& reader) {
+    const auto rawJ = reader.query("j", IPC_MAX_CANDIDATES);
+    Expect(!rawJ.empty() && rawJ.front().first == "就",
+           "real dictionary: j query starts with one-character 就");
+    bool sawMultiCharacter = false;
+    bool rawOrderOk = true;
+    for (const auto& entry : rawJ) {
+        if (Utf8CharCount(entry.first) > 1) {
+            sawMultiCharacter = true;
+        } else if (sawMultiCharacter) {
+            rawOrderOk = false;
+        }
+    }
+    Expect(rawOrderOk, "real dictionary: j query groups shorter words before longer ones");
+
+    const auto engineJ = AssembleRealKeyForMode(reader, "j", 1, true);
+    Expect(!engineJ.empty() && engineJ.front().text == "就",
+           "real dictionary: assembled j starts with 就");
+    for (std::size_t i = 0; i < engineJ.size() && i < 5; ++i) {
+        Expect(Utf8CharCount(engineJ[i].text) == 1,
+               "real dictionary: first j candidates are one-character words");
+    }
+
+    const auto rawJiangze = reader.query("jiangze", IPC_MAX_CANDIDATES);
+    Expect(!rawJiangze.empty() && rawJiangze.front().first == "江泽民",
+           "real dictionary: jiangze query starts with 江泽民");
+    std::size_t previousLength = 0;
+    bool rawJiangzeOrderOk = true;
+    for (const auto& entry : rawJiangze) {
+        const std::size_t length = Utf8CharCount(entry.first);
+        if (length < previousLength) {
+            rawJiangzeOrderOk = false;
+            break;
+        }
+        previousLength = length;
+    }
+    Expect(rawJiangzeOrderOk,
+           "real dictionary: jiangze query orders shorter completions first");
+    const auto engineJiangze = AssembleRealKeyForMode(reader, "jiangze", 7, true);
+    Expect(!engineJiangze.empty() && engineJiangze.front().text == "江泽民",
+           "real dictionary: assembled jiangze starts with 江泽民");
+    const char* const threeCharWords[] = {
+        "江泽民", "将增加", "讲责任", "将增开",
+        "江泽慧", "江泽林", "江泽熙", "蒋泽中", "姜泽峰"
+    };
+    for (const char* word : threeCharWords) {
+        Expect(IndexOf(engineJiangze, word) < IndexOf(engineJiangze, "江泽民同志"),
+               "real dictionary: three-character completion precedes 江泽民同志");
+    }
+    Expect(IndexOf(engineJiangze, "江泽民") < IndexOf(engineJiangze, "将增加") &&
+               IndexOf(engineJiangze, "将增加") < IndexOf(engineJiangze, "讲责任") &&
+               IndexOf(engineJiangze, "讲责任") < IndexOf(engineJiangze, "将增开") &&
+               IndexOf(engineJiangze, "将增开") < IndexOf(engineJiangze, "江泽熙") &&
+               IndexOf(engineJiangze, "江泽熙") < IndexOf(engineJiangze, "蒋泽中") &&
+               IndexOf(engineJiangze, "蒋泽中") < IndexOf(engineJiangze, "姜泽峰"),
+           "real dictionary: same-length jiangze completions are weight-ordered");
+    Expect(IndexOf(engineJiangze, "江泽民同志") < IndexOf(engineJiangze, "激昂则"),
+           "real dictionary: jiangze dictionary completions precede lattice 激昂则");
+    Expect(IndexOf(engineJiangze, "江泽民同志") < IndexOf(engineJiangze, "将"),
+           "real dictionary: jiangze completions precede partial prefix 将");
+
+    const auto engineJiangzemin = AssembleRealKeyForMode(reader, "jiangzemin", 10, true);
+    Expect(!engineJiangzemin.empty() && engineJiangzemin.front().text == "江泽民",
+           "real dictionary: jiangzemin exact word 江泽民 is first");
+    Expect(IndexOf(engineJiangzemin, "江泽民传") <
+               IndexOf(engineJiangzemin, "江泽民同志"),
+           "real dictionary: four-character completion precedes five-character completion");
+
+    const auto rawJiangzeminz = reader.query("jiangzeminz", IPC_MAX_CANDIDATES);
+    Expect(!rawJiangzeminz.empty() && rawJiangzeminz.front().first == "江泽民传",
+           "real dictionary: jiangzeminz query exposes explicit extension 江泽民传");
+    const auto engineJiangzeminz =
+        AssembleRealKeyForMode(reader, "jiangzeminz", 11, true);
+    Expect(!engineJiangzeminz.empty() &&
+               engineJiangzeminz.front().text == "江泽民传",
+           "real dictionary: assembled jiangzeminz starts with 江泽民传");
+
+    const auto jiangzeminzhuxi = DecodeReal(reader, "jiangzeminzhuxi");
+    Expect(!jiangzeminzhuxi.empty() &&
+               jiangzeminzhuxi.front().text == "江泽民主席",
+           "real dictionary: jiangzeminzhuxi composes 江泽民主席");
+    const CandidateMeta* composed = FindCandidate(
+        jiangzeminzhuxi, "江泽民主席", CandidateType::FullSentence, 15, 5);
+    Expect(composed != nullptr && composed->score.token_count == 2,
+           "real dictionary: 江泽民主席 is a two-token full composition");
+
+    SimulatedContinuationState state;
+    IncrementalDecoder decoder;
+    std::unordered_map<std::string, std::vector<CandidateMeta>> snapshots;
+    const std::string sequence = "jiangzeminzhuxi";
+    for (std::size_t length = 1; length <= sequence.size(); ++length) {
+        const std::string key = sequence.substr(0, length);
+        auto candidates = AssembleSimulatedEngineStep(reader, decoder, key, state);
+        if (key == "j" || key == "jiangze" || key == "jiangzemin" ||
+            key == "jiangzeminz" || key == "jiangzeminzhuxi") {
+            snapshots.emplace(key, std::move(candidates));
+        }
+    }
+    auto frontText = [&snapshots](const char* key) {
+        const auto it = snapshots.find(key);
+        return it == snapshots.end() || it->second.empty()
+            ? std::string()
+            : it->second.front().text;
+    };
+    Expect(frontText("j") == "就",
+           "real progressive sequence: j starts with 就");
+    Expect(frontText("jiangze") == "江泽民",
+           "real progressive sequence: jiangze starts with 江泽民");
+    Expect(frontText("jiangzemin") == "江泽民",
+           "real progressive sequence: jiangzemin exact word is first");
+    Expect(frontText("jiangzeminz") == "江泽民传",
+           "real progressive sequence: jiangzeminz starts with 江泽民传");
+    const auto jiangzeminzIt = snapshots.find("jiangzeminz");
+    std::size_t jiangzeminzFullCount = 0;
+    if (jiangzeminzIt != snapshots.end()) {
+        jiangzeminzFullCount = static_cast<std::size_t>(std::count_if(
+            jiangzeminzIt->second.begin(), jiangzeminzIt->second.end(),
+            [](const CandidateMeta& candidate) {
+                return candidate.type == CandidateType::FullSentence;
+            }));
+    }
+    Expect(jiangzeminzIt != snapshots.end() &&
+               jiangzeminzFullCount == 1 &&
+               jiangzeminzIt->second.front().text == "江泽民传",
+           "real progressive sequence: anchored compose keeps only the matched completion");
+    Expect(frontText("jiangzeminzhuxi") == "江泽民主席",
+           "real progressive sequence: jiangzeminzhuxi starts with 江泽民主席");
+}
+
 // Historical partial-tail bug: adding one unfinished letter after a complete
 // phrase made the whole candidate popup empty. The old test used ordinary seeds
 // instead of the reporter's exact string so it caught the class rather than one
@@ -855,7 +1235,11 @@ void TestStabilityUnfinishedTailNeverEmpty(const BinaryDictReader& reader) {
 int main() {
     TestGenerationExactAndPrefixSpans();
     TestRankingPredictiveCompletionSurvivesFullQuota();
+    TestRankingPredictiveCompletionSurvivesExactQuota();
     TestRankingComposedCompletionLeadsShortPrefix();
+    TestRankingCompletionLengthBeforeWeightAndComposition();
+    TestRankingSingleLetterPrefersShortCompletions();
+    TestRankingExactWordBeatsContinuationPrediction();
     TestIncrementalIncompleteTailKeepsExactWordPrefix();
     TestIncrementalAmbiguousTailKeepsDeeperPrefix();
     TestIncrementalCandidateDoesNotShorten();
@@ -892,6 +1276,7 @@ int main() {
     std::printf("Loaded: %zu keys, %zu entries\n\n",
                 reader.stateCount(), reader.entryCount());
     TestRealDictionaryCandidatePolicy(reader);
+    TestRealDictionaryCompletionLengthPolicy(reader);
     TestFullAndDoublePinyinCandidatePoolParity(reader);
     TestAllDoublePinyinSchemesMatchFullCandidatePools(reader);
     TestStabilityUnfinishedTailNeverEmpty(reader);

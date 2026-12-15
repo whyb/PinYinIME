@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../shared/dict_binary.h"
@@ -128,7 +129,14 @@ int main() {
         "version: test\n"
         "sort: by_weight\n"
         "...\n"
-        "\u55a7\u5bbe\u593a\u4e3b\txuan bin duo zhu\t7480\n";
+        "\u55a7\u5bbe\u593a\u4e3b\txuan bin duo zhu\t7480\n"
+        "\u6c5f\u6cfd\u6c11\tjiang ze min\t19260817\n"
+        "\u6c5f\u6cfd\u6c11\u4f20\tjiang ze min zhuan\t67\n"
+        "\u6c5f\u6cfd\u6c11\u4f20\u7565\tjiang ze min zhuan lve\t67\n"
+        "\u6c5f\u6cfd\u6c11\u540c\u5fd7\tjiang ze min tong zhi\t19260817\n"
+        "\u4e2d\u56fd\u94f6\u884c\tzhong guo yin hang\t1000\n"
+        "\u4e2d\u56fd\u94f6\u884c\u884c\tzhong guo yin xing xing\t67\n"
+        "\u7532\u4e59\u4e19\u4e01\tjia yi bing ding\t67\n";
     if (!WriteUtf8(inputDir + L"\\base.dict.yaml", baseYaml)) {
         return Fail("write temporary base.dict.yaml") ? 0 : 1;
     }
@@ -199,6 +207,22 @@ int main() {
         reader, "bixuejian", "\u78a7\u8840\u5251");
     const bool foundBixiejian = attached && HasExactWord(
         reader, "bixiejian", "\u78a7\u8840\u5251");
+    const bool foundJiangBase = attached && HasExactWord(
+        reader, "jiangzemin", "\u6c5f\u6cfd\u6c11");
+    const bool foundJiangExtension = attached && HasExactWord(
+        reader, "jiangzeminzhuan", "\u6c5f\u6cfd\u6c11\u4f20");
+    const bool foundChainedExtension = attached && HasExactWord(
+        reader, "jiangzeminzhuanlve", "\u6c5f\u6cfd\u6c11\u4f20\u7565");
+    const bool droppedWrongReadingExtension = attached && !HasExactWord(
+        reader, "zhongguoyinxingxing", "\u4e2d\u56fd\u94f6\u884c\u884c");
+    const bool droppedUnrelatedLowExplicit = attached && !HasExactWord(
+        reader, "jiayibingding", "\u7532\u4e59\u4e19\u4e01");
+    const auto jiangzeminz = attached
+        ? reader.query("jiangzeminz", 16)
+        : std::vector<std::pair<std::string, int>>{};
+    const bool exposedJiangExtension =
+        !jiangzeminz.empty() &&
+        jiangzeminz.front().first == "\u6c5f\u6cfd\u6c11\u4f20";
     UnmapViewOfFile(view);
 
     bool compilerFailureOk = false;
@@ -305,6 +329,16 @@ int main() {
     }
     if (!foundBixiejian) {
         return Fail("compiler dropped the xie reading of polyphonic tencent word") ? 0 : 1;
+    }
+    if (!foundJiangBase || !foundJiangExtension || !foundChainedExtension ||
+        !exposedJiangExtension) {
+        return Fail("compiler dropped an explicit incremental phrase extension") ? 0 : 1;
+    }
+    if (!droppedWrongReadingExtension) {
+        return Fail("compiler retained a prefix word extension with a mismatched reading") ? 0 : 1;
+    }
+    if (!droppedUnrelatedLowExplicit) {
+        return Fail("compiler retained an unrelated low-frequency explicit phrase") ? 0 : 1;
     }
     if (!compilerFailureOk) {
         return Fail("compiler returned success when output could not be opened") ? 0 : 1;

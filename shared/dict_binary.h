@@ -11,12 +11,31 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 constexpr uint32_t DICT_BIN_MAGIC       = 0x32424450;
 constexpr uint32_t DICT_BIN_VERSION_V2  = 2;
 constexpr uint32_t DICT_BIN_VERSION_V3  = 3;
 constexpr uint32_t DICT_BIN_VERSION     = DICT_BIN_VERSION_V3;
 constexpr uint32_t DICT_BIN_HEADER_SIZE = 64;
+
+inline std::size_t DictUtf8CharacterCount(const std::string& text) {
+    std::size_t count = 0;
+    for (unsigned char ch : text) {
+        if ((ch & 0xC0u) != 0x80u) ++count;
+    }
+    return count;
+}
+
+inline bool DictPrefixCompletionLess(
+    const std::pair<std::string, int>& left,
+    const std::pair<std::string, int>& right) {
+    const std::size_t leftChars = DictUtf8CharacterCount(left.first);
+    const std::size_t rightChars = DictUtf8CharacterCount(right.first);
+    if (leftChars != rightChars) return leftChars < rightChars;
+    if (left.second != right.second) return left.second > right.second;
+    return left.first < right.first;
+}
 
 #pragma pack(push, 1)
 struct DictFileHeader {
@@ -285,7 +304,10 @@ public:
     // partial pinyin completion (e.g. "xianz" → "xianzai" → 现在).
     //
     // Exact matches always rank ABOVE prefix matches, regardless of
-    // frequency. Within each tier, results are sorted by frequency desc.
+    // frequency. Exact matches are ordered by frequency desc. Prefix
+    // completions are ordered by visible character count first (shorter
+    // predictions are closer to the typed input), then frequency desc, then
+    // text for deterministic ties.
     //
     // maxResults: clamp output to this size (0 = no limit)
     std::vector<std::pair<std::string, int>> query(const std::string& pinyin,
@@ -322,16 +344,18 @@ public:
             else ++it;
         }
 
-        // 3. Output: exact matches first (by freq), then prefix matches (by freq)
+        // 3. Output: exact matches first (by freq), then prefix completions
+        //    ordered by character count and frequency.
         out.reserve(exactMap.size() + prefixMap.size());
         for (auto& kv : exactMap) out.push_back(kv);
-        std::sort(out.begin(), out.end(),
-                  [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+            if (a.second != b.second) return a.second > b.second;
+            return a.first < b.first;
+        });
 
         size_t exactSize = out.size();
         for (auto& kv : prefixMap) out.push_back(kv);
-        std::sort(out.begin() + exactSize, out.end(),
-                  [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::sort(out.begin() + exactSize, out.end(), DictPrefixCompletionLess);
 
         if (maxResults > 0 && out.size() > maxResults) out.resize(maxResults);
         return out;
@@ -396,8 +420,9 @@ public:
             frequency = (std::max)(frequency, exact[i].frequency);
         }
         out.assign(exactMap.begin(), exactMap.end());
-        std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
-            return a.second > b.second;
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+            if (a.second != b.second) return a.second > b.second;
+            return a.first < b.first;
         });
         if (out.size() > maxExact) out.resize(maxExact);
         return out;

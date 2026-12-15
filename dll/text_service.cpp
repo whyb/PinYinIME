@@ -971,7 +971,8 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
     }
     if (vModeInputActive && !shiftDown && !ctrlDown && !altDown && !winDown &&
         vk >= '0' && vk <= '9' &&
-        (vk == '0' || m_engine.m_candidates.empty())) {
+        (vk == '0' || m_engine.m_candidates.empty() ||
+         m_engine.isVModeTriggerOnly())) {
         *pfEaten = TRUE;
         return S_OK;
     }
@@ -1335,9 +1336,11 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         return S_OK;
     }
 
-    // V 模式中的数字属于 key；0 不参与候选选择，1-9 仅在已有候选时用于选词。
+    // V 模式中的数字属于 key；0 始终追加，1-9 仅在已有候选时用于选词。
+    // 仅输入触发键 v/V 时仍优先保留数字 key，便于继续输入 v0-v10。
     if (m_engine.isVModeInputActive() && vk >= '0' && vk <= '9' &&
-        (vk == '0' || m_engine.m_candidates.empty())) {
+        (vk == '0' || m_engine.m_candidates.empty() ||
+         m_engine.isVModeTriggerOnly())) {
         appendInputCharacter(static_cast<char>(vk), true, pContext);
         *pfEaten = TRUE;
         return S_OK;

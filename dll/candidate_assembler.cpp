@@ -9,6 +9,73 @@
 
 namespace {
 
+int Utf8CharCount(const std::string& text) {
+    int count = 0;
+    for (unsigned char ch : text) {
+        if ((ch & 0xC0u) != 0x80u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+enum class FullCandidateRank {
+    ExactWord = 0,
+    DictionaryCompletion = 1,
+    CoherentComposition = 2,
+    FragmentComposition = 3,
+    SpeculativeCompletion = 4,
+};
+
+FullCandidateRank GetFullCandidateRank(const CandidateMeta& candidate) {
+    if (candidate.score.token_count <= 1) {
+        return FullCandidateRank::ExactWord;
+    }
+    if (!candidate.score.predictive_completion) {
+        if (candidate.consumed_syllable.end > 0 &&
+            static_cast<std::size_t>(candidate.score.token_count) <
+                candidate.consumed_syllable.end) {
+            return FullCandidateRank::CoherentComposition;
+        }
+        return FullCandidateRank::FragmentComposition;
+    }
+    if (candidate.score.direct_dictionary_completion) {
+        return FullCandidateRank::DictionaryCompletion;
+    }
+    return FullCandidateRank::SpeculativeCompletion;
+}
+
+bool BetterFullCandidate(const CandidateMeta& left,
+                         const CandidateMeta& right) {
+    const FullCandidateRank left_rank = GetFullCandidateRank(left);
+    const FullCandidateRank right_rank = GetFullCandidateRank(right);
+    if (left_rank != right_rank) {
+        return static_cast<int>(left_rank) < static_cast<int>(right_rank);
+    }
+    if (left_rank == FullCandidateRank::DictionaryCompletion) {
+        if (left.score.completion_character_count !=
+            right.score.completion_character_count) {
+            return left.score.completion_character_count <
+                   right.score.completion_character_count;
+        }
+    } else if (left.score.token_count != right.score.token_count) {
+        // Preserve the established lattice ordering: fewer dictionary tokens
+        // are more coherent than a longer character-by-character split even
+        // when the latter sums to a larger raw path score.
+        return left.score.token_count < right.score.token_count;
+    }
+    if (left.score.total_score != right.score.total_score) {
+        return left.score.total_score > right.score.total_score;
+    }
+    if (left.score.user_frequency != right.score.user_frequency) {
+        return left.score.user_frequency > right.score.user_frequency;
+    }
+    if (left.text != right.text) {
+        return left.text < right.text;
+    }
+    return left.stable_id < right.stable_id;
+}
+
 bool BetterDisplayCandidate(const CandidateMeta& candidate,
                             const CandidateMeta& current) {
     if (candidate.score.token_count != current.score.token_count) {
@@ -155,7 +222,9 @@ CandidateMeta CandidateAssembler::MakeInputCompletion(
         (continuation_match ? kContinuationBonus : 0.0);
     candidate.score.total_score = candidate.score.path_score;
     candidate.score.token_count = exact_word ? 1 : 2;
+    candidate.score.completion_character_count = Utf8CharCount(text);
     candidate.score.predictive_completion = !exact_word;
+    candidate.score.direct_dictionary_completion = true;
     candidate.stable_id = MakeStableCandidateId(
         candidate.type,
         candidate.text,
@@ -206,42 +275,12 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
     }
     std::vector<CandidateMeta> full_list = Materialize(full);
 
-    // Keep the strongest predictive completion out of the ordinary lattice
-    // quota. A high-frequency word that completes the current input should not
-    // disappear merely because the decoder produced many shorter paths first.
-    CandidateMeta protected_completion;
-    bool has_protected_completion = false;
-    const auto completion_it = std::max_element(
-        full_list.begin(), full_list.end(),
-        [](const CandidateMeta& left, const CandidateMeta& right) {
-            if (left.score.predictive_completion !=
-                right.score.predictive_completion) {
-                return !left.score.predictive_completion;
-            }
-            if (left.score.total_score != right.score.total_score) {
-                return left.score.total_score < right.score.total_score;
-            }
-            return left.score.user_frequency < right.score.user_frequency;
-        });
-    if (completion_it != full_list.end() &&
-        completion_it->score.predictive_completion) {
-        protected_completion = std::move(*completion_it);
-        full_list.erase(completion_it);
-        has_protected_completion = true;
-    }
-    std::sort(full_list.begin(), full_list.end(),
-        [](const CandidateMeta& left, const CandidateMeta& right) {
-            if (left.score.token_count != right.score.token_count) {
-                return left.score.token_count < right.score.token_count;
-            }
-            if (left.score.total_score != right.score.total_score) {
-                return left.score.total_score > right.score.total_score;
-            }
-            if (left.score.user_frequency != right.score.user_frequency) {
-                return left.score.user_frequency > right.score.user_frequency;
-            }
-            return left.text < right.text;
-        });
+    // Exact full words lead. When no exact key exists, direct dictionary
+    // completions are grouped by visible character count before frequency so a
+    // short high-frequency prediction cannot be displaced by a far longer
+    // phrase. Speculative full compositions follow dictionary completions,
+    // while lattice ordering still prefers fewer dictionary tokens.
+    std::sort(full_list.begin(), full_list.end(), BetterFullCandidate);
     std::vector<CandidateMeta> ordered_full;
     ordered_full.reserve(full_list.size());
     std::unordered_map<std::size_t, std::vector<std::size_t>> full_by_span;
@@ -266,20 +305,42 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
         ordered_full.push_back(std::move(full_list[i]));
     }
     full_list = std::move(ordered_full);
+
+    // Preserve the strongest predictive completion when the ordinary quota
+    // would cut it. It is appended at the quota edge instead of being promoted
+    // ahead of higher-ranked exact words or shorter completions.
+    CandidateMeta protected_completion;
+    bool has_protected_completion = false;
+    if (max_full > 0) {
+        auto best_predictive = full_list.end();
+        for (auto it = full_list.begin(); it != full_list.end(); ++it) {
+            if (!it->score.predictive_completion) continue;
+            if (best_predictive == full_list.end() ||
+                BetterFullCandidate(*it, *best_predictive)) {
+                best_predictive = it;
+            }
+        }
+        if (best_predictive != full_list.end() &&
+            static_cast<std::size_t>(best_predictive - full_list.begin()) >=
+                max_full) {
+            protected_completion = std::move(*best_predictive);
+            full_list.erase(best_predictive);
+            has_protected_completion = true;
+        }
+    }
     const std::size_t normal_full_limit =
-        has_protected_completion && max_full > 0 ? max_full - 1 : max_full;
+        has_protected_completion ? max_full - 1 : max_full;
     if (full_list.size() > normal_full_limit) {
         full_list.resize(normal_full_limit);
+    }
+    if (has_protected_completion) {
+        full_list.push_back(std::move(protected_completion));
     }
 
     const std::size_t normal_syllable_limit =
         full_list.empty() ? std::numeric_limits<std::size_t>::max()
                           : full_list.front().consumed_syllable.end;
-    const std::size_t full_syllable_limit =
-        has_protected_completion
-            ? (std::min)(normal_syllable_limit,
-                         protected_completion.consumed_syllable.end)
-            : normal_syllable_limit;
+    const std::size_t full_syllable_limit = normal_syllable_limit;
     const std::string full_anchor =
         full_list.empty() ? std::string() : full_list.front().text;
     const bool has_exact_full_word = std::any_of(
@@ -418,39 +479,52 @@ std::vector<CandidateMeta> CandidateAssembler::Assemble(
             result.push_back(std::move(candidate));
         }
     };
-    // Single-token full-span candidates are exact dictionary words. Keep the
-    // complete word tier ahead of partial prefixes so a complete pinyin key is
-    // not interrupted by single-character prefixes. Multi-token candidates are
-    // sentence compositions; only their best representative keeps the legacy
-    // lead when no exact whole-input word exists.
+    // When no exact whole-input word exists (incomplete input such as j,
+    // jiangze, or jiangzeminz), direct dictionary completions lead partial
+    // prefixes and are grouped by visible character count before weight. When
+    // an exact word exists, keep the established exact -> prefix -> longer
+    // completion order so complete inputs such as shangwu are not drowned by
+    // predictive extensions. The best composition still leads when neither an
+    // exact word nor a direct completion exists.
     std::vector<CandidateMeta> exact_full_words;
+    std::vector<CandidateMeta> direct_completions;
     std::vector<CandidateMeta> composed_full_sentences;
     exact_full_words.reserve(full_list.size());
+    direct_completions.reserve(full_list.size());
     composed_full_sentences.reserve(full_list.size());
     for (CandidateMeta& candidate : full_list) {
         if (candidate.score.token_count == 1) {
             exact_full_words.push_back(std::move(candidate));
+        } else if (candidate.score.predictive_completion &&
+                   candidate.score.direct_dictionary_completion) {
+            direct_completions.push_back(std::move(candidate));
         } else {
             composed_full_sentences.push_back(std::move(candidate));
         }
     }
-    if (exact_full_words.empty() && !composed_full_sentences.empty()) {
-        exact_full_words.push_back(std::move(composed_full_sentences.front()));
+
+    CandidateMeta promoted_composition;
+    bool has_promoted_composition = false;
+    if (exact_full_words.empty() && direct_completions.empty() &&
+        !composed_full_sentences.empty()) {
+        promoted_composition = std::move(composed_full_sentences.front());
         composed_full_sentences.erase(composed_full_sentences.begin());
+        has_promoted_composition = true;
     }
-    const bool protected_leads =
-        has_protected_completion &&
-        (protected_completion.score.continuation_exact ||
-         exact_full_words.empty() ||
-         exact_full_words.front().score.predictive_completion);
-    std::vector<CandidateMeta> protected_completion_list;
-    if (has_protected_completion) {
-        protected_completion_list.push_back(std::move(protected_completion));
+
+    std::vector<CandidateMeta> promoted_list;
+    if (has_promoted_composition) {
+        promoted_list.push_back(std::move(promoted_composition));
     }
-    if (protected_leads) append(protected_completion_list);
-    append(exact_full_words);
-    if (!protected_leads) append(protected_completion_list);
-    append(prefix_list);
+    if (exact_full_words.empty()) {
+        append(promoted_list);
+        append(direct_completions);
+        append(prefix_list);
+    } else {
+        append(exact_full_words);
+        append(prefix_list);
+        append(direct_completions);
+    }
     append(composed_full_sentences);
     append(fallback);
     return result;

@@ -162,6 +162,16 @@ void TestSyntheticParserAndEngine() {
     engine.setSettings(&settings);
     engine.setSymbolsV(&repository);
 
+    engine.clear();
+    engine.addChar('v');
+    Expect(engine.rawInput() == "v" && engine.isVModeInputActive() &&
+               engine.isVModeTriggerOnly(),
+           "full-pinyin bare v triggers V mode");
+    Expect(engine.isVModeCandidatesActive() && engine.m_candidates.size() == 60 &&
+               engine.m_candidates.front().text == "S00" &&
+               engine.m_candidates.back().text == "S59",
+           "full-pinyin bare v immediately shows vhelp candidates");
+
     engine.session().replaceRawInputForTest("vhelp", 5);
     engine.updateCandidates();
     Expect(engine.isVModeInputActive(), "full-pinyin vhelp enters V mode");
@@ -216,6 +226,12 @@ void TestSyntheticParserAndEngine() {
     settings.doublePinyinScheme = DoublePinyinScheme::Natural;
     engine.setSettings(&settings);
     engine.addVModeChar('V');
+    Expect(engine.rawInput() == "V" && engine.isVModeTriggerOnly(),
+           "double-pinyin Shift+V triggers V mode before help is typed");
+    Expect(engine.isVModeCandidatesActive() && engine.m_candidates.size() == 60 &&
+               engine.m_candidates.front().text == "V00" &&
+               engine.m_candidates.back().text == "V59",
+           "double-pinyin Shift+V immediately shows Vhelp candidates");
     engine.addChar('h');
     engine.addChar('e');
     engine.addChar('l');

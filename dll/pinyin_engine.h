@@ -189,6 +189,9 @@ public:
         return false;
     }
     bool isVModeCandidatesActive() const { return m_vModeCandidates; }
+    bool isVModeTriggerOnly() const {
+        return isVModeInputActive() && m_session.rawInput().size() == 1;
+    }
     void setSymbolsV(const SymbolsVRepository* symbols) {
         m_symbolsV = symbols;
         if (m_symbolsV && m_session.hasInput()) UpdateCandidatesFromEdit();
@@ -947,11 +950,16 @@ public:
         if (isVModeInputActive()) {
             resetContinuationState();
             const std::string& raw = m_session.rawInput();
+            // Bare v/V shows the help table immediately; full vhelp/Vhelp still works.
+            const std::string symbolKey = isVModeTriggerOnly()
+                ? (m_pSettings->inputMode == InputMode::FullPinyin
+                    ? std::string("vhelp") : std::string("Vhelp"))
+                : raw;
             const std::vector<std::string>* values = nullptr;
             if (m_symbolsV) {
                 values = m_pSettings->inputMode == InputMode::FullPinyin
-                    ? m_symbolsV->findFullPinyin(raw)
-                    : m_symbolsV->findDoublePinyin(raw);
+                    ? m_symbolsV->findFullPinyin(symbolKey)
+                    : m_symbolsV->findDoublePinyin(symbolKey);
             }
             if (!values || values->empty()) return;
             m_candidates.reserve(values->size());

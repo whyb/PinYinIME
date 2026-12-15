@@ -62,6 +62,10 @@ inline void ServiceLog(const char* fmt, ...) {
 
 namespace {
 
+void SortPrefixCompletions(std::vector<std::pair<std::string, int>>& results) {
+    std::sort(results.begin(), results.end(), DictPrefixCompletionLess);
+}
+
 bool HasPendingRebootInstallState() {
     const std::wstring statePath = install_state::DefaultPath();
     const DWORD attributes = GetFileAttributesW(statePath.c_str());
@@ -693,7 +697,10 @@ private:
                 sorted.assign(exactMap.begin(), exactMap.end());
                 std::sort(sorted.begin(), sorted.end(),
                     [](const auto& left, const auto& right) {
-                        return left.second > right.second;
+                        if (left.second != right.second) {
+                            return left.second > right.second;
+                        }
+                        return left.first < right.first;
                     });
             }
         } else {
@@ -710,8 +717,11 @@ private:
                 }
             }
             std::vector<std::pair<std::string, int>> ordinaryExact(exactMap.begin(), exactMap.end());
-            std::stable_sort(ordinaryExact.begin(), ordinaryExact.end(),
-                [](const auto& a, const auto& b) { return a.second > b.second; });
+            std::sort(ordinaryExact.begin(), ordinaryExact.end(),
+                [](const auto& a, const auto& b) {
+                    if (a.second != b.second) return a.second > b.second;
+                    return a.first < b.first;
+                });
             std::unordered_set<std::string> exactWords;
             for (const auto& item : ordinaryExact) exactWords.insert(item.first);
             std::unordered_map<std::string, int> prefixMap;
@@ -720,8 +730,7 @@ private:
             for (const auto& item : prefixMap) {
                 if (!exactWords.count(item.first)) ordinaryPrefix.push_back(item);
             }
-            std::stable_sort(ordinaryPrefix.begin(), ordinaryPrefix.end(),
-                [](const auto& a, const auto& b) { return a.second > b.second; });
+            SortPrefixCompletions(ordinaryPrefix);
 
             // Augment with hot cache (fast prefix-matched multi-char words)
             if (m_hotCache.isLoaded()) {
@@ -736,6 +745,7 @@ private:
                         ordinaryPrefix.push_back(h);
                     }
                 }
+                SortPrefixCompletions(ordinaryPrefix);
             }
             if (mixedEnabled) {
                 std::unordered_set<std::string> seen;

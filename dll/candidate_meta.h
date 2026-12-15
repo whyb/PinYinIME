@@ -26,7 +26,12 @@ struct CandidateScoreDetail {
     double context_score = 0.0;
     double total_score = 0.0;
     int token_count = 0;
+    // Direct dictionary completions carry their visible UTF-8 character count
+    // so prefix predictions can be grouped by completion distance before
+    // frequency is compared. Lattice compositions leave this at zero.
+    int completion_character_count = 0;
     bool predictive_completion = false;
+    bool direct_dictionary_completion = false;
     bool continuation_exact = false;
 };
 
