@@ -556,8 +556,16 @@ CandidateMeta IncrementalDecoder::makeCandidate(
     candidate.text = materializeText(state);
     candidate.type = type;
     candidate.consumed_raw.begin = 0;
-    candidate.consumed_raw.end = raw_valid ? raw_position : 0;
-    candidate.consumed_raw.valid = raw_valid;
+    if (type == CandidateType::FullSentence) {
+        // A full-sentence candidate consumes the entire raw composition even
+        // when double-pinyin raw and canonical lengths differ. Prefix spans
+        // remain alignment-dependent because their raw boundary is ambiguous.
+        candidate.consumed_raw.end = raw_length;
+        candidate.consumed_raw.valid = raw_length > 0;
+    } else {
+        candidate.consumed_raw.end = raw_valid ? raw_position : 0;
+        candidate.consumed_raw.valid = raw_valid;
+    }
     candidate.consumed_syllable.begin = 0;
     candidate.consumed_syllable.end = syllable_position;
     candidate.consumed_syllable.valid = true;
@@ -568,8 +576,6 @@ CandidateMeta IncrementalDecoder::makeCandidate(
     candidate.score.path_score = state.path_score;
     candidate.score.total_score = state.path_score;
     candidate.score.token_count = state.token_count;
-    if (type == CandidateType::FullSentence)
-        candidate.consumed_raw.end = raw_valid ? raw_length : 0;
     candidate.stable_id = MakeStableCandidateId(
         candidate.type, candidate.text, candidate.consumed_raw,
         candidate.consumed_syllable);

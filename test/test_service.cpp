@@ -263,11 +263,24 @@ private:
             LOG("  [%llu] Spurious wakeup (status=%u)\n", queryId, status);
             return;
         }
+        if (hdr->reserved[3] != IPC_PROTOCOL_ABI_VERSION) {
+            LOG("  [%llu] Protocol ABI mismatch (got=%u expected=%u)\n",
+                queryId, hdr->reserved[3], IPC_PROTOCOL_ABI_VERSION);
+            hdr->error_code = IPC_ERROR_PROTOCOL_MISMATCH;
+            hdr->output_count = 0;
+            hdr->output_total = 0;
+            hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
+            hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
+            hdr->status = IPC_STATUS_ERROR;
+            SetEvent(m_hEvtReply.get());
+            return;
+        }
 
         // Read input
         uint32_t inputLen = hdr->input_len;
         if (inputLen == 0 || inputLen > IPC_MAX_INPUT_LEN) {
             hdr->error_code = IPC_ERROR_QUERY_TOO_LONG;
+            hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
             hdr->status = IPC_STATUS_ERROR;
             SetEvent(m_hEvtReply.get());
             return;
@@ -348,6 +361,8 @@ private:
         hdr->output_count = count;
         hdr->output_total = (uint32_t)results.size();
         hdr->error_code = IPC_ERROR_NONE;
+        hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
+        hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
 
         // Signal reply
         InterlockedExchange(reinterpret_cast<volatile LONG*>(&hdr->status),

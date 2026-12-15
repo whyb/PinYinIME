@@ -64,6 +64,7 @@ add_subdirectory(opencc EXCLUDE_FROM_ALL)
 # ==================== Shared Headers ====================
 set(SHARED_HEADERS
     shared/install_state.h
+    shared/dictionary_manifest.h
     shared/pinyin_settings.h
     shared/tsf_guids.h
     shared/utf_utils.h

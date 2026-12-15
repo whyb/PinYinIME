@@ -8,6 +8,7 @@
 #include <functional>
 #include <algorithm>
 #include <cstdint>
+#include <map>
 
 #include "installer_common.h"
 #include "installer_resources.h"
@@ -286,10 +287,24 @@ void CleanupStaging(const std::wstring& staging) {
     if (DirectoryExists(staging)) DeleteTreeWithRebootFallback(staging, ignored);
 }
 
+
+std::wstring SafePendingDirectoryName(const std::string& version) {
+    const std::wstring value = utf8ToWide(version);
+    if (value.empty() || value.size() > 64 || value == L"." || value == L"..") return {};
+    for (wchar_t ch : value) {
+        const bool allowed = (ch >= L'0' && ch <= L'9') ||
+                             (ch >= L'A' && ch <= L'Z') ||
+                             (ch >= L'a' && ch <= L'z') ||
+                             ch == L'.' || ch == L'-' || ch == L'_';
+        if (!allowed) return {};
+    }
+    return value;
+}
+
 bool CopyStagingTree(const std::wstring& sourceRoot, const std::wstring& targetRoot,
                      const std::wstring& pendingRoot, const ProgressSink& sink,
                      int startPercent, int endPercent, bool deferCoreFiles,
-                     const std::set<std::wstring>& registeredPendingPaths,
+                     const std::map<std::wstring, std::wstring>& registeredPendingRoots,
                      bool& rebootRequired,
                      std::vector<install_state::PendingFile>& pendingFiles,
                      std::wstring& error) {
@@ -325,13 +340,14 @@ bool CopyStagingTree(const std::wstring& sourceRoot, const std::wstring& targetR
                     return false;
                 }
             } else {
-                const bool alreadyRegistered =
-                    registeredPendingPaths.find(Lower(childRelative)) !=
-                    registeredPendingPaths.end();
+                const auto registered = registeredPendingRoots.find(Lower(childRelative));
+                const bool alreadyRegistered = registered != registeredPendingRoots.end();
+                const std::wstring& effectivePendingRoot =
+                    alreadyRegistered ? registered->second : pendingRoot;
                 const bool deferForReboot =
                     (deferCoreFiles && IsCoreRuntimeFile(childRelative)) ||
                     alreadyRegistered;
-                if (!CopyFileWithRebootFallback(childSource, childTarget, pendingRoot,
+                if (!CopyFileWithRebootFallback(childSource, childTarget, effectivePendingRoot,
                         childRelative, deferForReboot, alreadyRegistered,
                         rebootRequired, &pendingFiles)) {
                     error = L"复制文件失败: " + childRelative + L" (" +
@@ -379,7 +395,7 @@ bool StageCoreGroupForReboot(
         const std::wstring& staging,
         const std::wstring& installDirectory,
         const std::wstring& pendingRoot,
-        const std::set<std::wstring>& registeredPendingPaths,
+        const std::map<std::wstring, std::wstring>& registeredPendingRoots,
         bool& rebootRequired,
         std::vector<install_state::PendingFile>& pendingFiles) {
     std::vector<install_state::PendingFile> nonCoreFiles;
@@ -396,9 +412,11 @@ bool StageCoreGroupForReboot(
         const std::wstring source = pinyin_paths::JoinPath(staging, name);
         if (!FileExists(source)) continue;
         const std::wstring target = pinyin_paths::JoinPath(installDirectory, name);
-        const bool alreadyRegistered =
-            registeredPendingPaths.find(Lower(name)) != registeredPendingPaths.end();
-        if (!CopyFileWithRebootFallback(source, target, pendingRoot, name, true,
+        const auto registered = registeredPendingRoots.find(Lower(name));
+        const bool alreadyRegistered = registered != registeredPendingRoots.end();
+        const std::wstring& effectivePendingRoot =
+            alreadyRegistered ? registered->second : pendingRoot;
+        if (!CopyFileWithRebootFallback(source, target, effectivePendingRoot, name, true,
                                         alreadyRegistered, rebootRequired,
                                         &stagedCoreFiles)) {
             pendingFiles = std::move(nonCoreFiles);
@@ -413,15 +431,29 @@ bool StageCoreGroupForReboot(
 }
 
 bool SavePendingInstallState(const std::wstring& installDirectory,
+                             const std::wstring& pendingRoot,
                              install_state::State state,
                              const std::vector<install_state::PendingFile>& pendingFiles,
                              bool renameRegistered,
                              const std::wstring& detail,
                              std::wstring& error) {
+    const std::wstring normalizedInstall = NormalizeDir(installDirectory);
+    const std::wstring normalizedPending = NormalizeDir(pendingRoot);
+    if (normalizedPending.size() <= normalizedInstall.size() + 1 ||
+        _wcsnicmp(normalizedPending.c_str(), normalizedInstall.c_str(),
+                  normalizedInstall.size()) != 0 ||
+        normalizedPending[normalizedInstall.size()] != L'\\') {
+        error = L"待安装暂存目录不在安装目录内";
+        return false;
+    }
+    const std::wstring relativePending =
+        normalizedPending.substr(normalizedInstall.size() + 1);
+
     install_state::Record record;
     record.state = state;
     record.version = pinyin_paths::Utf8FromWide(VersionString());
-    record.install_dir = pinyin_paths::Utf8FromWide(NormalizeDir(installDirectory));
+    record.install_dir = pinyin_paths::Utf8FromWide(normalizedInstall);
+    record.pending_root = pinyin_paths::Utf8FromWide(relativePending);
     record.rename_registered = renameRegistered;
     record.detail = pinyin_paths::Utf8FromWide(detail);
     record.pending_files = pendingFiles;
@@ -446,7 +478,8 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     sink(3, L"正在检查安装环境...", L"管理员权限检查通过");
     std::wstring dataDetail;
     if (!PrepareProgramData(&dataDetail)) { error = dataDetail; return false; }
-    std::set<std::wstring> registeredPendingPaths;
+    std::map<std::wstring, std::wstring> registeredPendingRoots;
+    std::wstring pendingRoot;
     install_state::Record previousInstallState;
     if (install_state::Load(&previousInstallState, install_state::DefaultPath(), nullptr)) {
         const bool previouslyPending =
@@ -457,15 +490,53 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
                 previousInstallState.state == install_state::State::PendingReboot &&
                 !previousInstallState.pending_files.empty() &&
                 install_state::VerifyFiles(previousInstallState, nullptr);
-            if (alreadyApplied) {
-                install_state::Remove(install_state::DefaultPath(), nullptr);
-            } else if (previousInstallState.rename_registered) {
+            // Do not remove the pending state here: the service still has to
+            // verify/rebuild the dictionary set after reboot. If the user
+            // cancels this installer run, the original state remains intact.
+            if (!alreadyApplied && previousInstallState.rename_registered) {
+                const std::wstring previousDir = NormalizeDir(
+                    utf8ToWide(previousInstallState.install_dir));
+                if (previousDir.empty()) {
+                    error = L"上次延迟安装状态无效，无法安全复用；请先重启完成修复";
+                    return false;
+                }
+                if (_wcsicmp(previousDir.c_str(), installDir.c_str()) != 0) {
+                    error = L"上次延迟安装尚未重启且安装目录发生变化；请先重启 Windows 完成原安装";
+                    return false;
+                }
+                std::wstring registeredRoot;
+                if (!previousInstallState.pending_root.empty()) {
+                    registeredRoot = pinyin_paths::JoinPath(
+                        previousDir, utf8ToWide(previousInstallState.pending_root));
+                } else {
+                    // Compatibility with state files written before pending_root
+                    // was persisted: old installers used .pending\<version>.
+                    const std::wstring versionName =
+                        SafePendingDirectoryName(previousInstallState.version);
+                    if (versionName.empty()) {
+                        error = L"上次延迟安装状态无效，无法安全复用；请先重启完成修复";
+                        return false;
+                    }
+                    registeredRoot = pinyin_paths::JoinPath(
+                        pinyin_paths::JoinPath(previousDir, L".pending"), versionName);
+                }
+                pendingRoot = registeredRoot;
                 for (const auto& pending : previousInstallState.pending_files) {
                     const std::wstring relative = utf8ToWide(pending.relative_path);
-                    if (!relative.empty()) registeredPendingPaths.insert(Lower(relative));
+                    if (!relative.empty()) {
+                        // Reuse the exact source path already registered in
+                        // PendingFileRenameOperations and overwrite its bytes
+                        // with this installer's payload. Never register a new
+                        // source path while skipping the old registration.
+                        registeredPendingRoots[Lower(relative)] = registeredRoot;
+                    }
                 }
             }
         }
+    }
+    if (pendingRoot.empty()) {
+        pendingRoot = pinyin_paths::JoinPath(
+            pinyin_paths::JoinPath(installDir, L".pending"), VersionString());
     }
 
     const std::wstring registeredLocation = ReadRegistryString(
@@ -518,7 +589,8 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     DictionaryServiceRestartGuard serviceRestart(
         dictionaryServiceWasRunning, restartDirectories);
     sink(8, L"正在停止旧版后台服务...", L"停止 PinyinIMEDictService.exe");
-    if (!serviceDirectory.empty()) StopServiceBestEffort(serviceDirectory);
+    const bool serviceStopFailed =
+        !serviceDirectory.empty() && !StopServiceBestEffort(serviceDirectory);
 
     RestartManagerSession restartManager;
     if (!restartManager.Open(lockedResources)) {
@@ -544,7 +616,7 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     }
     bool deferCoreFiles =
         resolution == RestartManagerSession::Resolution::ContinueWithPendingReboot ||
-        !registeredPendingPaths.empty();
+        serviceStopFailed || !registeredPendingRoots.empty();
 
     PayloadReader payload;
     if (!payload.Open(SelfPath(), error) || !payload.HasRequiredFiles()) {
@@ -561,6 +633,32 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         })) {
         CleanupStaging(staging);
         return false;
+    }
+
+    // If a previous deferred install registered files for reboot, the exact
+    // registered source paths must all still exist in this payload. Otherwise
+    // old PendingFileRenameOperations could resurrect files that the new
+    // version intentionally removed.
+    if (!registeredPendingRoots.empty()) {
+        for (const auto& entry : registeredPendingRoots) {
+            const std::wstring newSource = pinyin_paths::JoinPath(staging, entry.first);
+            const std::wstring pendingSource = pinyin_paths::JoinPath(entry.second, entry.first);
+            if (!FileExists(newSource) || !FileExists(pendingSource)) {
+                error = L"上次延迟安装尚未重启且暂存文件不完整；请先重启 Windows 后重试";
+                CleanupStaging(staging);
+                return false;
+            }
+            install_state::PendingFile newFingerprint;
+            install_state::PendingFile oldFingerprint;
+            if (!install_state::ComputeFileFingerprint(newSource, &newFingerprint, nullptr) ||
+                !install_state::ComputeFileFingerprint(pendingSource, &oldFingerprint, nullptr) ||
+                newFingerprint.size != oldFingerprint.size ||
+                newFingerprint.hash != oldFingerprint.hash) {
+                error = L"上次延迟安装尚未重启，检测到不同版本的安装包；请先重启 Windows 后重试";
+                CleanupStaging(staging);
+                return false;
+            }
+        }
     }
 
     sink(38, L"正在创建安装目录...", installDir);
@@ -582,40 +680,56 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         }
     }
 
-    const std::wstring pendingRoot = pinyin_paths::JoinPath(installDir,
-        L".pending\\" + std::wstring(VersionString()));
     std::vector<install_state::PendingFile> pendingFiles;
     if (!CopyStagingTree(staging, installDir, pendingRoot, sink, 38, 70,
-                         deferCoreFiles, registeredPendingPaths,
+                         deferCoreFiles, registeredPendingRoots,
                          rebootRequired, pendingFiles, error)) {
         if (rebootRequired || !pendingFiles.empty()) {
             std::wstring stateError;
-            if (!SavePendingInstallState(installDir, install_state::State::RepairRequired,
+            if (!SavePendingInstallState(installDir, pendingRoot, install_state::State::RepairRequired,
                     pendingFiles, true, error, stateError) && !stateError.empty()) {
                 error += L"\r\n\r\n" + stateError;
             }
         }
+        serviceRestart.Release();
         CleanupStaging(staging);
         return false;
     }
 
+    bool coreSetMixedOnDisk = false;
     if (!deferCoreFiles && HasPendingCoreFile(pendingFiles)) {
         if (!StageCoreGroupForReboot(staging, installDir, pendingRoot,
-                                     registeredPendingPaths, rebootRequired, pendingFiles)) {
+                                     registeredPendingRoots, rebootRequired, pendingFiles)) {
             error = L"核心组件在复制期间变为占用状态，且无法整组暂存，安装已停止";
             if (!pendingFiles.empty()) {
                 std::wstring stateError;
-                SavePendingInstallState(installDir, install_state::State::RepairRequired,
+                SavePendingInstallState(installDir, pendingRoot, install_state::State::RepairRequired,
                                         pendingFiles, true, error, stateError);
             }
+            serviceRestart.Release();
             CleanupStaging(staging);
             return false;
         }
+        // A core file became busy during CopyStagingTree and some files may
+        // already have been overwritten in place. Treat this as a deferred
+        // upgrade and do not restart or invoke maintenance on the mixed set.
+        deferCoreFiles = true;
+        coreSetMixedOnDisk = true;
+    }
+
+    // A normal deferred upgrade kept every core binary in place, so restart
+    // the previous service BEFORE writing PendingReboot. That lets the old
+    // service keep serving without observing the pending state and trying to
+    // rebuild against half-upgraded binaries. If a mid-copy lock forced the
+    // group to be staged, leave the service stopped instead.
+    if (deferCoreFiles) {
+        if (!coreSetMixedOnDisk) serviceRestart.RestartNow();
+        serviceRestart.Release();
     }
 
     if (rebootRequired) {
         std::wstring stateError;
-        if (!SavePendingInstallState(installDir, install_state::State::PendingReboot,
+        if (!SavePendingInstallState(installDir, pendingRoot, install_state::State::PendingReboot,
                 pendingFiles, true, L"安装文件已暂存，等待重启完成替换", stateError)) {
             CleanupStaging(staging);
             error = stateError;
@@ -623,22 +737,15 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         }
     }
 
-    // A deferred upgrade keeps the previous binaries, so put the old service back
-    // to work instead of leaving the input method without a backend. When the new
-    // core files are actually in place, registration starts the new service later.
-    if (deferCoreFiles) {
-        serviceRestart.RestartNow();
-        serviceRestart.Release();
-    }
-
     const std::wstring appExe = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
     auto failInstall = [&](const std::wstring& detail) {
         std::wstring failure = detail;
         if (rebootRequired || !pendingFiles.empty()) {
             std::wstring ignored;
-            SavePendingInstallState(installDir, install_state::State::RepairRequired,
+            SavePendingInstallState(installDir, pendingRoot, install_state::State::RepairRequired,
                                     pendingFiles, true, failure, ignored);
         }
+        serviceRestart.Release();
         CleanupStaging(staging);
         error = std::move(failure);
         return false;
@@ -718,7 +825,7 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
 
     if (rebootRequired) {
         std::wstring stateError;
-        if (!SavePendingInstallState(installDir, install_state::State::PendingReboot,
+        if (!SavePendingInstallState(installDir, pendingRoot, install_state::State::PendingReboot,
                 pendingFiles, true,
                 L"安装已完成，等待重启替换正在使用的组件", stateError)) {
             error = stateError;

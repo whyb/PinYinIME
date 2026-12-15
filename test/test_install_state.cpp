@@ -123,6 +123,7 @@ bool SameRecord(const install_state::Record& left,
                 const install_state::Record& right) {
     if (left.state != right.state || left.version != right.version ||
         left.install_dir != right.install_dir ||
+        left.pending_root != right.pending_root ||
         left.rename_registered != right.rename_registered ||
         left.detail != right.detail ||
         left.pending_files.size() != right.pending_files.size()) {
@@ -195,6 +196,7 @@ int RunTests() {
     record.state = install_state::State::PendingReboot;
     record.version = "1.2.3-test";
     record.install_dir = WideToUtf8(appDir);
+    record.pending_root = ".pending\\1.2.3-test";
     record.rename_registered = true;
     record.detail = "等待重启后替换正在使用的组件";
     fingerprint.relative_path = "PinyinIMETSF.dll";
@@ -214,6 +216,20 @@ int RunTests() {
     Check(install_state::Load(&loaded, statePath, &error),
           "pending state load succeeds");
     Check(SameRecord(record, loaded), "state round-trip preserves all fields");
+    std::string legacyBytes = stateBytes;
+    const size_t rootLine = legacyBytes.find("pending_root=");
+    if (rootLine != std::string::npos) {
+        const size_t rootEnd = legacyBytes.find('\n', rootLine);
+        legacyBytes.erase(rootLine, rootEnd == std::string::npos
+            ? std::string::npos : rootEnd - rootLine + 1);
+    }
+    Check(WriteBytes(statePath, legacyBytes), "legacy state without pending_root written");
+    install_state::Record legacyLoaded;
+    Check(install_state::Load(&legacyLoaded, statePath, &error) &&
+          legacyLoaded.pending_root.empty() &&
+          legacyLoaded.pending_files.size() == record.pending_files.size(),
+          "state without pending_root remains backward compatible");
+    Check(WriteBytes(statePath, stateBytes), "modern state restored");
     Check(install_state::VerifyFiles(loaded, &error),
           "verified pending file size and hash match");
 

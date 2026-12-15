@@ -18,6 +18,7 @@
 #include "../shared/pinyin_settings.h"
 #include "../shared/theme_utils.h"
 #include "../shared/dict_binary.h"
+#include "../shared/dictionary_manifest.h"
 #include "../shared/runtime_paths.h"
 #include "../shared/dictionary_build.h"
 #include "pinyin_version.h"
@@ -94,12 +95,8 @@ inline bool WriteTextAtomic(const std::wstring& path, const std::string& text) {
 }
 
 inline bool DictionaryVersionMatches() {
-    if (!FileExists(pinyin_paths::GetPinyinDictPathW()) ||
-        !FileExists(pinyin_paths::GetPinyinHotwordsPathW())) return false;
-    std::string stamp = ReadText(pinyin_paths::GetPinyinDictVersionPathW(), 256);
-    stamp.erase(std::remove_if(stamp.begin(), stamp.end(),
-        [](unsigned char c) { return c == '\r' || c == '\n' || c == ' ' || c == '\t'; }), stamp.end());
-    return stamp == pinyin_paths::Utf8FromWide(
+    return pinyin_dict::VerifyDictionarySet(
+        pinyin_paths::GetPinyinDataDirectoryW(),
         PinyinDictionaryVersionStamp(VersionString()));
 }
 
@@ -184,8 +181,7 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
     const std::wstring compiler = pinyin_paths::JoinPath(installDir, L"dict_compiler.exe");
     const std::wstring cnDicts = pinyin_paths::JoinPath(installDir, L"cn_dicts");
     const std::wstring enDicts = pinyin_paths::JoinPath(installDir, L"en_dicts");
-    const std::wstring dict = pinyin_paths::GetPinyinDictPathW();
-    const std::wstring hotwords = pinyin_paths::GetPinyinHotwordsPathW();
+    const std::wstring dataDir = pinyin_paths::GetPinyinDataDirectoryW();
 
     if (!pinyin_paths::EnsurePinyinDataDirectoriesW()) {
         if (detail) *detail = L"无法创建 ProgramData\\PinyinIME";
@@ -196,96 +192,88 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
         return false;
     }
 
-    // Serialize compilers across installer/manual registration invocation.
-    const std::wstring lockPath = dict + L".lock";
-    HANDLE compileLock = CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
-        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (compileLock == INVALID_HANDLE_VALUE) {
+    // Serialize compiler invocations with a named mutex, not a lock file.
+    // A stale dict.bin.lock from older builds is removed below.
+    HANDLE compileMutex = nullptr;
+    std::wstring mutexError;
+    if (!pinyin_dict::AcquireDictionaryCompileMutex(&compileMutex, 10 * 60 * 1000,
+                                                     &mutexError)) {
         if (detail) *detail = L"另一个词库编译任务正在运行";
+        AppendLog(L"Dictionary compile mutex failed: " + mutexError);
+        return false;
+    }
+    DeleteFileW(pinyin_paths::JoinPath(dataDir, L"dict.bin.lock").c_str());
+
+    const std::wstring staging = pinyin_paths::JoinPath(
+        pinyin_paths::GetPinyinCacheDirectoryW(),
+        L"dict-build-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+            std::to_wstring(GetTickCount64()));
+    pinyin_dict::CleanupDictionaryStaging(staging);
+    if (!pinyin_paths::EnsureDirectoryW(staging)) {
+        pinyin_dict::ReleaseDictionaryCompileMutex(&compileMutex);
+        if (detail) *detail = L"无法创建词库临时目录";
         return false;
     }
 
-    const std::wstring tempSuffix = L"_new_" + std::to_wstring(GetCurrentProcessId());
-    const std::wstring tempDict = dict + tempSuffix + L".tmp";
-    const std::wstring tempHotwords = dict + tempSuffix + L"_hotwords.bin";
+    auto fail = [&](const std::wstring& message, const std::string& output = {}) {
+        pinyin_dict::CleanupDictionaryStaging(staging);
+        pinyin_dict::ReleaseDictionaryCompileMutex(&compileMutex);
+        if (detail) {
+            *detail = message;
+            if (!output.empty()) {
+                const size_t tailStart = output.size() > 1000 ? output.size() - 1000 : 0;
+                *detail += L"\r\n" + utf8ToWide(output.substr(tailStart));
+            }
+        }
+        AppendLog(L"Dictionary compile failed: " + message);
+        return false;
+    };
 
-    DeleteFileW(tempDict.c_str());
-    DeleteFileW(tempHotwords.c_str());
-
+    const std::wstring stagedDict = pinyin_paths::JoinPath(staging, L"dict.bin");
     const std::wstring command = L"\"" + compiler + L"\" \"" + cnDicts +
-        L"\" \"" + tempDict + L"\" --max-chars " +
+        L"\" \"" + stagedDict + L"\" --max-chars " +
         std::to_wstring(kPinyinDictionaryMaxChars) + L" --hotwords " +
         std::to_wstring(kPinyinDictionaryHotwords);
     AppendLog(L"Compiling dictionary: " + command);
     ProcessResult process = RunProcessCapture(command, installDir, 10 * 60 * 1000);
-    if (!process.started) {
-        CloseHandle(compileLock);
-        if (detail) *detail = L"无法启动 dict_compiler.exe";
-        return false;
-    }
-    if (process.timedOut) {
-        DeleteFileW(tempDict.c_str());
-        DeleteFileW(tempHotwords.c_str());
-        CloseHandle(compileLock);
-        if (detail) *detail = L"词库编译超时";
-        return false;
-    }
-    if (process.exitCode != 0 || !FileExists(tempDict) || !FileExists(tempHotwords)) {
-        DeleteFileW(tempDict.c_str());
-        DeleteFileW(tempHotwords.c_str());
-        CloseHandle(compileLock);
-        if (detail) {
-            *detail = L"词库编译失败";
-            if (!process.output.empty()) {
-                std::string tail = process.output.substr(process.output.size() > 1000
-                    ? process.output.size() - 1000 : 0);
-                *detail += L"\r\n" + utf8ToWide(tail);
-            }
+    if (!process.started) return fail(L"无法启动 dict_compiler.exe", process.output);
+    if (process.timedOut) return fail(L"词库编译超时", process.output);
+    if (process.exitCode != 0) return fail(L"词库编译失败", process.output);
+
+    std::string lastOptionalOutput;
+    std::wstring lastOptionalLabel;
+    const auto runOptional = [&](const std::wstring& schema,
+                                 const std::wstring& label) -> bool {
+        const std::wstring outputPath = pinyin_paths::JoinPath(
+            staging, schema == L"en" ? L"en_dict.bin" : L"cn_en.bin");
+        const std::wstring optionalCommand = L"\"" + compiler + L"\" \"" +
+            enDicts + L"\" \"" + outputPath + L"\" --schema " + schema +
+            L" --outdir \"" + staging + L"\"";
+        AppendLog(L"Compiling optional dictionary: " + optionalCommand);
+        ProcessResult optional = RunProcessCapture(optionalCommand, installDir,
+                                                   10 * 60 * 1000);
+        if (!optional.started || optional.timedOut || optional.exitCode != 0) {
+            lastOptionalOutput = optional.output;
+            lastOptionalLabel = label;
+            return false;
         }
-        return false;
+        return true;
+    };
+
+    if (!runOptional(L"en", L"英文词库") ||
+        !runOptional(L"mixed-csv", L"双拼混合词库") ||
+        !runOptional(L"mixed", L"中英文混合词库")) {
+        return fail(lastOptionalLabel + L"编译失败", lastOptionalOutput);
     }
-    if (!MoveFileExW(tempHotwords.c_str(), hotwords.c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ||
-        !MoveFileExW(tempDict.c_str(), dict.c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tempDict.c_str());
-        DeleteFileW(tempHotwords.c_str());
-        CloseHandle(compileLock);
-        if (detail) *detail = L"无法发布新词库，旧词库已保留";
-        return false;
+
+    const std::wstring stamp = PinyinDictionaryVersionStamp(VersionString());
+    std::wstring publishError;
+    if (!pinyin_dict::PublishDictionaryStaging(staging, dataDir, stamp, &publishError)) {
+        return fail(L"无法发布新词库: " + publishError);
     }
-    const std::wstring mixedOut = pinyin_paths::GetPinyinDataDirectoryW();
-    const std::wstring mixedCommand = L"\"" + compiler + L"\" \"" + enDicts + L"\" \"" +
-        pinyin_paths::JoinPath(mixedOut, L"en_dict.bin") + L"\" --schema en --outdir \"" + mixedOut + L"\"";
-    ProcessResult mixed = RunProcessCapture(mixedCommand, installDir, 10 * 60 * 1000);
-    if (mixed.exitCode != 0) {
-        CloseHandle(compileLock);
-        if (detail) *detail = L"中英文混合词库编译失败";
-        return false;
-    }
-    const std::wstring allMixedCommand = L"\"" + compiler + L"\" \"" + enDicts + L"\" \"" +
-        pinyin_paths::JoinPath(mixedOut, L"cn_en.bin") + L"\" --schema mixed-csv --outdir \"" + mixedOut + L"\"";
-    ProcessResult mixedAll = RunProcessCapture(allMixedCommand, installDir, 10 * 60 * 1000);
-    if (mixedAll.exitCode != 0) {
-        CloseHandle(compileLock);
-        if (detail) *detail = L"中英文混合词库编译失败";
-        return false;
-    }
-    const std::wstring fullMixedCommand = L"\"" + compiler + L"\" \"" + enDicts + L"\" \"" +
-        pinyin_paths::JoinPath(mixedOut, L"cn_en.bin") + L"\" --schema mixed --outdir \"" + mixedOut + L"\"";
-    ProcessResult fullMixed = RunProcessCapture(fullMixedCommand, installDir, 10 * 60 * 1000);
-    if (fullMixed.exitCode != 0) {
-        CloseHandle(compileLock);
-        if (detail) *detail = L"中英文混合词库编译失败";
-        return false;
-    }
-    CloseHandle(compileLock);
-    if (!WriteTextAtomic(pinyin_paths::GetPinyinDictVersionPathW(),
-                         pinyin_paths::Utf8FromWide(
-                             PinyinDictionaryVersionStamp(VersionString())))) {
-        if (detail) *detail = L"词库生成成功，但无法写入版本标记";
-        return false;
-    }
+
+    pinyin_dict::CleanupDictionaryStaging(staging);
+    pinyin_dict::ReleaseDictionaryCompileMutex(&compileMutex);
     if (detail) *detail = L"词库编译完成";
     AppendLog(L"Dictionary compile succeeded");
     return true;

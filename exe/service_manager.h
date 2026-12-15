@@ -20,6 +20,7 @@
 #include <tlhelp32.h>
 #include <taskschd.h>
 #include <comdef.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include "../shared/ime_ipc.h"
@@ -53,6 +54,11 @@ public:
     // 返回 true 表示服务已就绪
 
     static bool waitForServiceReady(DWORD timeoutMs = 30000) {
+        return waitForServiceReadyForProcess(nullptr, timeoutMs);
+    }
+
+    static bool waitForServiceReadyForProcess(HANDLE processHandle,
+                                              DWORD timeoutMs = 30000) {
         // Prefer the machine-wide event used by the SYSTEM boot task. Keep a
         // Local fallback for older/portable builds.
         auto tryOpen = []() -> unique_handle {
@@ -62,21 +68,43 @@ public:
             }
             return h;
         };
+        auto processExited = [&]() {
+            return processHandle &&
+                   WaitForSingleObject(processHandle, 0) == WAIT_OBJECT_0;
+        };
 
         unique_handle hReady = tryOpen();
-        if (!hReady.valid()) {
-            // 事件不存在 — 服务可能还没创建它
-            // 轮询等待
-            for (DWORD elapsed = 0; elapsed < timeoutMs; elapsed += 500) {
-                Sleep(500);
-                hReady = tryOpen();
-                if (hReady.valid()) break;
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        while (GetTickCount64() < deadline) {
+            if (processExited()) return false;
+            if (!hReady.valid()) hReady = tryOpen();
+            if (hReady.valid()) {
+                HANDLE handles[2] = {hReady.get(), processHandle};
+                const DWORD count = processHandle ? 2 : 1;
+                const DWORD result = WaitForMultipleObjects(
+                    count, handles, FALSE, 50);
+                if (result == WAIT_OBJECT_0) {
+                    return !processExited() && isServiceRunning();
+                }
+                if (processHandle && result == WAIT_OBJECT_0 + 1) return false;
+                if (result == WAIT_FAILED) return false;
+            } else {
+                Sleep(100);
             }
-            if (!hReady.valid()) return false;
         }
+        return false;
+    }
 
-        DWORD result = WaitForSingleObject(hReady.get(), timeoutMs);
-        return (result == WAIT_OBJECT_0);
+    static void resetServiceReadyEventBestEffort() {
+        auto reset = [](const wchar_t* name) {
+            HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+            if (h) {
+                ResetEvent(h);
+                CloseHandle(h);
+            }
+        };
+        reset(PinyinIME_SERVICE_READY_EVENT);
+        reset(L"Local\\PinyinIME_ServiceReady");
     }
 
     // ── 启动服务进程 ────────────────────────────────────────────────────
@@ -100,6 +128,9 @@ public:
             OutputDebugStringW(L"[PinyinIME] Dict service exe not found\n");
             return nullptr;
         }
+
+        // Clear a stale manual-reset ready event before the new process starts.
+        resetServiceReadyEventBestEffort();
 
         STARTUPINFOW si = {};
         si.cb = sizeof(si);
@@ -136,30 +167,34 @@ public:
     // 这消除了僵尸互斥量 / 残留进程带来的各种边界情况。
 
     static bool ensureServiceRunning(const std::wstring& exeDir) {
-        // 先停掉可能存在的旧实例 (含僵尸进程)
+        // 先停掉可能存在的旧实例 (含僵尸进程), and require confirmation.
         if (isServiceRunning()) {
             OutputDebugStringW(L"[PinyinIME] Stopping existing dict service instance...\n");
-            stopService(3000);
-            Sleep(500);  // 给 Windows 一点时间清理内核句柄
+            if (!stopService(8000) || isServiceRunning()) {
+                OutputDebugStringW(L"[PinyinIME] Failed to stop existing dict service\n");
+                return false;
+            }
+            Sleep(200);
         }
+        if (isServiceRunning()) return false;
 
-        // 再启动新实例
+        // A manual-reset ready event from an old process must not make the new
+        // process look ready immediately.
+        resetServiceReadyEventBestEffort();
+
         OutputDebugStringW(L"[PinyinIME] Starting dict service...\n");
-
         HANDLE hProcess = startService(exeDir);
-        if (!hProcess) {
-            return false;
-        }
+        if (!hProcess) return false;
 
-        bool ready = waitForServiceReady();
+        const bool ready = waitForServiceReadyForProcess(hProcess, 30000);
         if (ready) {
             OutputDebugStringW(L"[PinyinIME] Dict service started and ready\n");
         } else {
-            OutputDebugStringW(L"[PinyinIME] Dict service started but not ready in time\n");
+            OutputDebugStringW(L"[PinyinIME] Dict service failed to become ready\n");
         }
 
         CloseHandle(hProcess);
-        return ready;
+        return ready && isServiceRunning();
     }
 
     // ── 注册开机自启 (Task Scheduler) ───────────────────────────────────
@@ -371,6 +406,10 @@ public:
         {
             unique_handle hStopEvent(
                 OpenEventW(EVENT_MODIFY_STATE, FALSE, PinyinIME_SERVICE_STOP_EVENT));
+            if (!hStopEvent.valid()) {
+                hStopEvent.reset(OpenEventW(
+                    EVENT_MODIFY_STATE, FALSE, L"Local\\PinyinIME_EvtStop"));
+            }
 
             if (hStopEvent.valid()) {
                 SetEvent(hStopEvent.get());

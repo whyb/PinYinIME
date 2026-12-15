@@ -2,6 +2,7 @@
 #include "../dll/pinyin_engine.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <iostream>
 #include <memory>
@@ -325,6 +326,70 @@ void TestFuzzyVariantRules() {
     Expect(hasVariant("huang", "wang"), "huang/wang fuzzy variant");
 }
 
+// A learned word may also exist in the system dictionary. The learned copy has
+// a valid raw span in double-pinyin mode, so it wins dedupe over the decoder
+// copy. It must still carry both system frequency and user weight; otherwise a
+// low user weight displaces the high-frequency word from the candidate quota.
+void TestLearnedCandidateKeepsMergedFrequency() {
+    constexpr int kSystemFrequency = 3481243;
+    constexpr int kUserFrequency = 250;
+    const double systemScore =
+        std::log1p(static_cast<double>(kSystemFrequency));
+    const double userScore =
+        std::log1p(static_cast<double>(kUserFrequency));
+    const double mergedScore = systemScore + userScore;
+
+    LatticeResult lattice;
+    CandidateMeta decoded;
+    decoded.text = "了";
+    decoded.type = CandidateType::FullSentence;
+    decoded.consumed_syllable = {0, 1, true};
+    decoded.score.system_frequency = kSystemFrequency;
+    decoded.score.user_frequency = kUserFrequency;
+    decoded.score.system_frequency_score = systemScore;
+    decoded.score.user_frequency_score = userScore;
+    decoded.score.path_score = mergedScore;
+    decoded.score.total_score = mergedScore;
+    decoded.score.token_count = 1;
+    lattice.full_sentence.push_back(std::move(decoded));
+
+    for (int i = 0; i < 40; ++i) {
+        CandidateMeta other;
+        other.text = "候选" + std::to_string(i);
+        other.type = CandidateType::FullSentence;
+        other.consumed_syllable = {0, 1, true};
+        other.score.path_score = 16.0 + static_cast<double>(i) * 0.01;
+        other.score.total_score = other.score.path_score;
+        other.score.token_count = 1;
+        lattice.full_sentence.push_back(std::move(other));
+    }
+
+    CandidateMeta completion = CandidateAssembler::MakeInputCompletion(
+        "了", kSystemFrequency, 2, 1, true, false, kUserFrequency);
+    Expect(
+        std::fabs(completion.score.total_score - mergedScore) < 1e-9,
+        "learned input completion keeps system and user scores");
+    Expect(completion.score.user_frequency == kUserFrequency,
+           "learned input completion keeps user frequency metadata");
+    Expect(completion.consumed_raw.valid,
+           "learned input completion keeps a usable raw span");
+    lattice.full_sentence.push_back(std::move(completion));
+
+    const auto assembled = CandidateAssembler::Assemble(
+        std::move(lattice), {}, 24, 16, 48);
+    const auto found = std::find_if(
+        assembled.begin(), assembled.end(),
+        [](const CandidateMeta& candidate) { return candidate.text == "了"; });
+    Expect(found != assembled.end(),
+           "learned system word survives the double-pinyin candidate quota");
+    if (found != assembled.end()) {
+        Expect(found->consumed_raw.valid,
+               "dedupe keeps the raw-aligned learned completion");
+        Expect(std::fabs(found->score.total_score - mergedScore) < 1e-9,
+               "dedupe does not downgrade learned word to user-only weight");
+    }
+}
+
 // The dictionary and candidate assembler operate on the canonical full-pinyin
 // key. Once a double-pinyin code has been decoded, input mode must not reduce
 // the result set: both modes need the same candidate pool and the same page
@@ -392,6 +457,7 @@ int main() {
     TestStrictDecoding();
     TestDisplayBufferMatchesInputMode();
     TestFuzzyVariantRules();
+    TestLearnedCandidateKeepsMergedFrequency();
     TestCandidatePoolParity();
 
     if (g_failures != 0) {

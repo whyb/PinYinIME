@@ -84,7 +84,8 @@ public:
 
     std::vector<std::pair<std::string, int>> query(const std::string& pinyin,
         IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP, bool mixed = false,
-        uint32_t scheme = IPC_SCHEME_FULL_PINYIN, const std::string& rawKey = {}) {
+        uint32_t scheme = IPC_SCHEME_FULL_PINYIN, const std::string& rawKey = {},
+        uint32_t abiVersion = IPC_PROTOCOL_ABI_VERSION) {
         std::vector<std::pair<std::string, int>> results;
         if (pinyin.empty()) return results;
 
@@ -128,6 +129,7 @@ public:
         hdr->reserved[0] = static_cast<uint32_t>(mode);
         if (mixed) hdr->reserved[1] = IPC_QUERY_FLAG_MIXED_CN_EN;
         hdr->reserved[2] = scheme;
+        hdr->reserved[3] = abiVersion;
 
         MemoryBarrier();
 
@@ -417,6 +419,16 @@ int main(int argc, char* argv[]) {
         ++passed;
     } else {
         LOG("  mixed on sogou scheme -> UU加速器 missing  FAIL\n");
+        ++failed;
+    }
+
+    const auto badAbi = client.query(
+        "nihao", IPC_QUERY_MODE_LOOKUP, false, IPC_SCHEME_FULL_PINYIN, {}, 0);
+    if (badAbi.empty()) {
+        LOG("  protocol ABI mismatch rejected  PASS\n");
+        ++passed;
+    } else {
+        LOG("  protocol ABI mismatch returned candidates  FAIL\n");
         ++failed;
     }
 

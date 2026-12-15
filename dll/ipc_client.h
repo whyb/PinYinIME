@@ -221,6 +221,7 @@ public:
         hdr->reserved[0] = static_cast<uint32_t>(mode);
         if (mixedChineseEnglish) hdr->reserved[1] |= IPC_QUERY_FLAG_MIXED_CN_EN;
         hdr->reserved[2] = scheme;
+        hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
 
         // Memory barrier: ensure all writes are visible before setting status
         MemoryBarrier();
@@ -252,10 +253,17 @@ public:
         // ── Read the results ────────────────────────────────────────────
         uint32_t replyStatus = hdr->status;
         if (replyStatus != IPC_STATUS_REPLY_READY ||
-            hdr->error_code != IPC_ERROR_NONE) {
-            // Protocol/service error
+            hdr->error_code != IPC_ERROR_NONE ||
+            hdr->query_id != newId ||
+            hdr->reserved[3] != IPC_PROTOCOL_ABI_VERSION ||
+            hdr->reserved[4] != IPC_PROTOCOL_ABI_REPLY_MAGIC) {
+            // Protocol/service error, stale reply, or incompatible peer layout.
             InterlockedExchange(reinterpret_cast<volatile LONG*>(&hdr->status),
                                 IPC_STATUS_IDLE);
+            if (hdr->reserved[3] != IPC_PROTOCOL_ABI_VERSION ||
+                hdr->reserved[4] != IPC_PROTOCOL_ABI_REPLY_MAGIC) {
+                m_consecutiveTimeouts = 3;  // Force reconnect on the next query.
+            }
             return results;
         }
 

@@ -7,6 +7,7 @@
 
 #include "../shared/dict_binary.h"
 #include "../shared/dictionary_build.h"
+#include "../shared/dictionary_manifest.h"
 
 namespace {
 
@@ -36,11 +37,13 @@ std::wstring ExecutableDirectory() {
     return result;
 }
 
-bool RunCompiler(const std::wstring& compiler,
-                 const std::wstring& inputDir,
-                 const std::wstring& outputFile) {
-    std::wstring command = L"\"" + compiler + L"\" \"" + inputDir + L"\" \"" +
-        outputFile + L"\"";
+DWORD RunCompilerProcess(const std::wstring& compiler,
+                          const std::wstring& inputDir,
+                          const std::wstring& outputFile,
+                          const std::wstring& extraArgs = {}) {
+    std::wstring command = L"\"" + compiler + L"\" \"" + inputDir +
+        L"\" \"" + outputFile + L"\"";
+    if (!extraArgs.empty()) command += L" " + extraArgs;
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
@@ -50,14 +53,43 @@ bool RunCompiler(const std::wstring& compiler,
     mutableCommand.push_back(L'\0');
     if (!CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE,
                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        return false;
+        return 1;
     }
     CloseHandle(pi.hThread);
     const DWORD wait = WaitForSingleObject(pi.hProcess, 60000);
     DWORD exitCode = 1;
     if (wait == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hProcess);
-    return wait == WAIT_OBJECT_0 && exitCode == 0;
+    return wait == WAIT_OBJECT_0 ? exitCode : 124;
+}
+
+bool RunCompiler(const std::wstring& compiler,
+                 const std::wstring& inputDir,
+                 const std::wstring& outputFile) {
+    return RunCompilerProcess(compiler, inputDir, outputFile) == 0;
+}
+
+void DeleteDirectoryFiles(const std::wstring& directory) {
+    WIN32_FIND_DATAW data = {};
+    HANDLE find = FindFirstFileW(
+        pinyin_paths::JoinPath(directory, L"*").c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(data.cFileName, L".") == 0 ||
+                wcscmp(data.cFileName, L"..") == 0) {
+                continue;
+            }
+            const std::wstring child = pinyin_paths::JoinPath(directory, data.cFileName);
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                DeleteDirectoryFiles(child);
+            } else {
+                SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(child.c_str());
+            }
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    RemoveDirectoryW(directory.c_str());
 }
 
 bool HasExactWord(const BinaryDictReader& reader,
@@ -130,6 +162,17 @@ int main() {
     if (!WriteUtf8(inputDir + L"\\tencent.dict.yaml", tencentYaml)) {
         return Fail("write temporary tencent.dict.yaml") ? 0 : 1;
     }
+    const std::string extraCharYaml =
+        "---\nname: 41448\nversion: test\nsort: by_weight\n...\n"
+        "\u4e00\tyi\t1000\n";
+    const std::string extraWordYaml =
+        "---\nname: extra\nversion: test\nsort: by_weight\n...\n"
+        "\u989d\u5916\tewai\t1000\n";
+    if (!WriteUtf8(inputDir + L"\\41448.dict.yaml", extraCharYaml) ||
+        !WriteUtf8(inputDir + L"\\ext.dict.yaml", extraWordYaml) ||
+        !WriteUtf8(inputDir + L"\\others.dict.yaml", extraWordYaml)) {
+        return Fail("write temporary auxiliary dictionary sources") ? 0 : 1;
+    }
 
     const std::wstring compiler = ExecutableDirectory() + L"dict_compiler.exe";
     const std::wstring output = root + L"\\dict.bin";
@@ -158,10 +201,100 @@ int main() {
         reader, "bixiejian", "\u78a7\u8840\u5251");
     UnmapViewOfFile(view);
 
+    bool compilerFailureOk = false;
+    const std::wstring lockedOutput = root + L"\\locked.bin";
+    HANDLE locked = CreateFileW(lockedOutput.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (locked != INVALID_HANDLE_VALUE) {
+        const DWORD code = RunCompilerProcess(compiler, inputDir, lockedOutput,
+                                               L"--max-chars 16");
+        CloseHandle(locked);
+        compilerFailureOk = code != 0;
+    }
+    DeleteFileW(lockedOutput.c_str());
+
+    bool hotwordFailureOk = false;
+    const std::wstring hotOutput = root + L"\\hotwords_case.bin";
+    const std::wstring hotPath = root + L"\\hotwords_case_hotwords.bin";
+    HANDLE hotLocked = CreateFileW(hotPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hotLocked != INVALID_HANDLE_VALUE) {
+        const DWORD code = RunCompilerProcess(compiler, inputDir, hotOutput,
+                                               L"--max-chars 16 --hotwords 150000");
+        hotwordFailureOk = code != 0 &&
+                           GetFileAttributesW(hotOutput.c_str()) == INVALID_FILE_ATTRIBUTES;
+        CloseHandle(hotLocked);
+    }
+    DeleteFileW(hotOutput.c_str());
+    DeleteFileW(hotPath.c_str());
+
+    bool manifestOk = false;
+    const std::wstring stageDir = root + L"\\stage";
+    const std::wstring finalDir = root + L"\\final";
+    CreateDirectoryW(stageDir.c_str(), nullptr);
+    CreateDirectoryW(finalDir.c_str(), nullptr);
+    const std::wstring stageDict = stageDir + L"\\dict.bin";
+    if (RunCompilerProcess(compiler, inputDir, stageDict,
+                           L"--max-chars 16 --hotwords 150000") == 0) {
+        const wchar_t* copies[] = {
+            L"en_dict.bin", L"cn_en.bin", L"cn_en_double_pinyin.bin",
+            L"cn_en_flypy.bin", L"cn_en_mspy.bin", L"cn_en_sogou.bin",
+            L"cn_en_abc.bin", L"cn_en_jiajia.bin", L"cn_en_ziguang.bin"
+        };
+        bool copied = true;
+        for (const wchar_t* name : copies) {
+            if (!CopyFileW(stageDict.c_str(),
+                           pinyin_paths::JoinPath(stageDir, name).c_str(), FALSE)) {
+                copied = false;
+                break;
+            }
+        }
+        std::wstring manifestError;
+        if (copied) {
+            manifestOk = pinyin_dict::PublishDictionaryStaging(
+                stageDir, finalDir, L"test|manifest", &manifestError);
+        }
+        std::wstring generation;
+        if (manifestOk) {
+            manifestOk = pinyin_dict::VerifyDictionarySetWithGeneration(
+                finalDir, L"test|manifest", &generation, &manifestError);
+        }
+        if (manifestOk) {
+            const std::wstring emptyStage = root + L"\\empty-stage";
+            CreateDirectoryW(emptyStage.c_str(), nullptr);
+            std::wstring rejectedError;
+            const bool rejected = !pinyin_dict::PublishDictionaryStaging(
+                emptyStage, finalDir, L"test|manifest", &rejectedError);
+            manifestOk = rejected &&
+                pinyin_dict::VerifyDictionarySet(finalDir, L"test|manifest", &manifestError);
+            DeleteDirectoryFiles(emptyStage);
+        }
+        if (manifestOk) {
+            const std::wstring corruptPath =
+                pinyin_dict::GenerationPath(finalDir, generation) + L"\\cn_en.bin";
+            HANDLE corrupt = CreateFileW(corruptPath.c_str(), GENERIC_WRITE, 0,
+                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (corrupt != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                const char bad[] = "corrupt";
+                WriteFile(corrupt, bad, sizeof(bad) - 1, &written, nullptr);
+                CloseHandle(corrupt);
+            }
+            std::wstring verifyError;
+            manifestOk = !pinyin_dict::VerifyDictionarySet(
+                finalDir, L"test|manifest", &verifyError);
+        }
+    }
+    DeleteDirectoryFiles(stageDir);
+    DeleteDirectoryFiles(finalDir);
+
     DeleteFileW(output.c_str());
     DeleteFileW((inputDir + L"\\base.dict.yaml").c_str());
     DeleteFileW((inputDir + L"\\8105.dict.yaml").c_str());
     DeleteFileW((inputDir + L"\\tencent.dict.yaml").c_str());
+    DeleteFileW((inputDir + L"\\41448.dict.yaml").c_str());
+    DeleteFileW((inputDir + L"\\ext.dict.yaml").c_str());
+    DeleteFileW((inputDir + L"\\others.dict.yaml").c_str());
     RemoveDirectoryW(inputDir.c_str());
     RemoveDirectoryW(root.c_str());
 
@@ -172,6 +305,15 @@ int main() {
     }
     if (!foundBixiejian) {
         return Fail("compiler dropped the xie reading of polyphonic tencent word") ? 0 : 1;
+    }
+    if (!compilerFailureOk) {
+        return Fail("compiler returned success when output could not be opened") ? 0 : 1;
+    }
+    if (!hotwordFailureOk) {
+        return Fail("compiler returned success when hotword output could not be opened") ? 0 : 1;
+    }
+    if (!manifestOk) {
+        return Fail("dictionary manifest publication/verification failed") ? 0 : 1;
     }
     std::printf("Dictionary compile policy test passed\n");
     return 0;

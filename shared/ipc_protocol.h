@@ -58,7 +58,7 @@
 //   │    error_code   — 0=OK, nonzero=error                        │
 //   │    reserved[...]                                             │
 //   ├──────────────────────────────────────────────────────────────┤
-//   │  Input Buffer  (256 bytes)                                   │
+//   │  Input Buffer  (512 bytes)                                   │
 //   │    Null-terminated UTF-8 pinyin string (e.g. "nihao")        │
 //   ├──────────────────────────────────────────────────────────────┤
 //   │  Output Buffer (MAX_CANDIDATES × sizeof(IpcCandidate))       │
@@ -132,6 +132,15 @@ enum IpcQueryFlags : uint32_t {
 // reserved[2]: 0..6 are DoublePinyinScheme; UINT32_MAX means full pinyin.
 constexpr uint32_t IPC_SCHEME_FULL_PINYIN = 0xFFFFFFFFu;
 
+// reserved[3] carries the ABI/layout version. It must be incremented whenever
+// any fixed offset in this structure changes. Clients and services reject a
+// mismatched peer instead of silently reading candidates at the wrong offset.
+constexpr uint32_t IPC_PROTOCOL_ABI_VERSION = 2;
+// The service writes this cookie only in its reply. A new client checks it so
+// an old service cannot pass simply by leaving the client's request value
+// untouched in shared memory.
+constexpr uint32_t IPC_PROTOCOL_ABI_REPLY_MAGIC = 0x50494D45u;  // "PIME"
+
 // ── Error codes (written to IpcHeader::error_code when status==ERROR) ───
 
 enum IpcError : uint32_t {
@@ -139,6 +148,7 @@ enum IpcError : uint32_t {
     IPC_ERROR_DICT_NOT_READY  = 1,  // dict.bin not loaded yet
     IPC_ERROR_QUERY_TOO_LONG  = 2,  // Input exceeds IPC_MAX_INPUT_LEN
     IPC_ERROR_INTERNAL        = 3,  // Internal service error
+    IPC_ERROR_PROTOCOL_MISMATCH = 4, // Peer uses a different shared-memory layout
 };
 
 // ── Packed IPC structures ───────────────────────────────────────────────
@@ -152,7 +162,7 @@ struct IpcHeader {
     uint32_t output_total;       // Total matches (may exceed output_count)
     volatile uint32_t status;    // IpcStatus — atomic read/write across processes
     uint32_t error_code;         // IpcError — valid when status==IPC_STATUS_ERROR
-    uint32_t reserved[10];       // reserved[0] = IpcQueryMode; pad to 64 bytes
+    uint32_t reserved[10];       // [0]=mode [1]=flags [2]=scheme [3]=ABI; pad to 64 bytes
 };
 static_assert(sizeof(IpcHeader) == 64, "IpcHeader must be 64 bytes");
 

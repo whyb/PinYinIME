@@ -76,6 +76,10 @@ inline std::wstring GetPinyinDictVersionPathW() {
     return JoinPath(GetPinyinDataDirectoryW(), L".dict-version");
 }
 
+inline std::wstring GetPinyinDictManifestPathW() {
+    return JoinPath(GetPinyinDataDirectoryW(), L".dict-manifest");
+}
+
 inline std::wstring GetPinyinInstallDirectoryW() {
     return JoinPath(GetProgramFilesRoot(), L"PinyinIME");
 }

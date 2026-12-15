@@ -712,11 +712,11 @@ struct RegisterWindow {
             r.success = false;
             return r;
         }
-        CloseHandle(hSvc);
         detail += L"服务 已启动; ";
 
         // 3f. 等待服务就绪 (dict.bin 已编译好, 只需加载, 较快)
-        bool ready = ServiceManager::waitForServiceReady(30000);
+        bool ready = ServiceManager::waitForServiceReadyForProcess(hSvc, 30000);
+        CloseHandle(hSvc);
         if (ready) {
             detail += L"服务 已就绪 ✓";
             r.success = true;

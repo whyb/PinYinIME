@@ -39,6 +39,10 @@ struct Record {
     State state = State::Normal;
     std::string version;
     std::string install_dir;
+    // Relative directory under install_dir that contains the exact staged
+    // source paths already registered in PendingFileRenameOperations. Empty
+    // for older state files; callers can fall back to .pending\<version>.
+    std::string pending_root;
     bool rename_registered = false;
     std::string detail;
     std::vector<PendingFile> pending_files;
@@ -337,6 +341,11 @@ inline bool ValidateRecord(const Record& record, std::wstring* error) {
         SetError(error, L"安装目录字段无效");
         return false;
     }
+    if (!record.pending_root.empty() &&
+        !IsSafeRelativePathUtf8(record.pending_root)) {
+        SetError(error, L"待安装暂存目录字段无效");
+        return false;
+    }
     if (record.detail.size() > kMaxFieldUtf8Bytes || !IsValidUtf8(record.detail)) {
         SetError(error, L"安装详情字段无效");
         return false;
@@ -545,6 +554,7 @@ inline std::string BuildStateFile(const Record& record) {
     appendLine("state", StateName(record.state));
     appendLine("version", record.version);
     appendLine("install_dir", record.install_dir);
+    appendLine("pending_root", record.pending_root);
     appendLine("rename_registered", record.rename_registered ? "1" : "0");
     appendLine("detail", record.detail);
     appendLine("pending_count", std::to_string(record.pending_files.size()));
@@ -732,6 +742,12 @@ inline bool LoadImpl(
         !DecodeRequired(values, "install.install_dir", &parsed.install_dir, error) ||
         !DecodeRequired(values, "install.detail", &parsed.detail, error)) {
         return false;
+    }
+    if (const std::string* pendingRootEncoded = FindValue(values, "install.pending_root")) {
+        if (!DecodeValue(*pendingRootEncoded, &parsed.pending_root)) {
+            SetError(error, L"安装状态文件中的待安装暂存目录编码损坏");
+            return false;
+        }
     }
 
     const std::string* renameText = FindValue(values, "install.rename_registered");

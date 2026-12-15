@@ -199,9 +199,14 @@ static bool writeDictionary(const std::string& output,
         fprintf(stderr, "ERROR: cannot create %s\n", output.c_str());
         return false;
     }
-    const bool ok = fwrite(buffer.data(), 1, total, file) == total;
-    fclose(file);
-    if (!ok) return false;
+    bool ok = fwrite(buffer.data(), 1, total, file) == total;
+    if (fflush(file) != 0) ok = false;
+    if (fclose(file) != 0) ok = false;
+    if (!ok) {
+        DeleteFileA(output.c_str());
+        fprintf(stderr, "ERROR: cannot write %s\n", output.c_str());
+        return false;
+    }
     printf("%s: keys=%zu entries=%zu size=%u bytes\n", label, keys.size(), entries.size(), total);
     return true;
 }
@@ -380,6 +385,10 @@ int main(int argc, char* argv[]) {
                 if (dot != std::string::npos) base.resize(dot);
                 std::vector<RawEntry> entries;
                 int loaded = loadReverseTableFile(id + name, false, entries);
+                if (loaded == 0) {
+                    fprintf(stderr, "ERROR: missing or empty source %s\n", name);
+                    return 1;
+                }
                 std::string target = outDir.empty() ? base + ".bin" : outDir + "\\" + base + ".bin";
                 if (!writeDictionary(target, entries, base.c_str())) return 1;
                 printf("  %s: %d source rows\n", name, loaded);
@@ -389,10 +398,17 @@ int main(int argc, char* argv[]) {
         }
         std::vector<RawEntry> all;
         if (schema == "en") {
-            loadReverseTableFile(id + "en.dict.yaml", true, all);
-            loadReverseTableFile(id + "en_ext.dict.yaml", true, all);
+            const int mainRows = loadReverseTableFile(id + "en.dict.yaml", true, all);
+            const int extRows = loadReverseTableFile(id + "en_ext.dict.yaml", true, all);
+            if (mainRows == 0 || extRows == 0) {
+                fprintf(stderr, "ERROR: missing or empty English source dictionary\n");
+                return 1;
+            }
         } else {
-            loadReverseTableFile(id + "cn_en.txt", false, all);
+            if (loadReverseTableFile(id + "cn_en.txt", false, all) == 0) {
+                fprintf(stderr, "ERROR: missing or empty cn_en.txt\n");
+                return 1;
+            }
         }
         std::string target = op;
         if (!outDir.empty()) {
@@ -415,6 +431,10 @@ int main(int argc, char* argv[]) {
     printf("  words: %d+%d+%d\n", n3, n4, n5);
     int n6 = loadRimeFile(id + "tencent.dict.yaml", true, false, all, cm);
     printf("  tencent: %d  total: %zu\n", n6, all.size());
+    if (n1 == 0 || n2 == 0 || n3 == 0 || n4 == 0 || n5 == 0 || n6 == 0) {
+        fprintf(stderr, "ERROR: missing or empty core dictionary source\n");
+        return 1;
+    }
 
     // Phase 2: Group
     printf("[Phase2] Grouping...\n");
@@ -518,8 +538,15 @@ int main(int argc, char* argv[]) {
     memcpy(buf.data() + spOff, strPool.data(), spSize);
 
     FILE* f = fopen(op.c_str(), "wb");
-    if (!f) { fprintf(stderr, "ERROR: open\n"); return false; }
-    fwrite(buf.data(), 1, total, f); fclose(f);
+    if (!f) { fprintf(stderr, "ERROR: open\n"); return 1; }
+    bool dictWriteOk = fwrite(buf.data(), 1, total, f) == total;
+    if (fflush(f) != 0) dictWriteOk = false;
+    if (fclose(f) != 0) dictWriteOk = false;
+    if (!dictWriteOk) {
+        DeleteFileA(op.c_str());
+        fprintf(stderr, "ERROR: write\n");
+        return 1;
+    }
     printf("  Total: %.2f MB\n", total / (1024.0 * 1024.0));
     printf("Built: max-chars=%d phrase-min-freq=%d Keys=%u Entries=%zu Total=%u bytes (%.2f MB)\n",
            g_maxChars, g_phraseMinFreq, keyCount, entries.size(), total,
@@ -562,24 +589,32 @@ int main(int argc, char* argv[]) {
         hotPath += "_hotwords.bin";
 
         FILE* hf = fopen(hotPath.c_str(), "wb");
-        if (!hf) { fprintf(stderr, "  ERROR: cannot create hotwords file\n"); }
-        else {
-            uint32_t count = (uint32_t)hotEntries.size();
-            fwrite(&count, 4, 1, hf);
-
-            for (auto& he : hotEntries) {
-                uint16_t pyLen = (uint16_t)he.py.size();
-                uint16_t wLen  = (uint16_t)he.word.size();
-                fwrite(&pyLen, 2, 1, hf);
-                fwrite(he.py.data(), 1, pyLen, hf);
-                fwrite(&wLen, 2, 1, hf);
-                fwrite(he.word.data(), 1, wLen, hf);
-                fwrite(&he.freq, 4, 1, hf);
-            }
-            fclose(hf);
-            printf("  Hot words: %u entries → %s (%.2f MB)\n",
-                   count, hotPath.c_str(), (4.0 + count * 12) / (1024 * 1024));
+        if (!hf) {
+            fprintf(stderr, "  ERROR: cannot create hotwords file\n");
+            DeleteFileA(op.c_str());
+            return 1;
         }
+        uint32_t count = (uint32_t)hotEntries.size();
+        bool hotWriteOk = fwrite(&count, 4, 1, hf) == 1;
+        for (auto& he : hotEntries) {
+            uint16_t pyLen = (uint16_t)he.py.size();
+            uint16_t wLen  = (uint16_t)he.word.size();
+            hotWriteOk = hotWriteOk && fwrite(&pyLen, 2, 1, hf) == 1;
+            hotWriteOk = hotWriteOk && fwrite(he.py.data(), 1, pyLen, hf) == pyLen;
+            hotWriteOk = hotWriteOk && fwrite(&wLen, 2, 1, hf) == 1;
+            hotWriteOk = hotWriteOk && fwrite(he.word.data(), 1, wLen, hf) == wLen;
+            hotWriteOk = hotWriteOk && fwrite(&he.freq, 4, 1, hf) == 1;
+        }
+        if (fflush(hf) != 0) hotWriteOk = false;
+        if (fclose(hf) != 0) hotWriteOk = false;
+        if (!hotWriteOk) {
+            DeleteFileA(hotPath.c_str());
+            DeleteFileA(op.c_str());
+            fprintf(stderr, "  ERROR: cannot write hotwords file\n");
+            return 1;
+        }
+        printf("  Hot words: %u entries → %s (%.2f MB)\n",
+               count, hotPath.c_str(), (4.0 + count * 12) / (1024 * 1024));
     }
 
     printf("Done.\n");

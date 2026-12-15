@@ -943,6 +943,8 @@ public:
         std::vector<std::pair<std::string,int>> dictVec;
         std::vector<std::pair<std::string,int>> fuzzyVec;
         std::unordered_set<std::string> exactWords;
+        std::unordered_map<std::string, int> learnedWeights;
+        std::unordered_map<std::string, int> dictionaryFrequencies;
 
         // 1. Learned choices for this exact pinyin key lead the page. Their
         // weight is independent from dictionary frequency, so it cannot be
@@ -950,6 +952,8 @@ public:
         auto uit = m_userDict.find(lookup);
         if (uit != m_userDict.end()) {
             for (const auto& entry : uit->second) {
+                int& learnedWeight = learnedWeights[entry.first];
+                learnedWeight = (std::max)(learnedWeight, entry.second);
                 if (seen.insert(entry.first).second) {
                     dictVec.push_back({entry.first, entry.second});
                     exactWords.insert(entry.first);
@@ -976,6 +980,8 @@ public:
         m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
                                  m_dict.lastQuerySucceeded();
         for (const auto& entry : entries) {
+            int& systemFrequency = dictionaryFrequencies[entry.word];
+            systemFrequency = (std::max)(systemFrequency, entry.freq);
             if (seen.insert(entry.word).second)
                 dictVec.push_back({entry.word, entry.freq});
         }
@@ -989,6 +995,8 @@ public:
             m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
                                      m_dict.lastQuerySucceeded();
             for (const auto& entry : exactEntries) {
+                int& systemFrequency = dictionaryFrequencies[entry.word];
+                systemFrequency = (std::max)(systemFrequency, entry.freq);
                 exactWords.insert(entry.word);
                 if (seen.insert(entry.word).second)
                     dictVec.push_back({entry.word, entry.freq});
@@ -1058,9 +1066,19 @@ public:
             const bool continuationMatch =
                 !continuationAnchor.empty() &&
                 entry.first.rfind(continuationAnchor, 0) == 0;
+            int systemFrequency = entry.second;
+            int userFrequency = 0;
+            auto learnedIt = learnedWeights.find(entry.first);
+            if (learnedIt != learnedWeights.end()) {
+                userFrequency = learnedIt->second;
+                auto systemIt = dictionaryFrequencies.find(entry.first);
+                systemFrequency = systemIt != dictionaryFrequencies.end()
+                    ? systemIt->second
+                    : 0;
+            }
             CandidateMeta completion = CandidateAssembler::MakeInputCompletion(
-                entry.first, entry.second, rawLength, syllableCount, exactWord,
-                continuationMatch);
+                entry.first, systemFrequency, rawLength, syllableCount,
+                exactWord, continuationMatch, userFrequency);
             completion.score.continuation_exact =
                 !continuationAnchor.empty() && entry.first == continuationAnchor;
             inputCompletions.push_back(std::move(completion));

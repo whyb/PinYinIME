@@ -118,11 +118,12 @@ CandidateMeta CandidateAssembler::MakeFallback(
 
 CandidateMeta CandidateAssembler::MakeInputCompletion(
     const std::string& text,
-    int frequency,
+    int system_frequency,
     std::size_t raw_length,
     std::size_t syllable_count,
     bool exact_word,
-    bool continuation_match) {
+    bool continuation_match,
+    int user_frequency) {
     CandidateMeta candidate;
     candidate.text = text;
     candidate.type = CandidateType::FullSentence;
@@ -132,9 +133,15 @@ CandidateMeta CandidateAssembler::MakeInputCompletion(
     candidate.consumed_syllable.begin = 0;
     candidate.consumed_syllable.end = syllable_count;
     candidate.consumed_syllable.valid = syllable_count > 0;
-    candidate.score.system_frequency = frequency;
+    // Keep system frequency and learned user weight separate, matching the
+    // lattice decoder. Once merged into one candidate, either copy can win
+    // dedupe without losing one of the two ranking signals.
+    candidate.score.system_frequency = (std::max)(0, system_frequency);
     candidate.score.system_frequency_score =
-        std::log1p(static_cast<double>((std::max)(1, frequency)));
+        std::log1p(static_cast<double>(candidate.score.system_frequency));
+    candidate.score.user_frequency = (std::max)(0, user_frequency);
+    candidate.score.user_frequency_score =
+        std::log1p(static_cast<double>(candidate.score.user_frequency));
     // Completion is useful before the final syllable is typed, but Rime-style
     // incomplete candidates carry a small quality penalty. A previous stable
     // segmentation is only a tie-breaking hint; it must never hide a stronger
@@ -142,7 +149,8 @@ CandidateMeta CandidateAssembler::MakeInputCompletion(
     constexpr double kIncompletePenalty = 0.25;
     constexpr double kContinuationBonus = 0.1;
     candidate.score.path_score =
-        candidate.score.system_frequency_score -
+        candidate.score.system_frequency_score +
+        candidate.score.user_frequency_score -
         (exact_word ? 0.0 : kIncompletePenalty) +
         (continuation_match ? kContinuationBonus : 0.0);
     candidate.score.total_score = candidate.score.path_score;

@@ -241,6 +241,41 @@ void TestExplicitBoundaryConstrainsLongWordEdges() {
 }
 
 
+void TestUnalignedFullSentenceKeepsCompleteRawSpan() {
+    Dictionary dict;
+    Add(dict, "le", "了", 1000000);
+    Add(dict, "le", "乐", 1000);
+    Add(dict, "ni", "你", 1000000);
+    Add(dict, "hao", "好", 1000000);
+
+    IncrementalDecoder decoder;
+    const auto full = decoder.decode(
+        "le", 2, {}, false, 1,
+        [&dict](const std::string& lookup) { return Lookup(dict, lookup); });
+    const CandidateMeta* liao = Find(full.full_sentence, "了", CandidateType::FullSentence);
+    Expect(liao != nullptr, "unaligned decode keeps full-sentence candidate");
+    if (liao) {
+        Expect(liao->consumed_raw.valid,
+               "full-sentence candidate keeps a valid raw span");
+        Expect(liao->consumed_raw.begin == 0 && liao->consumed_raw.end == 2,
+               "full-sentence candidate consumes the entire raw scheme code");
+    }
+
+    const auto multi = decoder.decode(
+        "nihao", 3, {}, false, 1,
+        [&dict](const std::string& lookup) { return Lookup(dict, lookup); });
+    const CandidateMeta* nihao = Find(multi.full_sentence, "你好", CandidateType::FullSentence);
+    Expect(nihao != nullptr, "unaligned multi-syllable decode keeps full sentence");
+    if (nihao) {
+        Expect(nihao->consumed_raw.valid && nihao->consumed_raw.end == 3,
+               "multi-syllable full candidate consumes the raw scheme code");
+    }
+    for (const CandidateMeta& prefix : multi.prefixes) {
+        Expect(!prefix.consumed_raw.valid,
+               "unaligned prefix candidates keep invalid raw spans");
+    }
+}
+
 void TestConfiguredBeamWidthsKeepLongWord() {
     const Dictionary dict = MakeDictionary();
     for (std::size_t width : {5u, 10u, 20u, 24u}) {
@@ -265,6 +300,7 @@ int main() {
     TestLongInputKeepsIncrementalPath();
     TestLongWordVariantsAcrossReplayWindow();
     TestExplicitBoundaryConstrainsLongWordEdges();
+    TestUnalignedFullSentenceKeepsCompleteRawSpan();
     TestConfiguredBeamWidthsKeepLongWord();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d incremental decoder test(s) failed\n", g_failures);

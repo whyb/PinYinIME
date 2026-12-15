@@ -38,6 +38,7 @@ public:
     HotWordCache() = default;
 
     bool load(const char* path) {
+        clear();
         FILE* f = fopen(path, "rb");
         if (!f) return false;
 
@@ -46,35 +47,68 @@ public:
         fseek(f, 0, SEEK_SET);
         if (size < 4) { fclose(f); return false; }
 
-        m_data.resize(size);
-        if (fread(m_data.data(), 1, size, f) != (size_t)size) {
+        std::vector<uint8_t> bytes(static_cast<size_t>(size));
+        if (fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) {
             fclose(f); return false;
         }
         fclose(f);
+        return loadBytes(bytes.data(), bytes.size());
+    }
+
+    // Strictly parse a complete in-memory image. Any truncation, malformed
+    // length, or trailing garbage rejects the entire cache instead of silently
+    // serving a partially decoded old file.
+    bool loadBytes(const void* data, size_t size) {
+        clear();
+        if (!data || size < 4) return false;
+        m_data.assign(static_cast<const uint8_t*>(data),
+                      static_cast<const uint8_t*>(data) + size);
 
         const uint8_t* p = m_data.data();
-        const uint8_t* end = p + size;
-        m_count = *(const uint32_t*)p;
+        const uint8_t* end = p + m_data.size();
+        uint32_t count = 0;
+        memcpy(&count, p, sizeof(count));
         p += 4;
+        if (count == 0 || count > (m_data.size() - 4) / 8) {
+            clear();
+            return false;
+        }
 
+        m_count = count;
         m_entries.reserve(m_count);
         for (uint32_t i = 0; i < m_count; ++i) {
-            if (p + 2 > end) break;
-            uint16_t pyLen = *(const uint16_t*)p; p += 2;
-            if (p + pyLen + 2 > end) break;
+            if (end - p < 2) { clear(); return false; }
+            uint16_t pyLen = 0;
+            memcpy(&pyLen, p, sizeof(pyLen));
+            p += 2;
+            if (pyLen == 0 || end - p < pyLen + 2) { clear(); return false; }
             std::string py((const char*)p, pyLen); p += pyLen;
 
-            uint16_t wLen = *(const uint16_t*)p; p += 2;
-            if (p + wLen + 4 > end) break;
+            uint16_t wLen = 0;
+            memcpy(&wLen, p, sizeof(wLen));
+            p += 2;
+            if (wLen == 0 || end - p < wLen + 4) { clear(); return false; }
             std::string w((const char*)p, wLen); p += wLen;
 
-            int32_t f = *(const int32_t*)p; p += 4;
+            int32_t f = 0;
+            memcpy(&f, p, sizeof(f));
+            p += 4;
             // Only keep multi-character words (skip single chars — dict covers them)
             if (w.size() > 3) {  // UTF-8: 1 Chinese char = 3 bytes
                 m_entries.push_back({py, w, f});
             }
         }
+        if (p != end || m_entries.empty()) {
+            clear();
+            return false;
+        }
         return true;
+    }
+
+    void clear() {
+        m_data.clear();
+        m_entries.clear();
+        m_count = 0;
     }
 
     bool isLoaded() const { return !m_entries.empty(); }

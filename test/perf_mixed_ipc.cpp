@@ -28,6 +28,7 @@ static std::vector<std::pair<std::string,int>> Query(const std::string& payload,
     memset(hdr->reserved, 0, sizeof(hdr->reserved));
     hdr->reserved[0] = mode; hdr->reserved[1] = mixed ? IPC_QUERY_FLAG_MIXED_CN_EN : 0;
     hdr->reserved[2] = scheme;
+    hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
     MemoryBarrier();
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&hdr->status), IPC_STATUS_QUERY_PENDING);
     SetEvent(query.get());

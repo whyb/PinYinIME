@@ -17,11 +17,12 @@ public:
 
     static CandidateMeta MakeInputCompletion(
         const std::string& text,
-        int frequency,
+        int system_frequency,
         std::size_t raw_length,
         std::size_t syllable_count,
         bool exact_word,
-        bool continuation_match = false);
+        bool continuation_match = false,
+        int user_frequency = 0);
 
     static CandidateMeta MakeComposedCompletion(
         const std::string& text,

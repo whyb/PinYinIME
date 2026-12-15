@@ -13,7 +13,9 @@
 #include <limits>
 
 constexpr uint32_t DICT_BIN_MAGIC       = 0x32424450;
-constexpr uint32_t DICT_BIN_VERSION     = 2;
+constexpr uint32_t DICT_BIN_VERSION_V2  = 2;
+constexpr uint32_t DICT_BIN_VERSION_V3  = 3;
+constexpr uint32_t DICT_BIN_VERSION     = DICT_BIN_VERSION_V3;
 constexpr uint32_t DICT_BIN_HEADER_SIZE = 64;
 
 #pragma pack(push, 1)
@@ -57,8 +59,13 @@ public:
         }
         size_t mapSize = mbi.RegionSize;
 
-        // Validate total_file_size against actual mapping
-        if (m_header->total_file_size > mapSize) {
+        // Validate total_file_size and exact format version against the mapping.
+        if (m_header->total_file_size < DICT_BIN_HEADER_SIZE ||
+            m_header->total_file_size > mapSize) {
+            m_base = nullptr; m_header = nullptr; return false;
+        }
+        if (m_header->version != DICT_BIN_VERSION_V2 &&
+            m_header->version != DICT_BIN_VERSION_V3) {
             m_base = nullptr; m_header = nullptr; return false;
         }
 
@@ -69,9 +76,12 @@ public:
             return offset < mapSize && size <= mapSize - offset;
         };
 
-        if (m_version >= 3) {
+        if (m_version == DICT_BIN_VERSION_V3) {
             // v3: sorted array format — validate all sections
             m_keyCount   = m_header->root_base;
+            if (m_keyCount > (mapSize - DICT_BIN_HEADER_SIZE) / 12) {
+                m_base = nullptr; m_header = nullptr; return false;
+            }
             uint32_t kiSize = m_keyCount * sizeof(uint32_t);   // keyOffsets[]
             uint32_t ksSize = m_keyCount * sizeof(uint32_t);   // keyStarts[]
             uint32_t kcSize = m_keyCount * sizeof(uint32_t);   // keyCounts[]
@@ -147,18 +157,23 @@ public:
 
     const DictFileEntry* find(const std::string& key, uint32_t& outCount) const {
         if (!isReady() || key.empty()) { outCount = 0; return nullptr; }
-        if (m_version >= 3) {
+        if (m_version == DICT_BIN_VERSION_V3) {
             // Binary search on sorted keys
             uint32_t lo = 0, hi = m_keyCount;
             while (lo < hi) {
                 uint32_t mid = lo + (hi - lo) / 2;
-                if (m_keyPoolSize > 0 && m_keyOffsets[mid] >= m_keyPoolSize) { outCount = 0; return nullptr; }
+                if (m_keyOffsets[mid] >= m_keyPoolSize) { outCount = 0; return nullptr; }
                 const char* k = m_keyPool + m_keyOffsets[mid];
+                if (strnlen(k, m_keyPoolSize - m_keyOffsets[mid]) ==
+                    m_keyPoolSize - m_keyOffsets[mid]) { outCount = 0; return nullptr; }
                 int cmp = key.compare(k);
                 if (cmp == 0) {
-                    outCount = m_keyCounts[mid];
+                    const uint64_t start = m_keyStarts[mid];
+                    const uint64_t count = m_keyCounts[mid];
+                    if (start + count > m_header->entry_count) { outCount = 0; return nullptr; }
+                    outCount = static_cast<uint32_t>(count);
                     if (outCount == 0) return nullptr;
-                    return &m_entry_index[m_keyStarts[mid]];
+                    return &m_entry_index[start];
                 } else if (cmp < 0) {
                     hi = mid;
                 } else {
@@ -183,12 +198,15 @@ public:
     void prefixSearch(const std::string& prefix, std::unordered_map<std::string, int>& out,
                       int maxPerKey = 3, int maxDepth = 0) const {
         if (!isReady() || prefix.empty()) return;
-        if (m_version >= 3) {
+        if (m_version == DICT_BIN_VERSION_V3) {
             // Find first key >= prefix, iterate while key starts with prefix
             uint32_t lo = 0, hi = m_keyCount;
             while (lo < hi) {
                 uint32_t mid = lo + (hi - lo) / 2;
+                if (m_keyOffsets[mid] >= m_keyPoolSize) return;
                 const char* k = m_keyPool + m_keyOffsets[mid];
+                if (strnlen(k, m_keyPoolSize - m_keyOffsets[mid]) ==
+                    m_keyPoolSize - m_keyOffsets[mid]) return;
                 if (prefix.compare(0, prefix.size(), k, prefix.size()) <= 0) {
                     hi = mid;
                 } else {
@@ -196,12 +214,17 @@ public:
                 }
             }
             for (uint32_t i = lo; i < m_keyCount; ++i) {
+                if (m_keyOffsets[i] >= m_keyPoolSize) return;
                 const char* k = m_keyPool + m_keyOffsets[i];
+                if (strnlen(k, m_keyPoolSize - m_keyOffsets[i]) ==
+                    m_keyPoolSize - m_keyOffsets[i]) return;
                 if (strncmp(k, prefix.c_str(), prefix.size()) != 0) break;
-                uint32_t cnt = m_keyCounts[i];
-                uint32_t take = cnt < (uint32_t)maxPerKey ? cnt : (uint32_t)maxPerKey;
+                const uint64_t start = m_keyStarts[i];
+                const uint64_t cnt = m_keyCounts[i];
+                if (start + cnt > m_header->entry_count) return;
+                uint32_t take = cnt < (uint32_t)maxPerKey ? (uint32_t)cnt : (uint32_t)maxPerKey;
                 for (uint32_t j = 0; j < take; ++j) {
-                    const auto& e = m_entry_index[m_keyStarts[i] + j];
+                    const auto& e = m_entry_index[start + j];
                     const char* w = getWord(e.word_offset);
                     if (!w) continue;
                     std::string ws(w);
@@ -250,7 +273,9 @@ public:
 
     const char* getWord(uint32_t offset) const {
         if (!isReady() || offset >= m_header->string_pool_size) return nullptr;
-        return m_string_pool + offset;
+        const char* word = m_string_pool + offset;
+        const size_t available = m_header->string_pool_size - offset;
+        return strnlen(word, available) < available ? word : nullptr;
     }
 
     // ── Combined query: exact find + prefix search ──────────────────

@@ -592,18 +592,9 @@ inline void SignalServiceStopEvent() {
     }
 }
 
-// Mirrors the uninstaller service shutdown: ask PinyinIME.exe to run the
-// normal maintenance stop, then signal the stop event directly as a fallback.
-inline void StopServiceBestEffort(const std::wstring& installDirectory) {
-    const std::wstring dir = NormalizeDir(installDirectory);
-    const std::wstring pinyinExe = pinyin_paths::JoinPath(dir, L"PinyinIME.exe");
-    if (FileExists(pinyinExe)) {
-        RunHiddenAndWait(pinyinExe, L"--maintenance-stop-service --install-dir \"" +
-            dir + L"\"", dir, 12000);
-    }
-    SignalServiceStopEvent();
-    Sleep(800);
-}
+// Defined after the process/path helpers below so it can verify that the
+// dictionary service actually exited and terminate only our own service image.
+inline bool StopServiceBestEffort(const std::wstring& installDirectory);
 
 inline bool StartHiddenProcess(const std::wstring& executable,
                                const std::wstring& arguments,
@@ -1015,6 +1006,56 @@ inline bool IsDictionaryServiceRunning() {
     return false;
 }
 
+// Mirror the uninstaller shutdown path, but confirm the service is gone. If the
+// old build lacks a working stop event or runs as SYSTEM, terminate only the
+// PinyinIMEDictService.exe image that lives under this install directory.
+inline bool StopServiceBestEffort(const std::wstring& installDirectory) {
+    const std::wstring dir = NormalizeDir(installDirectory);
+    if (dir.empty()) return !IsDictionaryServiceRunning();
+    EnableDebugPrivilegeBestEffort();
+    const std::wstring pinyinExe = pinyin_paths::JoinPath(dir, L"PinyinIME.exe");
+    if (FileExists(pinyinExe)) {
+        RunHiddenAndWait(pinyinExe,
+            L"--maintenance-stop-service --install-dir \"" + dir + L"\"",
+            dir, 12000);
+    }
+    SignalServiceStopEvent();
+    auto waitStopped = [](DWORD timeoutMs) {
+        const ULONGLONG start = GetTickCount64();
+        while (GetTickCount64() - start < timeoutMs) {
+            if (!IsDictionaryServiceRunning()) return true;
+            Sleep(200);
+        }
+        return !IsDictionaryServiceRunning();
+    };
+    if (waitStopped(8000)) return true;
+
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry = {};
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                if (_wcsicmp(entry.szExeFile, L"PinyinIMEDictService.exe") != 0) {
+                    continue;
+                }
+                const std::wstring imagePath = ExecutablePathForProcess(entry.th32ProcessID);
+                if (!IsPathSameOrWithinDirectory(imagePath, dir)) continue;
+                HANDLE process = OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    FALSE, entry.th32ProcessID);
+                if (!process) continue;
+                TerminateProcess(process, 0);
+                WaitForSingleObject(process, 3000);
+                CloseHandle(process);
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+    }
+    SignalServiceStopEvent();
+    return waitStopped(5000);
+}
+
 // Terminates only this product's own executables. Dictionary-service processes
 // are first shut down through the same maintenance-stop path used by the
 // uninstaller; remaining own executables are terminated directly. Any non-product
@@ -1388,17 +1429,28 @@ inline bool StageFileForReboot(const std::wstring& source,
     const std::wstring pending = pinyin_paths::JoinPath(pendingRoot, relativePath);
     EnsureDirectory(pending.substr(0, pending.find_last_of(L"\\/")));
     SetFileAttributesW(pending.c_str(), FILE_ATTRIBUTE_NORMAL);
-    if (!CopyFileW(source.c_str(), pending.c_str(), FALSE)) return false;
+    // Replacing an already-registered pending source must be atomic: a failed
+    // reinstall must never truncate the file that reboot will move.
+    const std::wstring tempPending = pending + L".tmp-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(GetTickCount64());
+    DeleteFileW(tempPending.c_str());
+    if (!CopyFileW(source.c_str(), tempPending.c_str(), FALSE)) return false;
 
     install_state::PendingFile fingerprint;
     std::wstring fingerprintError;
-    if (!install_state::ComputeFileFingerprint(pending, &fingerprint, &fingerprintError)) {
-        DeleteFileW(pending.c_str());
+    if (!install_state::ComputeFileFingerprint(tempPending, &fingerprint, &fingerprintError)) {
+        DeleteFileW(tempPending.c_str());
         return false;
     }
     fingerprint.relative_path = pinyin_paths::Utf8FromWide(relativePath);
     if (fingerprint.relative_path.empty()) {
-        DeleteFileW(pending.c_str());
+        DeleteFileW(tempPending.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tempPending.c_str(), pending.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tempPending.c_str());
         return false;
     }
     if (!renameAlreadyRegistered &&

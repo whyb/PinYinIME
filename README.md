@@ -93,8 +93,8 @@ cmake --build build --config Release
 - `build/Release/uninstaller.exe` — 正式卸载程序
 - `build/Release/installer.exe` — 单文件安装器（内部已附加 DLL/EXE/cn_dicts/卸载器等全部 payload）
 
-`dict.bin` / `dict_hotwords.bin` 不再由普通构建生成，而是由安装器在首次安装或升级时编译到运行时数据目录。
-词库编译会保留 1–16 个汉字的词条，并写入带编译策略版本的标记；沿用旧的 3 字截断词库会在服务启动时自动重建。
+`dict.bin` / `dict_hotwords.bin` 不再由普通构建生成，而是由安装器在首次安装或升级时编译到 `%ProgramData%\PinyinIME\dicts\<generation>\` 这样的不可变 generation 目录。
+词库编译会保留 1–16 个汉字的词条，并在 `%ProgramData%\PinyinIME\.dict-manifest` 写入带文件大小/FNV 指纹的提交清单；服务只读当前 generation，覆盖升级不会在旧文件上混写，也不会因词库被映射而无法替换。沿用旧策略的词库会在服务启动时自动重建。
 
 生成带完整 payload 的安装包：
 

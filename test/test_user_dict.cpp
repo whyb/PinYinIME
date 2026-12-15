@@ -243,6 +243,39 @@ int main(int argc, char** argv) {
         return Fail("partial commit did not preserve pending suffix");
     }
 
+    PinyinEngine doublePartial;
+    doublePartial.session().setInputMode(InputMode::DoublePinyin,
+                                         DoublePinyinScheme::Natural);
+    doublePartial.session().replaceRawInputForTest("nijt", 4);
+    doublePartial.m_lookupKey = "nijintian";
+    CandidateMeta selectedDouble;
+    selectedDouble.text = "你";
+    selectedDouble.type = CandidateType::Prefix;
+    selectedDouble.consumed_raw = {0, 2, true};
+    selectedDouble.consumed_syllable = {0, 1, true};
+    selectedDouble.score.path_score = 20.0;
+    selectedDouble.score.total_score = 20.0;
+    selectedDouble.score.token_count = 1;
+    selectedDouble.stable_id = MakeStableCandidateId(
+        selectedDouble.type, selectedDouble.text, selectedDouble.consumed_raw,
+        selectedDouble.consumed_syllable);
+    doublePartial.m_candidates = {selectedDouble};
+    const auto doublePlan = doublePartial.prepareCandidateCommit(0);
+    if (!doublePlan || !doublePlan->partial || doublePlan->learning_key != "ni") {
+        return Fail("double-pinyin partial commit did not isolate consumed syllable key");
+    }
+    if (!doublePartial.applyCandidateCommit(*doublePlan)) {
+        return Fail("double-pinyin partial candidate commit failed");
+    }
+    auto doubleLearned = doublePartial.m_userDict.find("ni");
+    if (doubleLearned == doublePartial.m_userDict.end() ||
+        doubleLearned->second.empty() || doubleLearned->second[0].first != "你") {
+        return Fail("double-pinyin partial commit did not learn canonical prefix");
+    }
+    if (doublePartial.m_userDict.find("nijintian") != doublePartial.m_userDict.end()) {
+        return Fail("double-pinyin partial commit polluted the full lookup key");
+    }
+
     DeleteFileA(dictPath.c_str());
     DeleteFileA((dataDir + "\\user.dict.lock").c_str());
     RemoveDirectoryA(dataDir.c_str());
