@@ -1429,14 +1429,6 @@ inline std::wstring BuildForceEndFailureNotice(
     return notice;
 }
 
-inline std::wstring BuildExplorerForceEndFailureNotice(
-        const ProcessTerminationResult& result) {
-    if (result.failed == 0) return {};
-    return L"部分 explorer.exe 进程未能强制结束（" +
-           std::to_wstring(result.failed) +
-           L" 个）。正在重新检查当前占用。\n\n";
-}
-
 inline bool OpenRestartManagerSession(const std::vector<std::wstring>& files,
                                       DWORD* session) {
     *session = 0;
@@ -1576,11 +1568,6 @@ public:
                 { 1004, L"继续安装，重启后生效" },
                 { 1001, L"关闭程序并重试" }
             };
-            TASKDIALOG_BUTTON installExplorerButtons[] = {
-                { 1004, L"继续安装，重启后生效" },
-                { 1001, L"关闭程序并重试" },
-                { 1002, L"强制结束资源管理器" }
-            };
             TASKDIALOG_BUTTON uninstallButtons[] = {
                 { 1001, L"重试" },
                 { 1003, L"忽略" },
@@ -1609,13 +1596,17 @@ public:
                 content +=
                     L"\n继续安装，重启后生效：不会强制关闭正在运行的程序；"
                     L"相关组件将在重启 Windows 后完成更新。\n"
-                    L"关闭程序并重试：由 Restart Manager 温和关闭上述程序，"
-                    L"安装完成后会自动重新打开它们。\n";
+                    L"关闭程序并重试：";
                 if (explorerPresent) {
                     content +=
-                        L"强制结束资源管理器：仅强制终止 explorer.exe，"
-                        L"安装替换完成后会按原用户重新启动它；"
+                        L"立即强制结束 explorer.exe，并温和关闭其他程序；"
+                        L"explorer.exe 会在安装替换完成后"
+                        L"按原用户重新启动，"
                         L"未保存的数据可能丢失。\n";
+                } else {
+                    content +=
+                        L"由 Restart Manager 温和关闭上述程序，"
+                        L"安装完成后会自动重新打开它们。\n";
                 }
                 content += L"取消：退出安装，不更改系统。";
             }
@@ -1623,12 +1614,10 @@ public:
                 std::wstring(L"极简拼音输入法") + actionName + L"程序";
             const TASKDIALOG_BUTTON* buttons = uninstallMode
                 ? uninstallButtons
-                : (explorerPresent ? installExplorerButtons : installButtons);
+                : installButtons;
             const UINT buttonCount = uninstallMode
                 ? static_cast<UINT>(ARRAYSIZE(uninstallButtons))
-                : static_cast<UINT>(explorerPresent
-                      ? ARRAYSIZE(installExplorerButtons)
-                      : ARRAYSIZE(installButtons));
+                : static_cast<UINT>(ARRAYSIZE(installButtons));
             TASKDIALOGCONFIG config = {};
             config.cbSize = sizeof(config);
             config.hwndParent = owner;
@@ -1661,6 +1650,56 @@ public:
                 return Resolution::RebootCleanup;
             }
             if (selected == 1001) {
+                if (!uninstallMode && explorerPresent) {
+                    // "关闭程序并重试" is the only close action in install
+                    // mode. When explorer.exe is in the close list, capture its
+                    // live path and original user, force-close only explorer,
+                    // and let Restart Manager gently close any other apps.
+                    std::vector<RM_PROCESS_INFO> explorerProcesses;
+                    std::vector<ExplorerRestartTarget> capturedTargets;
+                    std::wstring captureError;
+                    if (!CaptureExplorerRestartTargets(relevant,
+                            &explorerProcesses, &capturedTargets,
+                            &captureError)) {
+                        CloseRestartManagerSession(session);
+                        forceFailureNotice = captureError + L"\n\n";
+                        Sleep(200);
+                        continue;
+                    }
+
+                    CloseRestartManagerSession(session);
+                    const ProcessTerminationResult termination =
+                        ForceTerminateOccupiedProcesses(explorerProcesses);
+                    for (auto& target : capturedTargets) {
+                        if (QueryProcessIdentity(target.sourceProcessId,
+                                target.sourceStartTime) ==
+                            ProcessIdentityState::Gone) {
+                            RememberExplorerRestartTarget(std::move(target));
+                        }
+                    }
+
+                    const bool hasNonExplorer = std::any_of(
+                        relevant.begin(), relevant.end(),
+                        [](const RM_PROCESS_INFO& process) {
+                            return !IsExplorerProcessInfo(process);
+                        });
+                    if (hasNonExplorer) {
+                        DWORD remainingSession = 0;
+                        if (OpenRestartManagerSession(registeredFiles_,
+                                &remainingSession)) {
+                            if (RmShutdown(remainingSession, 0, nullptr) ==
+                                ERROR_SUCCESS) {
+                                restartSessions_.push_back(remainingSession);
+                                remainingSession = 0;
+                            }
+                            CloseRestartManagerSession(remainingSession);
+                        }
+                    }
+                    forceFailureNotice = BuildForceEndFailureNotice(termination);
+                    Sleep(termination.terminated > 0 ? 1000 : 200);
+                    continue;
+                }
+
                 bool shutdownSucceeded = false;
                 if (!uninstallMode) {
                     // Keep the session that actually shut down the applications:
@@ -1677,50 +1716,16 @@ public:
                 continue;
             }
 
-            if (selected == 1002) {
-                if (uninstallMode) {
-                    // Capture explorer before the uninstall-time force kill so
-                    // it can be restored with the same executable path and
-                    // original user after file deletion completes.
-                    std::vector<RM_PROCESS_INFO> explorerProcesses;
-                    std::vector<ExplorerRestartTarget> capturedTargets;
-                    std::wstring captureError;
-                    if (!CaptureExplorerRestartTargets(relevant,
-                            &explorerProcesses, &capturedTargets,
-                            &captureError)) {
-                        CloseRestartManagerSession(session);
-                        forceFailureNotice = captureError + L"\n\n";
-                        Sleep(200);
-                        continue;
-                    }
-
-                    CloseRestartManagerSession(session);
-                    const ProcessTerminationResult termination =
-                        ForceTerminateOccupiedProcesses(relevant);
-                    for (auto& target : capturedTargets) {
-                        if (QueryProcessIdentity(target.sourceProcessId,
-                                target.sourceStartTime) ==
-                            ProcessIdentityState::Gone) {
-                            RememberExplorerRestartTarget(std::move(target));
-                        }
-                    }
-                    forceFailureNotice = BuildForceEndFailureNotice(termination);
-                    // Do not report a failure from the old snapshot. The next
-                    // loop opens a fresh session and reports only locks that
-                    // still exist.
-                    Sleep(termination.terminated > 0 ? 500 : 200);
-                    continue;
-                }
-
-                // Capture explorer's live executable path and primary token
-                // before terminating it. The token preserves the original
-                // user (and integrity level), while the live path avoids any
-                // assumption that Windows is installed on C:.
+            if (selected == 1002 && uninstallMode) {
+                // Capture explorer before the uninstall-time force kill so it
+                // can be restored with the same executable path and original
+                // user after file deletion completes.
                 std::vector<RM_PROCESS_INFO> explorerProcesses;
                 std::vector<ExplorerRestartTarget> capturedTargets;
                 std::wstring captureError;
-                if (!CaptureExplorerRestartTargets(relevant, &explorerProcesses,
-                        &capturedTargets, &captureError)) {
+                if (!CaptureExplorerRestartTargets(relevant,
+                        &explorerProcesses, &capturedTargets,
+                        &captureError)) {
                     CloseRestartManagerSession(session);
                     forceFailureNotice = captureError + L"\n\n";
                     Sleep(200);
@@ -1729,15 +1734,18 @@ public:
 
                 CloseRestartManagerSession(session);
                 const ProcessTerminationResult termination =
-                    ForceTerminateOccupiedProcesses(explorerProcesses);
+                    ForceTerminateOccupiedProcesses(relevant);
                 for (auto& target : capturedTargets) {
                     if (QueryProcessIdentity(target.sourceProcessId,
-                            target.sourceStartTime) == ProcessIdentityState::Gone) {
+                            target.sourceStartTime) ==
+                        ProcessIdentityState::Gone) {
                         RememberExplorerRestartTarget(std::move(target));
                     }
                 }
-                forceFailureNotice =
-                    BuildExplorerForceEndFailureNotice(termination);
+                forceFailureNotice = BuildForceEndFailureNotice(termination);
+                // Do not report a failure from the old snapshot. The next
+                // loop opens a fresh session and reports only locks that
+                // still exist.
                 Sleep(termination.terminated > 0 ? 500 : 200);
                 continue;
             }

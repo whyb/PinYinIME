@@ -106,7 +106,7 @@ cmake --build build --config Release --target package_installer
 
 技术选型：安装器采用自研原生 Win32 bootstrapper，而不是 Inno Setup、WiX 或 NSIS。原因是项目需要精确产出 `installer.exe` / `uninstaller.exe`、复用现有 C++ 注册代码、保持单 EXE 自包含、自定义现代页面，并直接控制 Restart Manager 与 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`；同时该方案只依赖 Windows SDK/CMake，天然适合 GitHub Actions。
 
-覆盖安装检测到文件被占用时，默认提供“继续安装，重启后生效”，不会主动强制结束进程；“关闭程序并重试”使用 Restart Manager 温和关闭并重新打开应用。若占用者包含 `explorer.exe`，还会提供“强制结束资源管理器”：安装器会在终止前捕获其实际可执行路径和原用户进程令牌，完成文件替换后再以同一用户重新启动 `explorer.exe`，且不假定系统盘为 `C:`。延迟安装会把 EXE/DLL/服务等核心组件作为一组暂存，将状态记录到 `%ProgramData%\PinyinIME\install-state.ini`，重启后由 SYSTEM 词库服务校验文件指纹、重建词库并清除待重启状态。
+覆盖安装检测到文件被占用时，默认提供“继续安装，重启后生效”，不会主动强制结束进程；“关闭程序并重试”在占用列表不包含 `explorer.exe` 时使用 Restart Manager 温和关闭并重新打开应用。只要关闭列表中包含 `explorer.exe`，点击“关闭程序并重试”就会自动按强制结束资源管理器处理：安装器会在终止前捕获其实际可执行路径和原用户进程令牌，强制结束其中的 `explorer.exe`（其他程序仍由 Restart Manager 温和关闭），完成文件替换后再以同一用户重新启动 `explorer.exe`，且不假定系统盘为 `C:`。延迟安装会把 EXE/DLL/服务等核心组件作为一组暂存，将状态记录到 `%ProgramData%\PinyinIME\install-state.ini`，重启后由 SYSTEM 词库服务校验文件指纹、重建词库并清除待重启状态。
 
 所有产物均静态链接 CRT (`/MT`)，无需安装任何运行时。
 

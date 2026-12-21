@@ -149,17 +149,16 @@ try {
 
     $source = [IO.File]::ReadAllText((Join-Path $repo 'installer\installer_common.h'), [Text.Encoding]::UTF8)
     $start = $source.IndexOf('TASKDIALOG_BUTTON installButtons[]')
-    $explorerStart = $source.IndexOf('TASKDIALOG_BUTTON installExplorerButtons[]')
     $end = $source.IndexOf('TASKDIALOG_BUTTON uninstallButtons[]')
-    $installButtons = $source.Substring($start, $explorerStart - $start)
-    $explorerButtons = $source.Substring($explorerStart, $end - $explorerStart)
+    $installButtons = $source.Substring($start, $end - $start)
     Assert-Test ($installButtons.Contains('继续安装，重启后生效')) 'Installer occupancy dialog has deferred install action'
     Assert-Test ($installButtons.Contains('关闭程序并重试')) 'Installer occupancy dialog has graceful close and retry action'
-    Assert-Test (-not $installButtons.Contains('强制结束')) 'Default installer occupancy dialog has no force-end action'
-    Assert-Test ($explorerButtons.Contains('强制结束资源管理器')) 'Explorer occupancy dialog has force-restart action'
+    Assert-Test (-not $source.Contains('installExplorerButtons')) 'Installer occupancy dialog does not add a force-explorer button'
+    Assert-Test (-not $source.Contains('强制结束资源管理器')) 'Force-explorer action is merged into close-and-retry'
     Assert-Test (-not $installButtons.Contains('忽略')) 'Installer occupancy dialog does not expose ignore'
     Assert-Test ($source.Contains('config.nDefaultButton = uninstallMode ? 1001 : 1004')) 'Deferred install is the default occupancy action'
-    Assert-Test ($source.Contains('安装替换完成后会按原用户重新启动它')) 'Explorer force-restart prompt describes user-preserving restart'
+    Assert-Test ($source.Contains('立即强制结束 explorer.exe，并温和关闭其他程序') -and $source.Contains('按原用户重新启动')) 'Explorer force-restart prompt describes user-preserving restart'
+    Assert-Test ($source.Contains('if (!uninstallMode && explorerPresent)')) 'Close-and-retry dispatches explorer-containing lists to the force-restart path'
     Assert-Test ($source.Contains('CaptureExplorerRestartTargets') -and $source.Contains('DuplicateTokenEx')) 'Installer captures explorer user identity before termination'
     Assert-Test ($source.Contains('CreateProcessAsUserW') -and $source.Contains('CreateProcessWithTokenW')) 'Installer relaunches explorer using captured identity'
     Assert-Test ($source.Contains('GetWindowsDirectoryW') -and -not ($source -match '(?i)C:\\Windows\\explorer\.exe')) 'Explorer path is resolved without assuming C:'
