@@ -343,7 +343,7 @@ public:
         bool vModeCandidate);
     void showCandidateWindow();
     void hideCandidateWindow();
-    void requestCompositionUpdate(ITfContext* pContext);
+    void requestCompositionUpdate(ITfContext* pContext, bool allowStart = false);
     void appendInputCharacter(char ch, bool preserveCase, ITfContext* pContext);
     bool requestPartialCommit(const CommitPlan& plan);
     bool performPartialCommit(

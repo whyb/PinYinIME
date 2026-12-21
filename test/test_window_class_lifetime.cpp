@@ -39,6 +39,23 @@ int wmain() {
     if (firstWindow) {
         SendMessageW(firstWindow, WM_NULL, 0, 0);
         Expect(IsWindow(firstWindow) != FALSE, "candidate WndProc remains callable");
+
+        const int screenX = GetSystemMetrics(SM_CXSCREEN) / 2;
+        const int screenY = GetSystemMetrics(SM_CYSCREEN) / 2;
+        const RECT validCaret = {screenX, screenY, screenX, screenY + 20};
+        Expect(!window.recordTsfCaretRect(RECT{0, 0, 0, 0}, false),
+               "hidden GetTextExt rectangle must not become an anchor");
+        Expect(window.recordTsfCaretRect(validCaret, false),
+               "valid visible caret rectangle must be recorded");
+        POINT resolved{};
+        Expect(window.tryGetCaretPosition(&resolved) &&
+                   resolved.x == screenX && resolved.y == screenY + 20,
+               "candidate position must use the recorded TSF caret anchor");
+        Expect(!window.recordTsfCaretRect(RECT{0, 0, 0, 0}, false),
+               "invalid GetTextExt update must be rejected");
+        Expect(window.tryGetCaretPosition(&resolved) &&
+                   resolved.x == screenX && resolved.y == screenY + 20,
+               "invalid update must preserve the last valid candidate anchor");
     }
 
     window.destroy();

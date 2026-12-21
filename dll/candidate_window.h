@@ -8,7 +8,9 @@
 #include <gdiplus.h>
 #include <oleacc.h>
 #include <UIAutomationClient.h>
+#include <cmath>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -21,6 +23,7 @@
 #include "../shared/ime_ipc.h"
 #include "pinyin_engine.h"
 #include "window_class_utils.h"
+#include "candidate_position.h"
 
 extern HINSTANCE g_hDllInst;
 extern PinyinEngine* g_pSharedEngine;  // 指向 CPinyinTextService::m_engine
@@ -57,20 +60,18 @@ public:
     POINT m_anchor = {0, 0};
     POINT m_frameOrigin = {0, 0};
     RECT m_workArea = {};
+    bool m_anchorValid = false;
     float m_dpiScale = 1.0f;
     PinyinEngine* m_pEngine = nullptr;
     PinyinSettings* m_pSettings = nullptr;
     PinyinSettings m_resolvedSettings;
     CandidateRenderOptions m_renderOptions;
     CandidateRenderLayout m_renderLayout;
-    // TSF 标准: 在 edit session 内通过 ITfContextView::GetTextExt 拿到准确坐标,
-    // 缓存后供 getCaretPosition 优先使用 (解决 Firefox 等不使用 Win32 caret 的应用)
-    POINT m_tsfCaretPos = {0, 0};
-    bool m_hasTsfCaretPos = false;
-    // 预组合光标: 在 startComposition 插入文本前捕获的原始光标位置,
-    // 此时应用程序的原生选区仍然有效, GetTextExt 返回的坐标通常更可靠
-    POINT m_preCompCaretPos = {0, 0};
-    bool m_hasPreCompCaretPos = false;
+    // TSF 光标锚点。组合中的最后一个有效位置和组合前位置分开保存；
+    // GetTextExt 暂时返回 TS_E_NOLAYOUT / {0,0,0,0} 时保留旧值，绝不
+    // 用整个窗口底部或主屏左下角冒充光标位置。
+    candidate_position::AnchorCache m_tsfAnchors;
+    HWND m_viewHwnd = nullptr;
 
     COLORREF getBgColor()     { return m_resolvedSettings.bgColor; }
     COLORREF getBorderColor() { return m_resolvedSettings.borderColor; }
@@ -80,6 +81,25 @@ public:
 
     PinyinEngine* activeEngine() const {
         return m_pEngine ? m_pEngine : g_pSharedEngine;
+    }
+
+    void setViewWindow(HWND hwnd) {
+        m_viewHwnd = (hwnd && IsWindow(hwnd)) ? hwnd : nullptr;
+    }
+
+    void clearCaretAnchors() {
+        m_tsfAnchors.Clear();
+        m_viewHwnd = nullptr;
+        m_anchorValid = false;
+    }
+
+    bool recordTsfCaretRect(const RECT& rc, bool preComposition) {
+        if (!candidate_position::IsUsableTextExtRect(rc)) return false;
+        const POINT pt = candidate_position::AnchorPointFromRect(rc);
+        if (!candidate_position::IsPointOnDisplay(pt)) return false;
+        return preComposition
+            ? m_tsfAnchors.RecordPreCompositionRect(rc)
+            : m_tsfAnchors.RecordCompositionRect(rc);
     }
 
     ~CandidateWindow() { destroy(); }
@@ -159,6 +179,9 @@ public:
         m_gearHovered = false;
         m_hoverIndex = -1;
         m_surfacePadding = 0;
+        m_tsfAnchors.Clear();
+        m_viewHwnd = nullptr;
+        m_anchorValid = false;
     }
 
     bool ensureSurface(int width, int height) {
@@ -192,158 +215,151 @@ public:
         return true;
     }
 
-    POINT getCaretPosition() {
-        POINT pt = {0, 0};
-        bool found = false;
-
-        // ── 先查询 Win32 GUI 线程信息 (用于交叉验证 TSF 坐标) ──
-        POINT guiCaretPt = {0, 0};
-        bool hasGuiCaret = false;
-        POINT guiFocusPt = {0, 0};
-        bool hasGuiFocus = false;
-        {
-            GUITHREADINFO gti = {};
-            gti.cbSize = sizeof(gti);
-            if (GetGUIThreadInfo(GetCurrentThreadId(), &gti)) {
-                // Win32 光标 (System Caret) — 系统管理, 在所有原生 Win32 应用中可靠
-                if (gti.hwndCaret && (gti.rcCaret.right > 0 || gti.rcCaret.bottom > 0)) {
-                    POINT caretPt = {gti.rcCaret.left, gti.rcCaret.bottom};
-                    if (ClientToScreen(gti.hwndCaret, &caretPt)) {
-                        guiCaretPt = caretPt;
-                        hasGuiCaret = true;
-                    }
-                }
-                // 焦点窗口矩形 — 较粗粒度的后备
-                if (gti.hwndFocus) {
-                    RECT rc;
-                    if (GetWindowRect(gti.hwndFocus, &rc)) {
-                        guiFocusPt.x = rc.left + 4;
-                        guiFocusPt.y = rc.bottom + 4;
-                        hasGuiFocus = true;
-                    }
-                }
-            }
+    bool tryGetUiaCaretPosition(POINT* out) {
+        if (!out) return false;
+        IUIAutomation* pUIA = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr,
+                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pUIA))) || !pUIA) {
+            return false;
         }
 
-        // 辅助: 判断两个屏幕坐标是否 "接近" (60px 阈值内认为一致)
-        auto isCloseEnough = [](POINT a, POINT b) -> bool {
-            return abs(a.x - b.x) < 60 && abs(a.y - b.y) < 60;
-        };
+        bool found = false;
+        POINT caretPt{};
+        IUIAutomationElement* pFocused = nullptr;
+        if (SUCCEEDED(pUIA->GetFocusedElement(&pFocused)) && pFocused) {
+            IUIAutomationTextPattern2* pText2 = nullptr;
+            if (SUCCEEDED(pFocused->GetCurrentPatternAs(
+                    UIA_TextPattern2Id, IID_PPV_ARGS(&pText2))) && pText2) {
+                BOOL isActive = FALSE;
+                IUIAutomationTextRange* pCaret = nullptr;
+                if (SUCCEEDED(pText2->GetCaretRange(&isActive, &pCaret)) &&
+                    pCaret) {
+                    if (isActive) {
+                        SAFEARRAY* pRectArray = nullptr;
+                        if (SUCCEEDED(pCaret->GetBoundingRectangles(&pRectArray)) &&
+                            pRectArray) {
+                            double* pData = nullptr;
+                            if (SUCCEEDED(SafeArrayAccessData(
+                                    pRectArray, reinterpret_cast<void**>(&pData)))) {
+                                LONG lb = 0;
+                                LONG ub = -1;
+                                if (SUCCEEDED(SafeArrayGetLBound(pRectArray, 1, &lb)) &&
+                                    SUCCEEDED(SafeArrayGetUBound(pRectArray, 1, &ub)) &&
+                                    ub >= lb + 3) {
+                                    const double left = pData[0];
+                                    const double top = pData[1];
+                                    const double width = pData[2];
+                                    const double height = pData[3];
+                                    const double right = left + width;
+                                    const double bottom = top + height;
+                                    const double kMin =
+                                        static_cast<double>(std::numeric_limits<LONG>::min());
+                                    const double kMax =
+                                        static_cast<double>(std::numeric_limits<LONG>::max());
+                                    if (std::isfinite(left) && std::isfinite(top) &&
+                                        std::isfinite(width) && std::isfinite(height) &&
+                                        width >= 0.0 && height > 0.0 &&
+                                        left >= kMin && left <= kMax &&
+                                        top >= kMin && top <= kMax &&
+                                        right >= kMin && right <= kMax &&
+                                        bottom >= kMin && bottom <= kMax) {
+                                        const RECT rc{
+                                            static_cast<LONG>(left),
+                                            static_cast<LONG>(top),
+                                            static_cast<LONG>(right),
+                                            static_cast<LONG>(bottom)};
+                                        const POINT candidate =
+                                            candidate_position::AnchorPointFromRect(rc);
+                                        if (candidate_position::IsUsableTextExtRect(rc) &&
+                                            candidate_position::IsPointOnDisplay(candidate)) {
+                                            caretPt = candidate;
+                                            found = true;
+                                        }
+                                    }
+                                }
+                                SafeArrayUnaccessData(pRectArray);
+                            }
+                            SafeArrayDestroy(pRectArray);
+                        }
+                    }
+                    pCaret->Release();
+                }
+                pText2->Release();
+            }
+            pFocused->Release();
+        }
+        pUIA->Release();
+        if (found) *out = caretPt;
+        return found;
+    }
 
-        // 辅助: 判断 TSF 坐标是否看起来合理 (在屏幕范围内, 非零)
-        auto isValidTsfPos = [](POINT p) -> bool {
-            if (p.x == 0 && p.y == 0) return false;
-            // 排除明显出界的坐标 (屏幕坐标不应为负值过大, 这里简单检查)
-            if (p.x < -10000 || p.y < -10000) return false;
-            if (p.x > 50000 || p.y > 50000) return false;
+    bool tryGetCaretPosition(POINT* out) {
+        if (!out) return false;
+
+        // TSF GetTextExt is the authoritative source. Prefer the latest
+        // composition anchor; if the latest measurement is unavailable, the
+        // pre-composition anchor is a safer fallback than a window rectangle.
+        POINT pt{};
+        if (m_tsfAnchors.TryComposition(&pt) &&
+            candidate_position::IsPointOnDisplay(pt)) {
+            *out = pt;
+            return true;
+        }
+        if (m_tsfAnchors.TryPreComposition(&pt) &&
+            candidate_position::IsPointOnDisplay(pt)) {
+            *out = pt;
+            return true;
+        }
+
+        const HWND expectedView =
+            (m_viewHwnd && IsWindow(m_viewHwnd)) ? m_viewHwnd : nullptr;
+        auto belongsToView = [expectedView](HWND hwnd) -> bool {
+            if (!hwnd || !IsWindow(hwnd)) return false;
+            if (!expectedView) return true;
+            if (hwnd == expectedView) return true;
+            HWND caretRoot = GetAncestor(hwnd, GA_ROOT);
+            HWND viewRoot = GetAncestor(expectedView, GA_ROOT);
+            return caretRoot && viewRoot && caretRoot == viewRoot;
+        };
+        auto tryGuiThread = [&](DWORD threadId, POINT* guiOut) -> bool {
+            GUITHREADINFO gti{};
+            gti.cbSize = sizeof(gti);
+            if (!GetGUIThreadInfo(threadId, &gti)) return false;
+            if (!gti.hwndCaret || !IsWindow(gti.hwndCaret) ||
+                !IsWindowVisible(gti.hwndCaret) ||
+                !belongsToView(gti.hwndCaret) ||
+                !candidate_position::IsUsableCaretRect(gti.rcCaret)) {
+                return false;
+            }
+            POINT caretPt{gti.rcCaret.left, gti.rcCaret.bottom};
+            if (!ClientToScreen(gti.hwndCaret, &caretPt) ||
+                !candidate_position::IsPointOnDisplay(caretPt)) {
+                return false;
+            }
+            *guiOut = caretPt;
             return true;
         };
 
-        // ── 方法 0: 预组合 TSF 光标 (在组合文本插入前捕获, 最接近应用原生光标) ──
-        if (m_hasPreCompCaretPos && isValidTsfPos(m_preCompCaretPos)) {
-            // 交叉验证: 如果 Win32 光标存在且与 TSF 坐标不一致, 优先信任 Win32 光标
-            // (Firefox 等应用对 TSF GetTextExt 实现不完整, 但可能暴露了正确的 Win32 caret)
-            if (hasGuiCaret && !isCloseEnough(m_preCompCaretPos, guiCaretPt)) {
-                pt = guiCaretPt;
-            } else {
-                pt = m_preCompCaretPos;
-            }
-            found = true;
+        // Win32 caret is only a lower-priority fallback. Never use it to
+        // overrule a fresh TSF measurement or a maximized focus window edge.
+        if (tryGuiThread(GetCurrentThreadId(), &pt)) {
+            *out = pt;
+            return true;
         }
-
-        // ── 方法 1: TSF GetTextExt 组合时缓存 (带交叉验证) ──
-        if (!found && m_hasTsfCaretPos && isValidTsfPos(m_tsfCaretPos)) {
-            if (hasGuiCaret && !isCloseEnough(m_tsfCaretPos, guiCaretPt)) {
-                // TSF 坐标与系统光标不一致: 优先信任系统光标
-                // 典型场景: Firefox 地址栏 / Chrome 等应用 GetTextExt 返回偏移坐标
-                pt = guiCaretPt;
-            } else {
-                pt = m_tsfCaretPos;
-            }
-            found = true;
-        }
-
-        // ── 方法 2: Win32 系统光标 (GetGUIThreadInfo) ──
-        if (!found && hasGuiCaret) {
-            pt = guiCaretPt;
-            found = true;
-        }
-
-        // ── 方法 3: 焦点窗口矩形 ──
-        if (!found && hasGuiFocus) {
-            pt = guiFocusPt;
-            found = true;
-        }
-
-        // ── 方法 4: UI Automation (现代应用: Chrome/Edge/VSCode/UWP 等) ──
-        if (!found) {
-            IUIAutomation* pUIA = nullptr;
-            HRESULT hr = CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
-                IID_PPV_ARGS(&pUIA));
-            if (SUCCEEDED(hr) && pUIA) {
-                IUIAutomationElement* pFocused = nullptr;
-                hr = pUIA->GetFocusedElement(&pFocused);
-                if (SUCCEEDED(hr) && pFocused) {
-                    IUIAutomationTextPattern2* pText2 = nullptr;
-                    hr = pFocused->GetCurrentPatternAs(UIA_TextPattern2Id, IID_PPV_ARGS(&pText2));
-                    if (SUCCEEDED(hr) && pText2) {
-                        BOOL isActive = FALSE;
-                        IUIAutomationTextRange* pCaret = nullptr;
-                        if (SUCCEEDED(pText2->GetCaretRange(&isActive, &pCaret)) && pCaret) {
-                            SAFEARRAY* pRectArray = nullptr;
-                            if (SUCCEEDED(pCaret->GetBoundingRectangles(&pRectArray)) && pRectArray) {
-                                double* pData = nullptr;
-                                if (SUCCEEDED(SafeArrayAccessData(pRectArray, (void**)&pData))) {
-                                    long ub; SafeArrayGetUBound(pRectArray, 1, &ub);
-                                    if (ub >= 3) {
-                                        pt.x = (LONG)pData[0];
-                                        pt.y = (LONG)(pData[1] + pData[3]);
-                                        found = true;
-                                    }
-                                    SafeArrayUnaccessData(pRectArray);
-                                }
-                                SafeArrayDestroy(pRectArray);
-                            }
-                            pCaret->Release();
-                        }
-                        pText2->Release();
-                    }
-                    if (!found) {
-                        RECT rc = {};
-                        if (SUCCEEDED(pFocused->get_CurrentBoundingRectangle(&rc)) &&
-                            (rc.right > rc.left || rc.bottom > rc.top)) {
-                            pt.x = rc.left;
-                            pt.y = rc.bottom + 4;
-                            found = true;
-                        }
-                    }
-                    pFocused->Release();
-                }
-                pUIA->Release();
+        if (HWND foreground = GetForegroundWindow()) {
+            const DWORD foregroundThread =
+                GetWindowThreadProcessId(foreground, nullptr);
+            if (foregroundThread && foregroundThread != GetCurrentThreadId() &&
+                tryGuiThread(foregroundThread, &pt)) {
+                *out = pt;
+                return true;
             }
         }
 
-        // ── 方法 5: 前台窗口 ──
-        if (!found) {
-            HWND hForeground = GetForegroundWindow();
-            if (hForeground) {
-                RECT fgRect;
-                if (GetWindowRect(hForeground, &fgRect)) {
-                    pt.x = fgRect.left + 40;
-                    pt.y = fgRect.bottom - 60;
-                    found = true;
-                }
-            }
-        }
-
-        // ── 方法 6: 屏幕保底 ──
-        if (!found) {
-            RECT screen;
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &screen, 0);
-            pt.x = screen.left + 200;
-            pt.y = screen.bottom - 120;
-        }
-        return pt;
+        // UI Automation caret range for modern text controls. The focused
+        // element's whole bounding rectangle is deliberately not used: for a
+        // maximized window its bottom edge is the screen's bottom-left corner.
+        return tryGetUiaCaretPosition(out);
     }
 
     // Degraded typing must not repaint the stale candidate page (that would
@@ -353,7 +369,10 @@ public:
         if (!m_hwnd || !m_visible || m_surfaceWidth <= 0 || m_surfaceHeight <= 0) {
             return;
         }
-        updateMonitorBounds(getCaretPosition());
+        POINT caretPt{};
+        if (!tryGetCaretPosition(&caretPt) || !updateMonitorBounds(caretPt)) {
+            return;
+        }
         const int caretGap = std::max(1, DpiHelper::Scale(5, m_renderOptions.dpi));
         POINT frameOrigin{m_anchor.x, m_anchor.y + caretGap};
         if (frameOrigin.x + m_renderLayout.width > m_workArea.right) {
@@ -367,10 +386,8 @@ public:
         m_frameOrigin = frameOrigin;
         POINT destination{frameOrigin.x - m_surfacePadding,
                           frameOrigin.y - m_surfacePadding};
-        SetWindowPos(m_hwnd, HWND_TOPMOST,
-                     destination.x, destination.y,
-                     m_surfaceWidth, m_surfaceHeight,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(m_hwnd, nullptr, destination.x, destination.y, 0, 0,
+                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
     }
 
     CandidateRenderOptions makeRenderOptions(
@@ -396,13 +413,17 @@ public:
         return options;
     }
 
-    void updateMonitorBounds(POINT pt) {
+    bool updateMonitorBounds(POINT pt) {
+        if (!candidate_position::IsPointOnDisplay(pt)) return false;
+        HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+        if (!monitor) return false;
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(monitor, &info)) return false;
         m_anchor = pt;
         m_dpiScale = DpiHelper::GetDpiForPoint(pt) / 96.0f;
-        HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO info{sizeof(info)};
-        if (GetMonitorInfoW(monitor, &info)) m_workArea = info.rcWork;
-        else SystemParametersInfoW(SPI_GETWORKAREA, 0, &m_workArea, 0);
+        m_workArea = info.rcWork;
+        m_anchorValid = true;
+        return true;
     }
 
     bool updateLayeredWindow(bool reposition) {
@@ -477,9 +498,6 @@ public:
         ReleaseDC(nullptr, screen);
         if (!updated) return false;
 
-        SetWindowPos(m_hwnd, HWND_TOPMOST,
-                     destination.x, destination.y, surfaceW, surfaceH,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
         return true;
     }
 
@@ -497,7 +515,9 @@ public:
 
     void reflow() {
         if (!m_hwnd || !m_visible) return;
-        updateMonitorBounds(getCaretPosition());
+        POINT caretPt{};
+        if (tryGetCaretPosition(&caretPt) && !updateMonitorBounds(caretPt)) return;
+        if (!m_anchorValid || !candidate_position::IsPointOnDisplay(m_anchor)) return;
         PinyinEngine* engine = activeEngine();
         m_renderOptions = makeRenderOptions(
             engine ? engine->getPageCandidates() : std::vector<CandidateMeta>{});
@@ -513,7 +533,15 @@ public:
         m_selectedIndex = 0;
         m_gearHovered = false;
         m_hoverIndex = -1;
-        updateMonitorBounds(getCaretPosition());
+        POINT caretPt{};
+        if (tryGetCaretPosition(&caretPt)) {
+            if (!updateMonitorBounds(caretPt)) return;
+        } else if (!m_anchorValid ||
+                   !candidate_position::IsPointOnDisplay(m_anchor)) {
+            // Never display at an invented screen corner. The next edit
+            // session will retry once TSF has a valid caret measurement.
+            return;
+        }
 
         m_renderOptions = makeRenderOptions(candidates);
         m_renderOptions.maxWidth =
@@ -522,7 +550,10 @@ public:
             static_cast<int>((m_workArea.bottom - m_workArea.top) * 0.78f);
 
         if (!updateLayeredWindow(true)) return;
-        m_visible = true;
+        if (!m_visible) {
+            m_visible = true;
+            ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+        }
         NotifyWinEvent(EVENT_OBJECT_IME_SHOW, m_hwnd, OBJID_CLIENT, CHILDID_SELF);
     }
     void hide() {

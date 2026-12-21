@@ -130,6 +130,7 @@ set(DLL_HEADERS
     dll/legacy_evidence.h
     dll/learned_mixed_recall.h
     dll/mixed_pinyin_types.h
+    dll/candidate_position.h
     dll/candidate_window.h
     dll/window_class_utils.h
     dll/dictionary.h
@@ -1506,6 +1507,26 @@ target_link_libraries(test_window_class_lifetime PRIVATE
 )
 
 set_target_properties(test_window_class_lifetime PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Candidate-window coordinate validation and last-known-good anchor regression.
+add_executable(test_candidate_position
+    test/test_candidate_position.cpp
+    dll/candidate_position.h
+)
+
+target_include_directories(test_candidate_position PRIVATE
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_candidate_position PRIVATE user32 kernel32)
+
+set_target_properties(test_candidate_position PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"

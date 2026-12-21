@@ -73,9 +73,20 @@ inline UINT GetDpiForPoint(POINT pt) {
         auto getDpi = reinterpret_cast<GetDpiForMonitorFn>(
             GetProcAddress(shcore, "GetDpiForMonitor"));
         UINT dpiX = 96, dpiY = 96;
-        if (getDpi && SUCCEEDED(getDpi(monitor, 0, &dpiX, &dpiY)) && dpiY) {
-            FreeLibrary(shcore);
-            return dpiY;
+        if (getDpi) {
+            // GetDpiForMonitor is documented as not DPI aware and varies with
+            // the caller's awareness. Query it under per-monitor-v2 so an
+            // injected TSF DLL gets the target monitor's real DPI even when
+            // the host process is DPI-unaware.
+            DPI_AWARENESS_CONTEXT previous =
+                SetThreadDpiAwarenessContextCompat(
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            const HRESULT hr = getDpi(monitor, 0, &dpiX, &dpiY);
+            if (previous) SetThreadDpiAwarenessContextCompat(previous);
+            if (SUCCEEDED(hr) && dpiY) {
+                FreeLibrary(shcore);
+                return dpiY;
+            }
         }
         FreeLibrary(shcore);
     }

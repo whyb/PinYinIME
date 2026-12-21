@@ -49,6 +49,121 @@ static bool translateFullWidthCharacter(DWORD vk, wchar_t* result) {
     return true;
 }
 
+// Build a genuinely collapsed TSF range at the display-cursor offset. The
+// previous implementation collapsed at start and called ShiftEnd(), which
+// produced a non-empty prefix range; GetTextExt then returned that prefix's
+// bounding box instead of the insertion point.
+static ITfRange* createCollapsedCaretRangeAtOffset(
+    ITfRange* baseRange,
+    TfEditCookie ec,
+    LONG cursorOffset) {
+    if (!baseRange || cursorOffset < 0) return nullptr;
+
+    ITfRange* caretRange = nullptr;
+    if (FAILED(baseRange->Clone(&caretRange)) || !caretRange) return nullptr;
+    if (FAILED(caretRange->Collapse(ec, TF_ANCHOR_START))) {
+        caretRange->Release();
+        return nullptr;
+    }
+
+    if (cursorOffset > 0) {
+        LONG shifted = 0;
+        if (FAILED(caretRange->ShiftStart(
+                ec, cursorOffset, &shifted, nullptr)) ||
+            shifted != cursorOffset) {
+            caretRange->Release();
+            return nullptr;
+        }
+    }
+    BOOL isEmpty = FALSE;
+    if (FAILED(caretRange->IsEmpty(ec, &isEmpty)) || !isEmpty) {
+        caretRange->Release();
+        return nullptr;
+    }
+    return caretRange;
+}
+
+static bool captureTsfCaretRect(
+    ITfContext* pContext,
+    TfEditCookie ec,
+    ITfRange* pRange,
+    CandidateWindow& candidateWindow,
+    bool preComposition) {
+    if (!pContext || !pRange) return false;
+
+    ITfContextView* pView = nullptr;
+    if (FAILED(pContext->GetActiveView(&pView)) || !pView) return false;
+
+    HWND viewHwnd = nullptr;
+    if (SUCCEEDED(pView->GetWnd(&viewHwnd))) {
+        candidateWindow.setViewWindow(viewHwnd);
+    }
+
+    RECT rc = {};
+    BOOL clipped = FALSE;
+    const HRESULT hr = pView->GetTextExt(ec, pRange, &rc, &clipped);
+    (void)clipped;  // A non-empty clipped caret rectangle is still usable.
+    pView->Release();
+    if (FAILED(hr)) {
+        OutputDebugStringA(preComposition
+            ? "[PinyinIME] Pre-composition GetTextExt unavailable; keeping last anchor\n"
+            : "[PinyinIME] Composition GetTextExt unavailable; keeping last anchor\n");
+        return false;
+    }
+
+    if (!candidateWindow.recordTsfCaretRect(rc, preComposition)) {
+        OutputDebugStringA("[PinyinIME] Ignored unusable GetTextExt rectangle; keeping last anchor\n");
+        return false;
+    }
+    return true;
+}
+
+static bool captureTsfCaretFromSelection(
+    ITfContext* pContext,
+    TfEditCookie ec,
+    CandidateWindow& candidateWindow) {
+    if (!pContext) return false;
+    TF_SELECTION selection{};
+    ULONG fetched = 0;
+    if (FAILED(pContext->GetSelection(
+            ec, TF_DEFAULT_SELECTION, 1, &selection, &fetched)) ||
+        fetched == 0 || !selection.range) {
+        return false;
+    }
+    BOOL isEmpty = FALSE;
+    const bool captured =
+        SUCCEEDED(selection.range->IsEmpty(ec, &isEmpty)) && isEmpty &&
+        captureTsfCaretRect(
+            pContext, ec, selection.range, candidateWindow, false);
+    selection.range->Release();
+    return captured;
+}
+
+static bool setCollapsedCaretSelection(
+    ITfContext* pContext,
+    TfEditCookie ec,
+    ITfRange* compositionRange,
+    LONG cursorOffset,
+    CandidateWindow* candidateWindow) {
+    if (!pContext) return false;
+    ITfRange* caretRange = createCollapsedCaretRangeAtOffset(
+        compositionRange, ec, cursorOffset);
+    if (!caretRange) return false;
+
+    TF_SELECTION selection{};
+    selection.range = caretRange;
+    selection.style.ase = TF_AE_END;
+    selection.style.fInterimChar = FALSE;
+    const BOOL selected = SUCCEEDED(pContext->SetSelection(ec, 1, &selection));
+    if (selected && candidateWindow) {
+        if (!captureTsfCaretFromSelection(pContext, ec, *candidateWindow)) {
+            captureTsfCaretRect(pContext, ec, caretRange, *candidateWindow, false);
+        }
+    }
+    caretRange->Release();
+    return selected != FALSE;
+}
+
 // ==================== CPinyinTextService 构造 / 析构 ====================
 CPinyinTextService::CPinyinTextService()
     : m_cRef(1), m_pThreadMgr(nullptr), m_clientId(0), m_activateFlags(0),
@@ -2634,8 +2749,8 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
                 cancelComposition();
                 hideCandidateWindow();
             } else {
-                // 缓冲区非空: 组合文本与候选栏通过异步编辑会话立即更新。
-                showCandidateWindow();
+                // 组合文本与候选窗在 edit session 完成坐标更新后统一显示，
+                // 避免先按旧坐标画一帧再跳到新坐标。
                 requestCompositionUpdate(pContext);
             }
             *pfEaten = TRUE;
@@ -2655,7 +2770,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
                 cancelComposition();
                 hideCandidateWindow();
             } else {
-                showCandidateWindow();
                 requestCompositionUpdate(pContext);
             }
             *pfEaten = TRUE;
@@ -2701,7 +2815,6 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     if (vk == VK_OEM_7 && m_engine.hasInput()) {
         m_candidateNavigationActive = false;
         m_engine.insertBoundary();
-        showCandidateWindow();
         requestCompositionUpdate(pContext);
         *pfEaten = TRUE;
         return S_OK;
@@ -2849,23 +2962,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     if (vk == VK_OEM_1 && shouldHandleDoublePinyinSemicolon()) {
         m_candidateNavigationActive = false;
         m_engine.addChar(';');
-        showCandidateWindow();
-
-        if (pContext) {
-            ITfDocumentMgr* pDocMgr = nullptr;
-            if (SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
-                ITfContext* pCtx = nullptr;
-                if (SUCCEEDED(pDocMgr->GetTop(&pCtx)) && pCtx) {
-                    HRESULT hrSession = S_OK;
-                    m_pendingAction = m_bComposing ? ACT_UPDATE : ACT_START;
-                    pCtx->RequestEditSession(m_clientId,
-                            new CPinyinEditSession(this),
-                            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
-                    pCtx->Release();
-                }
-                pDocMgr->Release();
-            }
-        }
+        requestCompositionUpdate(pContext, true);
 
         *pfEaten = TRUE;
         return S_OK;
@@ -2893,24 +2990,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         char c = (char)(vk + 32);
         m_candidateNavigationActive = false;
         m_engine.addChar(c);
-        showCandidateWindow();
-
-        // 开始或扩展 TSF 组合 (内联显示拼音)
-        if (pContext) {
-            ITfDocumentMgr* pDocMgr = nullptr;
-            if (SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
-                ITfContext* pCtx = nullptr;
-                if (SUCCEEDED(pDocMgr->GetTop(&pCtx)) && pCtx) {
-                    HRESULT hrSession = S_OK;
-                    m_pendingAction = m_bComposing ? ACT_UPDATE : ACT_START;
-                    pCtx->RequestEditSession(m_clientId,
-                            new CPinyinEditSession(this),
-                            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
-                    pCtx->Release();
-                }
-                pDocMgr->Release();
-            }
-        }
+        requestCompositionUpdate(pContext, true);
 
         *pfEaten = TRUE;   // 吃掉字母键, 仅通过 TSF composition 显示内联拼音
         return S_OK;
@@ -2955,8 +3035,7 @@ STDMETHODIMP CPinyinTextService::OnSetFocus(BOOL fForeground) {
         if (m_bComposing) {
             cancelComposition();
         }
-        m_candidateWin.m_hasTsfCaretPos = false;
-        m_candidateWin.m_hasPreCompCaretPos = false;
+        m_candidateWin.clearCaretAnchors();
         hideCandidateWindow();
     }
     return S_OK;
@@ -2971,8 +3050,7 @@ STDMETHODIMP CPinyinTextService::OnCompositionTerminated(TfEditCookie, ITfCompos
         m_pComposition->Release();
         m_pComposition = nullptr;
         m_bComposing = false;
-        m_candidateWin.m_hasTsfCaretPos = false;
-        m_candidateWin.m_hasPreCompCaretPos = false;
+        m_candidateWin.clearCaretAnchors();
         m_engine.clear();
         m_candidateNavigationActive = false;
         hideCandidateWindow();
@@ -3145,8 +3223,7 @@ void CPinyinTextService::applyChineseModeTransition(bool chineseMode) {
         }
         m_engine.clear();
         m_pendingStripQuote = false;
-        m_candidateWin.m_hasTsfCaretPos = false;
-        m_candidateWin.m_hasPreCompCaretPos = false;
+        m_candidateWin.clearCaretAnchors();
         hideCandidateWindow();
         return;
     }
@@ -3154,8 +3231,7 @@ void CPinyinTextService::applyChineseModeTransition(bool chineseMode) {
     // 切中文：只进入中文输入状态，不创建/显示候选窗。
     m_engine.clear();
     m_pendingStripQuote = false;
-    m_candidateWin.m_hasTsfCaretPos = false;
-    m_candidateWin.m_hasPreCompCaretPos = false;
+    m_candidateWin.clearCaretAnchors();
     hideCandidateWindow();
 }
 
@@ -3244,30 +3320,18 @@ void CPinyinTextService::startComposition(ITfContext* pContext, TfEditCookie ec)
     if (FAILED(pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &tfSel, &cFetched)) || cFetched == 0) {
         return;
     }
+    m_candidateWin.clearCaretAnchors();
 
     // ── 预组合光标捕获: 在组合文本插入前获取原始光标位置 ──
     // 此时应用程序的原生选区仍然有效, GetTextExt 返回的坐标通常更可靠。
-    // Firefox 等应用在组合开始后 GetTextExt 可能返回偏移或错误的坐标,
-    // 因此在文本替换前先捕获一份"干净"的位置作为高优先级候选。
+    // 这份锚点只作为组合期间最后一次有效测量失败时的后备，不会被当前
+    // 组合测量覆盖。
     {
         ITfRange* pPreCompRange = nullptr;
         if (SUCCEEDED(tfSel.range->Clone(&pPreCompRange)) && pPreCompRange) {
-            pPreCompRange->Collapse(ec, TF_ANCHOR_END);
-            ITfContextView* pView = nullptr;
-            if (SUCCEEDED(pContext->GetActiveView(&pView)) && pView) {
-                RECT rc = {};
-                BOOL fClipped = FALSE;
-                if (SUCCEEDED(pView->GetTextExt(ec, pPreCompRange, &rc, &fClipped))) {
-                    // 验证坐标合理性: 排除全零或明显越界的脏数据
-                    if ((rc.left != 0 || rc.top != 0 || rc.right != 0 || rc.bottom != 0) &&
-                        rc.left > -10000 && rc.top > -10000 &&
-                        rc.left < 50000 && rc.top < 50000) {
-                        m_candidateWin.m_preCompCaretPos.x = rc.left;
-                        m_candidateWin.m_preCompCaretPos.y = rc.bottom;
-                        m_candidateWin.m_hasPreCompCaretPos = true;
-                    }
-                }
-                pView->Release();
+            if (SUCCEEDED(pPreCompRange->Collapse(ec, TF_ANCHOR_END))) {
+                captureTsfCaretRect(
+                    pContext, ec, pPreCompRange, m_candidateWin, true);
             }
             pPreCompRange->Release();
         }
@@ -3289,39 +3353,8 @@ void CPinyinTextService::startComposition(ITfContext* pContext, TfEditCookie ec)
             // 将 TSF 空选区放到 InputSession 的显示光标位置。
             const LONG cursorOffset = static_cast<LONG>(std::min<size_t>(
                 m_engine.displayCursorOffset(), wBuf.size()));
-            ITfRange* pCaretRange = nullptr;
-            if (SUCCEEDED(tfSel.range->Clone(&pCaretRange)) && pCaretRange) {
-                pCaretRange->Collapse(ec, TF_ANCHOR_START);
-                LONG shifted = 0;
-                pCaretRange->ShiftEnd(ec, cursorOffset, &shifted, nullptr);
-                TF_SELECTION caretSel;
-                caretSel.range = pCaretRange;
-                caretSel.style.ase = TF_AE_END;
-                caretSel.style.fInterimChar = FALSE;
-                pContext->SetSelection(ec, 1, &caretSel);
-            }
-
-            // TSF 标准: 用 GetTextExt 获取组合时屏幕坐标,
-            // 供候选窗口定位 (解决 Firefox 等非 Win32 caret 应用的定位问题)
-            // 注意: 此坐标可能不准确, getCaretPosition() 会交叉验证 Win32 光标
-            ITfContextView* pView = nullptr;
-            if (SUCCEEDED(pContext->GetActiveView(&pView)) && pView) {
-                RECT rc = {};
-                BOOL fClipped = FALSE;
-                if (pCaretRange &&
-                    SUCCEEDED(pView->GetTextExt(ec, pCaretRange, &rc, &fClipped))) {
-                    // 验证坐标合理性
-                    if ((rc.left != 0 || rc.top != 0 || rc.right != 0 || rc.bottom != 0) &&
-                        rc.left > -10000 && rc.top > -10000 &&
-                        rc.left < 50000 && rc.top < 50000) {
-                        m_candidateWin.m_tsfCaretPos.x = rc.left;
-                        m_candidateWin.m_tsfCaretPos.y = rc.bottom;
-                        m_candidateWin.m_hasTsfCaretPos = true;
-                    }
-                }
-                pView->Release();
-            }
-            if (pCaretRange) pCaretRange->Release();
+            setCollapsedCaretSelection(
+                pContext, ec, tfSel.range, cursorOffset, &m_candidateWin);
         }
         pCompCtx->Release();
     }
@@ -3338,51 +3371,18 @@ void CPinyinTextService::updateComposition(ITfContext* pContext, TfEditCookie ec
 
     ITfRange* pRange = nullptr;
     if (SUCCEEDED(m_pComposition->GetRange(&pRange)) && pRange) {
-        // Internal cursor movement can invalidate the pre-composition caret
-        // cache. Recompute both anchor sources from the current caret range.
-        m_candidateWin.m_hasTsfCaretPos = false;
-        m_candidateWin.m_hasPreCompCaretPos = false;
+        // Do not clear the last valid anchors before measuring the new caret.
+        // GetTextExt can transiently return TS_E_NOLAYOUT or {0,0,0,0} while
+        // the host relayouts the composition; retaining the previous anchor
+        // prevents the candidate window from jumping to a screen corner.
         std::wstring wBuf = utf8ToWide(m_engine.displayBuffer());
         pRange->SetText(ec, 0, wBuf.c_str(), (LONG)wBuf.size());
 
         // 将 TSF 空选区放到 InputSession 的显示光标位置。
         const LONG cursorOffset = static_cast<LONG>(std::min<size_t>(
             m_engine.displayCursorOffset(), wBuf.size()));
-        ITfRange* pCaretRange = nullptr;
-        if (SUCCEEDED(pRange->Clone(&pCaretRange)) && pCaretRange) {
-            pCaretRange->Collapse(ec, TF_ANCHOR_START);
-            LONG shifted = 0;
-            pCaretRange->ShiftEnd(ec, cursorOffset, &shifted, nullptr);
-            TF_SELECTION tfSel;
-            tfSel.range = pCaretRange;
-            tfSel.style.ase = TF_AE_END;
-            tfSel.style.fInterimChar = FALSE;
-            pContext->SetSelection(ec, 1, &tfSel);
-        }
-
-        // TSF 标准: 用 GetTextExt 获取组合时屏幕坐标, 缓存供候选窗口定位
-        // 注意: 此坐标可能不准确, getCaretPosition() 会交叉验证 Win32 光标
-        ITfContextView* pView = nullptr;
-        if (SUCCEEDED(pContext->GetActiveView(&pView)) && pView) {
-            RECT rc = {};
-            BOOL fClipped = FALSE;
-            if (pCaretRange &&
-                SUCCEEDED(pView->GetTextExt(ec, pCaretRange, &rc, &fClipped))) {
-                // 验证坐标合理性: 排除全零或明显越界的脏数据
-                if ((rc.left != 0 || rc.top != 0 || rc.right != 0 || rc.bottom != 0) &&
-                    rc.left > -10000 && rc.top > -10000 &&
-                    rc.left < 50000 && rc.top < 50000) {
-                    m_candidateWin.m_tsfCaretPos.x = rc.left;
-                    m_candidateWin.m_tsfCaretPos.y = rc.bottom;
-                    m_candidateWin.m_hasTsfCaretPos = true;
-                    m_candidateWin.m_preCompCaretPos = m_candidateWin.m_tsfCaretPos;
-                    m_candidateWin.m_hasPreCompCaretPos = true;
-                }
-            }
-            pView->Release();
-        }
-
-        if (pCaretRange) pCaretRange->Release();
+        setCollapsedCaretSelection(
+            pContext, ec, pRange, cursorOffset, &m_candidateWin);
         pRange->Release();
     }
 }
@@ -3416,7 +3416,6 @@ bool CPinyinTextService::performPartialCommit(
     ITfRange* pRollbackRange = nullptr;
     ITfRange* pSuffixRange = nullptr;
     ITfRange* pCompositionRange = nullptr;
-    ITfRange* pCaretRange = nullptr;
     ITfComposition* pNewComposition = nullptr;
     bool succeeded = false;
     bool oldEnded = false;
@@ -3471,18 +3470,11 @@ bool CPinyinTextService::performPartialCommit(
         m_bComposing = true;
 
         if (SUCCEEDED(m_pComposition->GetRange(&pCompositionRange)) &&
-            pCompositionRange &&
-            SUCCEEDED(pCompositionRange->Clone(&pCaretRange)) && pCaretRange) {
-            pCaretRange->Collapse(ec, TF_ANCHOR_START);
-            LONG shifted = 0;
+            pCompositionRange) {
             const LONG cursor = static_cast<LONG>(std::min<size_t>(
                 plan.remaining_cursor, remaining.size()));
-            pCaretRange->ShiftEnd(ec, cursor, &shifted, nullptr);
-            TF_SELECTION selection;
-            selection.range = pCaretRange;
-            selection.style.ase = TF_AE_END;
-            selection.style.fInterimChar = FALSE;
-            if (FAILED(pContext->SetSelection(ec, 1, &selection))) {
+            if (!setCollapsedCaretSelection(
+                    pContext, ec, pCompositionRange, cursor, nullptr)) {
                 succeeded = false;
             } else {
                 succeeded = m_engine.applyCandidateCommit(plan);
@@ -3526,7 +3518,6 @@ cleanup:
         pOldRange->SetText(
             ec, 0, originalDisplay.c_str(), (LONG)originalDisplay.size());
     }
-    if (pCaretRange) pCaretRange->Release();
     if (pCompositionRange) pCompositionRange->Release();
     if (pNewComposition) pNewComposition->Release();
     if (pSuffixRange) pSuffixRange->Release();
@@ -3534,12 +3525,7 @@ cleanup:
     if (pOldRange) pOldRange->Release();
     pCompCtx->Release();
 
-    if (succeeded) {
-        m_candidateWin.m_hasTsfCaretPos = false;
-        m_candidateWin.m_hasPreCompCaretPos = false;
-    } else {
-        m_internalCompositionTransition = false;
-    }
+    if (!succeeded) m_internalCompositionTransition = false;
     return succeeded;
 }
 
@@ -3599,8 +3585,7 @@ bool CPinyinTextService::commitRawInputBuffer() {
     m_engine.clear();
     m_candidateNavigationActive = false;
     m_pendingStripQuote = false;
-    m_candidateWin.m_hasTsfCaretPos = false;
-    m_candidateWin.m_hasPreCompCaretPos = false;
+    m_candidateWin.clearCaretAnchors();
     hideCandidateWindow();
     return true;
 }
@@ -3609,8 +3594,7 @@ bool CPinyinTextService::commitComposition(const std::wstring& text, bool synchr
     m_pendingCommit = text;
     m_pendingAction = ACT_COMMIT;
     // 清除 TSF 光标位置缓存
-    m_candidateWin.m_hasTsfCaretPos = false;
-    m_candidateWin.m_hasPreCompCaretPos = false;
+    m_candidateWin.clearCaretAnchors();
 
     bool completed = false;
     ITfDocumentMgr* pDocMgr = nullptr;
@@ -3646,8 +3630,7 @@ void CPinyinTextService::cancelComposition() {
     m_pendingCommit = L"";
     m_pendingAction = ACT_CANCEL;
     // 清除 TSF 光标位置缓存
-    m_candidateWin.m_hasTsfCaretPos = false;
-    m_candidateWin.m_hasPreCompCaretPos = false;
+    m_candidateWin.clearCaretAnchors();
 
     ITfDocumentMgr* pDocMgr2 = nullptr;
     if (SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr2)) && pDocMgr2) {
@@ -3699,9 +3682,18 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
         pDocMgr->Release();
     }
 
-    // 处理 COMMIT / CANCEL
-    if (svc->m_pendingAction == CPinyinTextService::ACT_COMMIT ||
-        svc->m_pendingAction == CPinyinTextService::ACT_CANCEL) {
+    const auto requested =
+        static_cast<CPinyinTextService::PendingAction>(m_requestedAction);
+
+    // 只按创建 edit session 时捕获的动作分派。旧版本读取实时
+    // m_pendingAction，导致排队的 UPDATE 在用户提交/取消后还会继续
+    // 落入 START/UPDATE 分支并重新显示候选窗。
+    if (requested == CPinyinTextService::ACT_COMMIT ||
+        requested == CPinyinTextService::ACT_CANCEL) {
+        if (svc->m_pendingAction != requested) {
+            if (pContext) pContext->Release();
+            return S_OK;
+        }
         if (svc->m_bComposing && svc->m_pComposition) {
             ITfRange* pRange = nullptr;
             if (SUCCEEDED(svc->m_pComposition->GetRange(&pRange)) && pRange) {
@@ -3738,11 +3730,22 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
             }
         }
         svc->m_pendingCommit.clear();
+        svc->m_pendingAction = CPinyinTextService::ACT_NONE;
+        if (pContext) pContext->Release();
+        return S_OK;
+    }
+
+    // A newer commit/cancel was queued after this edit session. Let that
+    // action's own session run instead of mutating the composition first.
+    if (svc->m_pendingAction == CPinyinTextService::ACT_COMMIT ||
+        svc->m_pendingAction == CPinyinTextService::ACT_CANCEL) {
+        if (pContext) pContext->Release();
+        return S_OK;
     }
 
     // 处理 PARTIAL_COMMIT 必须保持单个 read-write edit session。
     bool partialCommitHandled = false;
-    if (m_requestedAction == CPinyinTextService::ACT_PARTIAL_COMMIT) {
+    if (requested == CPinyinTextService::ACT_PARTIAL_COMMIT) {
         if (pContext) {
             partialCommitHandled = svc->performPartialCommit(pContext, ec, m_partialPlan);
             if (partialCommitHandled) {
@@ -3753,13 +3756,13 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
     }
 
     // 处理 START / UPDATE composition (使用 edit session 内获取的 context)
-    if (!partialCommitHandled && m_requestedAction == CPinyinTextService::ACT_START) {
+    if (!partialCommitHandled && requested == CPinyinTextService::ACT_START) {
         if (pContext) {
             svc->startComposition(pContext, ec);
             // startComposition 捕获了准确的 TSF 光标位置, 重新定位候选窗口
             svc->showCandidateWindow();
         }
-    } else if (!partialCommitHandled && m_requestedAction == CPinyinTextService::ACT_UPDATE) {
+    } else if (!partialCommitHandled && requested == CPinyinTextService::ACT_UPDATE) {
         if (pContext) {
             svc->updateComposition(pContext, ec);
             // updateComposition 刷新了 TSF 光标位置缓存, 重新定位候选窗口
@@ -3770,9 +3773,9 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
     // 清理 context
     if (pContext) pContext->Release();
 
-    if (svc->m_pendingAction == static_cast<CPinyinTextService::PendingAction>(m_requestedAction)) {
+    if (svc->m_pendingAction == requested) {
         svc->m_pendingAction = CPinyinTextService::ACT_NONE;
-        if (m_requestedAction == CPinyinTextService::ACT_PARTIAL_COMMIT &&
+        if (requested == CPinyinTextService::ACT_PARTIAL_COMMIT &&
             partialCommitHandled) {
             svc->m_pendingPartialCommit = CommitPlan{};
         }
@@ -3861,13 +3864,46 @@ void CPinyinTextService::hideCandidateWindow() {
     }
 }
 
-void CPinyinTextService::requestCompositionUpdate(ITfContext* pContext) {
-    if (!m_bComposing || !pContext) return;
+void CPinyinTextService::requestCompositionUpdate(
+    ITfContext* pContext, bool allowStart) {
+    if (!m_bComposing && !allowStart) return;
+
+    auto showFallback = [this]() {
+        if (m_engine.hasInput()) showCandidateWindow();
+    };
+    if (!pContext || !m_pThreadMgr) {
+        showFallback();
+        return;
+    }
+
+    ITfDocumentMgr* pDocMgr = nullptr;
+    if (FAILED(m_pThreadMgr->GetFocus(&pDocMgr)) || !pDocMgr) {
+        showFallback();
+        return;
+    }
+    ITfContext* pCtx = nullptr;
+    if (FAILED(pDocMgr->GetTop(&pCtx)) || !pCtx) {
+        pDocMgr->Release();
+        showFallback();
+        return;
+    }
+
+    const PendingAction requested = m_bComposing ? ACT_UPDATE : ACT_START;
+    m_pendingAction = requested;
     HRESULT hrSession = S_OK;
-    m_pendingAction = ACT_UPDATE;
-    pContext->RequestEditSession(m_clientId,
+    const HRESULT hrRequest = pCtx->RequestEditSession(
+        m_clientId,
         new CPinyinEditSession(this),
-        TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+        TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+        &hrSession);
+    pCtx->Release();
+    pDocMgr->Release();
+
+    if (FAILED(hrRequest) || FAILED(hrSession)) {
+        if (m_pendingAction == requested) m_pendingAction = ACT_NONE;
+        OutputDebugStringA("[PinyinIME] Composition edit session request failed\n");
+        showFallback();
+    }
 }
 
 void CPinyinTextService::appendInputCharacter(
@@ -3878,22 +3914,7 @@ void CPinyinTextService::appendInputCharacter(
     } else {
         m_engine.addChar(ch);
     }
-    showCandidateWindow();
-
-    if (!pContext) return;
-    ITfDocumentMgr* pDocMgr = nullptr;
-    if (SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
-        ITfContext* pCtx = nullptr;
-        if (SUCCEEDED(pDocMgr->GetTop(&pCtx)) && pCtx) {
-            HRESULT hrSession = S_OK;
-            m_pendingAction = m_bComposing ? ACT_UPDATE : ACT_START;
-            pCtx->RequestEditSession(m_clientId,
-                    new CPinyinEditSession(this),
-                    TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
-            pCtx->Release();
-        }
-        pDocMgr->Release();
-    }
+    requestCompositionUpdate(pContext, true);
 }
 
 bool CPinyinTextService::requestPartialCommit(const CommitPlan& plan) {
@@ -3917,7 +3938,11 @@ bool CPinyinTextService::requestPartialCommit(const CommitPlan& plan) {
         &hrSession);
     pContext->Release();
     pDocMgr->Release();
-    return SUCCEEDED(hrRequest);
+    const bool accepted = SUCCEEDED(hrRequest) && SUCCEEDED(hrSession);
+    if (!accepted && m_pendingAction == ACT_PARTIAL_COMMIT) {
+        m_pendingAction = ACT_NONE;
+    }
+    return accepted;
 }
 
 void CPinyinTextService::handleKeyCommit(int candidateIndex) {
