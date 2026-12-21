@@ -11,6 +11,28 @@ enum class CandidateType : std::uint8_t {
     Fallback,
 };
 
+// Legacy candidates and mixed mode-3 candidates share CandidateMeta but keep
+// an explicit source/kind so mixed matches can never masquerade as legacy exact
+// words during ranking, dedupe or partial-commit checks.
+enum class CandidateSource : std::uint8_t {
+    Legacy = 0,
+    Mixed = 1,
+};
+
+enum class CandidateMatchKind : std::uint8_t {
+    Legacy = 0,
+    MixedDictionaryWord = 1,
+    MixedComposedSentence = 2,
+    MixedPrefix = 3,
+};
+
+enum class CandidateSearchStatus : std::uint8_t {
+    Complete = 0,
+    Partial = 1,
+    Deferred = 2,
+    Unavailable = 3,
+};
+
 struct CandidateSpan {
     std::size_t begin = 0;
     std::size_t end = 0;
@@ -42,8 +64,25 @@ struct CandidateMeta {
     CandidateSpan consumed_syllable;
     CandidateScoreDetail score;
     std::uint64_t stable_id = 0;
+    // Canonical pronunciation and true syllable boundaries for mixed candidates.
+    // Legacy candidates leave these empty and keep their existing behavior.
+    std::string canonical_key;
+    std::string canonical_syllables;
+    CandidateSource source = CandidateSource::Legacy;
+    CandidateMatchKind match_kind = CandidateMatchKind::Legacy;
+    CandidateSearchStatus search_status = CandidateSearchStatus::Complete;
+    std::uint32_t search_flags = 0;
+    // Preserves the Service matcher's already-ranked order across the IPC
+    // boundary without widening the wire format. UINT32_MAX means the entry
+    // was produced locally (for example by M4 learned-word recall).
+    std::uint32_t mixed_source_rank = 0xFFFFFFFFu;
+    // True for the bounded explicit-user-learning priority tier assembled from
+    // mixed candidates with a matching user-dictionary frequency.
+    bool mixed_user_priority = false;
+    int initial_count = 0;
     // Smart emoji/others candidates are deterministic extras and must not be
-    // persisted as learned words for the original pinyin key.
+    // persisted through the legacy learning path. Mixed candidates use the
+    // canonical_key path instead and keep suppress_learning false.
     bool suppress_learning = false;
 };
 

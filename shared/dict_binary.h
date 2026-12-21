@@ -27,6 +27,16 @@ inline std::size_t DictUtf8CharacterCount(const std::string& text) {
     return count;
 }
 
+inline std::size_t DictUtf8CharacterCount(const char* text) {
+    std::size_t count = 0;
+    if (!text) return count;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text);
+         *p; ++p) {
+        if ((*p & 0xC0u) != 0x80u) ++count;
+    }
+    return count;
+}
+
 inline bool DictPrefixCompletionLess(
     const std::pair<std::string, int>& left,
     const std::pair<std::string, int>& right) {
@@ -36,6 +46,175 @@ inline bool DictPrefixCompletionLess(
     if (left.second != right.second) return left.second > right.second;
     return left.first < right.first;
 }
+
+enum class DictPrefixRankOrder : std::uint8_t {
+    CharacterCountThenFrequency = 0,
+    FrequencyThenText = 1,
+};
+
+namespace pinyin_dict_detail {
+
+struct PrefixCandidateView {
+    const char* word = nullptr;
+    std::size_t char_count = 0;
+    int frequency = 0;
+};
+
+inline bool PrefixCandidateBetter(const PrefixCandidateView& left,
+                                  const PrefixCandidateView& right,
+                                  DictPrefixRankOrder order) {
+    if (order == DictPrefixRankOrder::FrequencyThenText) {
+        if (left.frequency != right.frequency) {
+            return left.frequency > right.frequency;
+        }
+        return std::strcmp(left.word, right.word) < 0;
+    }
+    if (left.char_count != right.char_count) {
+        return left.char_count < right.char_count;
+    }
+    if (left.frequency != right.frequency) {
+        return left.frequency > right.frequency;
+    }
+    return std::strcmp(left.word, right.word) < 0;
+}
+
+struct CStringHash {
+    std::size_t operator()(const char* value) const noexcept {
+        std::size_t hash = 1469598103934665603ull;
+        if (!value) return hash;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(value);
+             *p; ++p) {
+            hash ^= static_cast<std::size_t>(*p);
+            hash *= 1099511628211ull;
+        }
+        return hash;
+    }
+};
+
+struct CStringEqual {
+    bool operator()(const char* left, const char* right) const noexcept {
+        if (left == right) return true;
+        if (!left || !right) return false;
+        return std::strcmp(left, right) == 0;
+    }
+};
+
+// Bounded top-K collector for prefix completions. The word pointers must stay
+// valid for the collector's lifetime (they point into the mapped dictionary or
+// another stable candidate pool). Keeping at most K entries avoids
+// materializing and sorting every prefix match: single-letter queries can
+// match tens of thousands of dictionary keys.
+class PrefixTopKCollector {
+public:
+    explicit PrefixTopKCollector(std::size_t maxResults,
+                                 DictPrefixRankOrder order)
+        : m_limit(maxResults), m_order(order) {
+        m_heap.reserve(maxResults + 1);
+        m_index.reserve(maxResults * 2 + 1);
+    }
+
+    void Add(const char* word, int frequency) {
+        if (!word || !word[0] || m_limit == 0) return;
+        const PrefixCandidateView candidate{
+            word, DictUtf8CharacterCount(word), frequency};
+        // When the heap is full, a candidate that cannot beat the worst
+        // retained entry cannot improve an existing retained word either:
+        // any retained duplicate already ranks at least as well as the worst.
+        if (m_heap.size() >= m_limit &&
+            !PrefixCandidateBetter(candidate, m_heap.front(), m_order)) {
+            return;
+        }
+        auto existing = m_index.find(word);
+        if (existing != m_index.end()) {
+            const std::size_t index = existing->second;
+            if (frequency > m_heap[index].frequency) {
+                m_heap[index].frequency = frequency;
+                SiftDown(index);
+            }
+            return;
+        }
+        if (m_heap.size() < m_limit) {
+            const std::size_t index = m_heap.size();
+            m_heap.push_back(candidate);
+            m_index.emplace(word, index);
+            SiftUp(index);
+            return;
+        }
+        m_index.erase(m_heap.front().word);
+        m_heap.front() = candidate;
+        m_index.emplace(word, static_cast<std::size_t>(0));
+        SiftDown(0);
+    }
+
+    std::vector<std::pair<std::string, int>> TakeSorted() {
+        std::vector<std::pair<std::string, int>> out;
+        out.reserve(m_heap.size());
+        for (const PrefixCandidateView& item : m_heap) {
+            out.emplace_back(item.word, item.frequency);
+        }
+        std::sort(out.begin(), out.end(),
+                  [this](const auto& left, const auto& right) {
+                      if (m_order == DictPrefixRankOrder::FrequencyThenText) {
+                          if (left.second != right.second) {
+                              return left.second > right.second;
+                          }
+                          return left.first < right.first;
+                      }
+                      return DictPrefixCompletionLess(left, right);
+                  });
+        return out;
+    }
+
+private:
+    void SwapAt(std::size_t left, std::size_t right) {
+        if (left == right) return;
+        std::swap(m_heap[left], m_heap[right]);
+        m_index[m_heap[left].word] = left;
+        m_index[m_heap[right].word] = right;
+    }
+
+    // The heap root is the lowest-priority retained candidate. A newly added
+    // candidate that is worse than its parent moves up toward the root.
+    void SiftUp(std::size_t index) {
+        while (index > 0) {
+            const std::size_t parent = (index - 1) / 2;
+            if (!PrefixCandidateBetter(m_heap[parent], m_heap[index], m_order)) {
+                break;
+            }
+            SwapAt(parent, index);
+            index = parent;
+        }
+    }
+
+    // An improved or newly inserted better candidate moves away from the root
+    // until every parent is at least as bad as its children.
+    void SiftDown(std::size_t index) {
+        for (;;) {
+            const std::size_t left = index * 2 + 1;
+            if (left >= m_heap.size()) break;
+            const std::size_t right = left + 1;
+            std::size_t worstChild = left;
+            if (right < m_heap.size() &&
+                PrefixCandidateBetter(m_heap[left], m_heap[right], m_order)) {
+                worstChild = right;
+            }
+            if (!PrefixCandidateBetter(m_heap[index], m_heap[worstChild], m_order)) {
+                break;
+            }
+            SwapAt(index, worstChild);
+            index = worstChild;
+        }
+    }
+
+    std::size_t m_limit = 0;
+    DictPrefixRankOrder m_order =
+        DictPrefixRankOrder::CharacterCountThenFrequency;
+    std::vector<PrefixCandidateView> m_heap;
+    std::unordered_map<const char*, std::size_t,
+                       CStringHash, CStringEqual> m_index;
+};
+
+} // namespace pinyin_dict_detail
 
 #pragma pack(push, 1)
 struct DictFileHeader {
@@ -297,6 +476,109 @@ public:
         return strnlen(word, available) < available ? word : nullptr;
     }
 
+    // Bounded prefix completion query returning at most maxResults unique
+    // words ordered like DictPrefixCompletionLess: visible character count
+    // ascending, then frequency descending, then text ascending. Callers that
+    // also need exact matches should request maxResults plus the number of
+    // exact words they will filter out.
+    //
+    // The v3 sorted-array path scans all keys with the prefix and maintains a
+    // small top-K heap instead of materializing every match in an unordered
+    // map and sorting the whole pool. Keeping maxPerKey/maxDepth handling
+    // identical to prefixSearch preserves existing candidate ordering.
+    std::vector<std::pair<std::string, int>> queryPrefixTopK(
+        const std::string& prefix,
+        std::size_t maxPerKey,
+        int maxDepth,
+        std::size_t maxResults,
+        DictPrefixRankOrder order =
+            DictPrefixRankOrder::CharacterCountThenFrequency) const {
+        std::vector<std::pair<std::string, int>> out;
+        if (!isReady() || prefix.empty() || maxPerKey == 0 ||
+            maxResults == 0) {
+            return out;
+        }
+        pinyin_dict_detail::PrefixTopKCollector collector(maxResults, order);
+        if (m_version == DICT_BIN_VERSION_V3) {
+            uint32_t lo = 0, hi = m_keyCount;
+            while (lo < hi) {
+                uint32_t mid = lo + (hi - lo) / 2;
+                if (m_keyOffsets[mid] >= m_keyPoolSize) return out;
+                const char* k = m_keyPool + m_keyOffsets[mid];
+                if (strnlen(k, m_keyPoolSize - m_keyOffsets[mid]) ==
+                    m_keyPoolSize - m_keyOffsets[mid]) {
+                    return out;
+                }
+                if (prefix.compare(0, prefix.size(), k, prefix.size()) <= 0) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            for (uint32_t i = lo; i < m_keyCount; ++i) {
+                if (m_keyOffsets[i] >= m_keyPoolSize) break;
+                const char* k = m_keyPool + m_keyOffsets[i];
+                if (strnlen(k, m_keyPoolSize - m_keyOffsets[i]) ==
+                    m_keyPoolSize - m_keyOffsets[i]) {
+                    break;
+                }
+                if (strncmp(k, prefix.c_str(), prefix.size()) != 0) break;
+                const uint64_t start = m_keyStarts[i];
+                const uint64_t cnt = m_keyCounts[i];
+                if (start + cnt > m_header->entry_count) break;
+                const uint32_t take = cnt < static_cast<uint64_t>(maxPerKey)
+                    ? static_cast<uint32_t>(cnt)
+                    : static_cast<uint32_t>(maxPerKey);
+                for (uint32_t j = 0; j < take; ++j) {
+                    const auto& e = m_entry_index[start + j];
+                    const char* w = getWord(e.word_offset);
+                    if (!w) continue;
+                    collector.Add(w, e.frequency);
+                }
+            }
+            return collector.TakeSorted();
+        }
+        // v2: DAT prefix traversal (same maxDepth semantics as prefixSearch).
+        uint32_t prefixState = m_header->root_base;
+        for (char ch : prefix) {
+            int c = ch - 'a'; if (c < 0 || c >= 26) return out;
+            uint32_t t = m_base_array[prefixState] + (uint32_t)c;
+            if (t >= m_header->state_count || m_check_array[t] != prefixState) {
+                return out;
+            }
+            prefixState = t;
+        }
+        struct WorkItem { uint32_t state; int depth; };
+        std::vector<WorkItem> worklist;
+        worklist.reserve(1024);
+        worklist.push_back({prefixState, 0});
+        while (!worklist.empty()) {
+            WorkItem item = worklist.back();
+            worklist.pop_back();
+            const uint32_t start = m_entry_offsets[2 * item.state];
+            const uint32_t count = m_entry_offsets[2 * item.state + 1];
+            if (count > 0) {
+                const uint32_t take = count < static_cast<uint32_t>(maxPerKey)
+                    ? count : static_cast<uint32_t>(maxPerKey);
+                for (uint32_t i = 0; i < take; ++i) {
+                    const char* w = getWord(m_entry_index[start + i].word_offset);
+                    if (!w) continue;
+                    collector.Add(w, m_entry_index[start + i].frequency);
+                }
+            }
+            if (maxDepth > 0 && item.depth >= maxDepth) continue;
+            const int nd = maxDepth > 0 ? item.depth + 1 : 0;
+            const uint32_t b = m_base_array[item.state];
+            for (int c = 0; c < 26; ++c) {
+                const uint32_t t = b + (uint32_t)c;
+                if (t < m_header->state_count && m_check_array[t] == item.state) {
+                    worklist.push_back({t, nd});
+                }
+            }
+        }
+        return collector.TakeSorted();
+    }
+
     // ── Combined query: exact find + prefix search ──────────────────
     //
     // The canonical dict lookup used by both the production service and
@@ -316,9 +598,6 @@ public:
         if (!isReady() || pinyin.empty()) return out;
 
         std::unordered_map<std::string, int> exactMap;
-        std::unordered_map<std::string, int> prefixMap;
-
-        // 1. Exact match
         uint32_t exactCount = 0;
         const DictFileEntry* exact = find(pinyin, exactCount);
         if (exact && exactCount > 0) {
@@ -330,34 +609,52 @@ public:
             }
         }
 
-        // 2. Prefix search — skip words already in exactMap
-        {
-            int maxDepth = 0;
-            if (pinyin.size() == 1) maxDepth = 6;
-            else if (pinyin.size() == 2) maxDepth = 5;
-            int maxPerKey = (pinyin.size() >= 4) ? 5 : 3;
+        std::vector<std::pair<std::string, int>> exactList;
+        exactList.reserve(exactMap.size());
+        for (const auto& kv : exactMap) exactList.push_back(kv);
+        std::sort(exactList.begin(), exactList.end(),
+                  [](const auto& a, const auto& b) {
+                      if (a.second != b.second) return a.second > b.second;
+                      return a.first < b.first;
+                  });
+
+        const int maxDepth = pinyin.size() == 1 ? 6
+            : (pinyin.size() == 2 ? 5 : 0);
+        const int maxPerKey = pinyin.size() >= 4 ? 5 : 3;
+
+        if (maxResults == 0) {
+            // Preserve the unlimited full-list path for tests/diagnostics.
+            std::unordered_map<std::string, int> prefixMap;
             prefixSearch(pinyin, prefixMap, maxPerKey, maxDepth);
+            for (auto it = prefixMap.begin(); it != prefixMap.end(); ) {
+                if (exactMap.count(it->first)) it = prefixMap.erase(it);
+                else ++it;
+            }
+            out = std::move(exactList);
+            const size_t exactSize = out.size();
+            out.reserve(out.size() + prefixMap.size());
+            for (auto& kv : prefixMap) out.push_back(kv);
+            std::sort(out.begin() + exactSize, out.end(),
+                      DictPrefixCompletionLess);
+            return out;
         }
-        // Remove prefix results that also appear in exact results (exact wins)
-        for (auto it = prefixMap.begin(); it != prefixMap.end(); ) {
-            if (exactMap.count(it->first)) it = prefixMap.erase(it);
-            else ++it;
+
+        if (exactList.size() >= maxResults) {
+            exactList.resize(maxResults);
+            return exactList;
         }
-
-        // 3. Output: exact matches first (by freq), then prefix completions
-        //    ordered by character count and frequency.
-        out.reserve(exactMap.size() + prefixMap.size());
-        for (auto& kv : exactMap) out.push_back(kv);
-        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
-            if (a.second != b.second) return a.second > b.second;
-            return a.first < b.first;
-        });
-
-        size_t exactSize = out.size();
-        for (auto& kv : prefixMap) out.push_back(kv);
-        std::sort(out.begin() + exactSize, out.end(), DictPrefixCompletionLess);
-
-        if (maxResults > 0 && out.size() > maxResults) out.resize(maxResults);
+        out = std::move(exactList);
+        const std::size_t remaining = maxResults - out.size();
+        // Request extra prefix entries because exact-match words are filtered
+        // out below. There are at most exactMap.size() such words.
+        const std::size_t prefixPool = remaining + exactMap.size();
+        auto prefixList = queryPrefixTopK(
+            pinyin, static_cast<std::size_t>(maxPerKey), maxDepth, prefixPool);
+        for (const auto& item : prefixList) {
+            if (out.size() >= maxResults) break;
+            if (exactMap.count(item.first)) continue;
+            out.push_back(item);
+        }
         return out;
     }
 
@@ -581,20 +878,13 @@ public:
             while (prefixEnd > 0 && states[prefixEnd].empty()) --prefixEnd;
 
             const std::string unfinishedTail = key.substr(prefixEnd);
-            std::unordered_map<std::string, int> tailMatches;
-            const int maxPerKey = unfinishedTail.size() <= 2 ? 4 : 8;
-            prefixSearch(unfinishedTail, tailMatches, maxPerKey, 6);
+            const std::size_t maxPerKey =
+                unfinishedTail.size() <= 2 ? 4u : 8u;
+            auto tailCandidates = queryPrefixTopK(
+                unfinishedTail, maxPerKey, 6, 64,
+                DictPrefixRankOrder::FrequencyThenText);
 
-            if (!tailMatches.empty()) {
-                std::vector<std::pair<std::string, int>> tailCandidates(
-                    tailMatches.begin(), tailMatches.end());
-                std::sort(tailCandidates.begin(), tailCandidates.end(),
-                          [](const auto& a, const auto& b) {
-                              if (a.second != b.second) return a.second > b.second;
-                              return a.first < b.first;
-                          });
-                if (tailCandidates.size() > 64) tailCandidates.resize(64);
-
+            if (!tailCandidates.empty()) {
                 pruneBeam(states[prefixEnd]);
                 const size_t baseLimit = (std::min)(states[prefixEnd].size(),
                                                      static_cast<size_t>(12));

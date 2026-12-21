@@ -41,11 +41,13 @@
 // The service uses WaitForMultipleObjects on both Evt_Query and Evt_Stop.
 // Must be Global\ so the EXE (which may run elevated) can signal it.
 #define PinyinIME_SERVICE_STOP_EVENT     L"Global\\PinyinIME_EvtStop"
+#define PinyinIME_SERVICE_STOP_EVENT_FALLBACK L"Local\\PinyinIME_EvtStop"
 
 // ── Dict service readiness event ────────────────────────────────────────
 // The service signals this global event once dict.bin is loaded and the
 // IPC channel is ready. DLLs and EXE poll/wait on it before querying.
 #define PinyinIME_SERVICE_READY_EVENT    L"Global\\PinyinIME_ServiceReady"
+#define PinyinIME_SERVICE_READY_EVENT_FALLBACK L"Local\\PinyinIME_ServiceReady"
 
 // ── IPC channel (DLL ↔ Service) ─────────────────────────────────────────
 // These are defined in shared/ipc_protocol.h for the protocol layer.

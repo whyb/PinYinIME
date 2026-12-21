@@ -26,6 +26,11 @@ struct CommitPlan {
 
 class CompositionController {
 public:
+    // Returns the complete canonical learning key when the candidate carries
+    // validated canonical_key + canonical_syllables metadata; returns empty
+    // for legacy candidates or invalid/incomplete canonical metadata.
+    static std::string CanonicalLearningKey(const CandidateMeta& candidate);
+
     static std::optional<CommitPlan> Prepare(
         const InputSession& session,
         const std::string& lookup_key,

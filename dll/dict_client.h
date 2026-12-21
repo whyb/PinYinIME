@@ -1,37 +1,20 @@
 // dll/dict_client.h — IPC-based dictionary client (drop-in replacement for PinyinDict)
 //
-// This class provides the same `find()` and `prefixSearch()` interface as
-// PinyinDict, but routes all queries through the IPC channel to the background
-// dictionary service. This eliminates in-process dictionary loading entirely.
-//
-// MIGRATION PATH FROM OLD PinyinDict:
-//   旧代码:
-//     PinyinDict m_dict;
-//     m_dict.init();
-//     auto* entries = m_dict.find("nihao");
-//
-//   新代码:
-//     DictClient m_dict;
-//     m_dict.init();              // connects to IPC, waits for service
-//     auto entries = m_dict.find("nihao");  // returns vector<pair<string,int>>
-//
-// IMPORTANT DIFFERENCES:
-//   1. find() returns std::vector<Entry> by value (not pointer to internal state).
-//      This is because the data comes from shared memory that may change between calls.
-//   2. prefixSearch() sends the prefix to the service, which does both exact
-//      lookup AND prefix expansion internally.
-//   3. trySwapBackground() is a no-op — the service handles all dictionary updates.
-//   4. shutdown() disconnects from the IPC channel.
-//
+// This class provides the same `find()` / `prefixSearch()` interface as the
+// old in-process dictionary, but routes both legacy lookup modes and the new
+// structured mixed-pinyin mode through the background dictionary service.
 #pragma once
+
+#include <algorithm>
+#include <cstdint>
 #include <string>
-#include <vector>
 #include <unordered_map>
 #include <utility>
-#include <algorithm>
+#include <vector>
 
 #include "ipc_client.h"
 #include "../shared/ime_ipc.h"
+#include "../shared/mixed_input.h"
 
 class DictClient {
 public:
@@ -42,6 +25,8 @@ public:
         Entry(const std::string& w, int f) : word(w), freq(f) {}
     };
 
+    // Legacy Chinese/English mixed-dictionary switch (still sent through mode
+    // 0 LOOKUP). This is intentionally distinct from mode-3 mixed pinyin.
     struct MixedQuery {
         bool enabled = false;
         uint32_t scheme = IPC_SCHEME_FULL_PINYIN;
@@ -49,61 +34,49 @@ public:
     };
 
     DictClient() = default;
+    explicit DictClient(const IpcEndpoint& endpoint)
+        : m_endpoint(endpoint), m_ipc(endpoint) {}
 
-    // ── Initialize: connect to the dict service ──────────────────────────
-
+    // Activation runs on the host application's UI thread. Never wait for the
+    // dictionary service here; a cold service must not freeze the app.
     void init() {
-        // Activation runs on the host application's UI thread. Never wait for
-        // the dictionary service here; a cold service must not freeze the app.
-        m_ipc.connect();
-
-        if (m_ipc.isConnected()) {
+        // Do not attach a channel before the Service publishes readiness; this
+        // matches the reconnect rule and closes the startup race window.
+        if (IpcClient::isServiceReady(m_endpoint) && m_ipc.connect()) {
             OutputDebugStringA("[DictClient] Connected to dict service\n");
+            ++m_dataEpoch;
         } else {
             OutputDebugStringA("[DictClient] Service not ready; continuing without blocking\n");
         }
-        if (m_ipc.isConnected()) ++m_dataEpoch;
+        m_observedIdentityKnown = false;
         m_lastConnectAttempt = GetTickCount64();
     }
-
-    // ── Shutdown ────────────────────────────────────────────────────────
 
     void shutdown() {
         m_ipc.disconnect();
         ++m_dataEpoch;
         m_lastConnectAttempt = 0;
+        m_observedIdentityKnown = false;
     }
-
-    // ── trySwapBackground: no-op in IPC mode ────────────────────────────
-    //
-    // In the old architecture, this checked whether the background loading
-    // thread had finished and swapped dictionaries. In IPC mode, the service
-    // handles all updates — this is a compatibility no-op.
 
     void trySwapBackground() {
-        // No-op: service manages dictionary lifecycle
+        // No-op in IPC mode: the Service owns dictionary lifecycle.
     }
 
-    // ── Exact key lookup ────────────────────────────────────────────────
-    //
-    // Queries the service for the exact pinyin key.
-    // Returns entries sorted by frequency (descending).
-    // Returns empty vector if key not found, service unreachable, or timeout.
-
+    // Legacy exact + prefix lookup (modes 0/1/2 unchanged).
     std::vector<Entry> find(const std::string& key) {
         return find(key, MixedQuery{});
     }
 
     std::vector<Entry> find(const std::string& key, const MixedQuery& mixed) {
         std::vector<Entry> result;
-
         if (key.empty()) return result;
         ensureConnected();
         if (!m_ipc.isConnected()) return result;
 
         auto candidates = m_ipc.query(key, IPC_QUERY_MODE_LOOKUP, mixed.enabled,
                                       mixed.scheme, mixed.rawSchemeKey);
-        if (!m_ipc.lastQuerySucceeded()) ++m_dataEpoch;
+        NoteLegacyQueryOutcome();
         result.reserve(candidates.size());
         for (auto& c : candidates) {
             result.emplace_back(std::move(c.first), c.second);
@@ -118,7 +91,7 @@ public:
         if (!m_ipc.isConnected()) return result;
 
         auto candidates = m_ipc.query(key, IPC_QUERY_MODE_EXACT);
-        if (!m_ipc.lastQuerySucceeded()) ++m_dataEpoch;
+        NoteLegacyQueryOutcome();
         result.reserve(candidates.size());
         for (auto& c : candidates) {
             result.emplace_back(std::move(c.first), c.second);
@@ -126,11 +99,7 @@ public:
         return result;
     }
 
-    // ── Generic sentence composition ────────────────────────────────────
-    //
-    // Sends the complete canonical pinyin string to the service, which
-    // performs dictionary-driven lattice/beam composition. The returned
-    // text may span multiple dictionary tokens.
+    // Generic sentence composition (mode 1).
     std::vector<Entry> compose(const std::string& key) {
         std::vector<Entry> result;
         if (key.empty()) return result;
@@ -138,7 +107,7 @@ public:
         if (!m_ipc.isConnected()) return result;
 
         auto candidates = m_ipc.compose(key);
-        if (!m_ipc.lastQuerySucceeded()) ++m_dataEpoch;
+        NoteLegacyQueryOutcome();
         result.reserve(candidates.size());
         for (auto& c : candidates) {
             result.emplace_back(std::move(c.first), c.second);
@@ -146,25 +115,19 @@ public:
         return result;
     }
 
-    // ── Prefix search ───────────────────────────────────────────────────
-    //
-    // Sends the prefix to the service. The service does both exact lookup
-    // and prefix expansion, returning combined results.
-    //
-    // maxPerKey, maxDepth: hints for the service (prefix expansion params).
-    //   These were used by the local trie traversal. In IPC mode, the service
-    //   applies its own prefix expansion logic.
-
+    // Prefix search (mode 0). Kept for compatibility with older callers.
     void prefixSearch(const std::string& prefix,
                       std::unordered_map<std::string, int>& out,
                       int maxPerKey = 3,
                       int maxDepth = 0) {
+        (void)maxPerKey;
+        (void)maxDepth;
         if (prefix.empty()) return;
         ensureConnected();
         if (!m_ipc.isConnected()) return;
 
         auto candidates = m_ipc.query(prefix);
-        if (!m_ipc.lastQuerySucceeded()) ++m_dataEpoch;
+        NoteLegacyQueryOutcome();
         for (auto& c : candidates) {
             auto it = out.find(c.first);
             if (it == out.end() || c.second > it->second) {
@@ -173,16 +136,117 @@ public:
         }
     }
 
-    // ── Check if connected ──────────────────────────────────────────────
+    // Mode-3 mixed-pinyin query. This method never sends mode 3 to a Service
+    // whose capability has not been observed, and never mutates the legacy
+    // query success/data epoch on a mixed timeout or malformed reply.
+    MixedPinyinReply queryMixedPinyin(const std::string& encoded,
+                                      uint32_t flags = 0) {
+        MixedPinyinReply reply;
+        m_lastMixedQuerySucceeded = false;
+
+        MixedInput parsed;
+        std::string parseError;
+        if (!ParseMixedInput(encoded, &parsed, &parseError)) {
+            reply.transport = MixedQueryTransport::InvalidInput;
+            reply.status = MixedSearchStatus::InvalidInput;
+            reply.error_code = IPC_ERROR_INVALID_MIXED_REQUEST;
+            return reply;
+        }
+        if ((flags & ~IPC_MIXED_REQUEST_FLAG_SUPPLEMENT) != 0 ||
+            parsed.raw.size() > IPC_MAX_MIXED_RAW_LEN ||
+            parsed.encoded.size() + 1 > IPC_MIXED_REQUEST_DATA_SIZE) {
+            reply.transport = MixedQueryTransport::LocalDeferred;
+            reply.status = MixedSearchStatus::Deferred;
+            reply.flags = IPC_MIXED_REPLY_DEFERRED;
+            reply.error_code = IPC_ERROR_NONE;
+            return reply;
+        }
+
+        ensureConnected();
+        if (!m_ipc.isConnected()) {
+            reply.transport = MixedQueryTransport::Disconnected;
+            reply.error_code = IPC_ERROR_DICT_NOT_READY;
+            return reply;
+        }
+        if (!m_ipc.serviceMetadataKnown()) {
+            reply.transport = MixedQueryTransport::NotProbed;
+            reply.status = MixedSearchStatus::Unsupported;
+            reply.error_code = IPC_ERROR_MIXED_UNAVAILABLE;
+            return reply;
+        }
+        if (!m_ipc.mixedQuerySupported()) {
+            reply.transport = MixedQueryTransport::Unsupported;
+            reply.status = MixedSearchStatus::Unsupported;
+            reply.error_code = IPC_ERROR_MIXED_UNAVAILABLE;
+            reply.capability = m_ipc.serviceCapability();
+            reply.generation_fingerprint = m_ipc.serviceGenerationFingerprint();
+            reply.mixed_index_version = m_ipc.mixedIndexVersion();
+            return reply;
+        }
+
+        reply = m_ipc.queryMixed(parsed.encoded, flags);
+        if (reply.ipc_sent) ++m_mixedRequestsSent;
+        // A mixed response may be the first place a seamless Service generation
+        // switch is observed. Updating dataEpoch here is correct; timeout and
+        // transport failure do not increment it.
+        ObserveServiceIdentity();
+        reply.capability = m_ipc.serviceCapability();
+        reply.generation_fingerprint = m_ipc.serviceGenerationFingerprint();
+        reply.mixed_index_version = m_ipc.mixedIndexVersion();
+        if (reply.transport == MixedQueryTransport::Ok) {
+            ++m_mixedResponsesOk;
+            m_lastMixedQuerySucceeded = reply.HasUsableSearch();
+        }
+        return reply;
+    }
 
     bool isReady() const {
         return m_ipc.isConnected();
     }
 
     bool lastQuerySucceeded() const { return m_ipc.lastQuerySucceeded(); }
+    bool lastQueryBlockedByPending() const {
+        return m_ipc.lastQueryBusy() && !m_ipc.lastQuerySucceeded();
+    }
     std::uint64_t dataEpoch() const { return m_dataEpoch; }
 
+    bool serviceMetadataKnown() const { return m_ipc.serviceMetadataKnown(); }
+    uint32_t serviceCapability() const { return m_ipc.serviceCapability(); }
+    uint64_t serviceGenerationFingerprint() const {
+        return m_ipc.serviceGenerationFingerprint();
+    }
+    uint32_t mixedIndexVersion() const { return m_ipc.mixedIndexVersion(); }
+    bool mixedQuerySupported() const { return m_ipc.mixedQuerySupported(); }
+
+    bool lastMixedQuerySucceeded() const { return m_lastMixedQuerySucceeded; }
+    std::uint64_t mixedRequestsSent() const { return m_mixedRequestsSent; }
+    std::uint64_t mixedResponsesOk() const { return m_mixedResponsesOk; }
+
 private:
+    void NoteLegacyQueryOutcome() {
+        if (!m_ipc.lastQuerySucceeded() && !m_ipc.lastQueryBusy()) {
+            ++m_dataEpoch;
+        }
+        ObserveServiceIdentity();
+    }
+
+    void ObserveServiceIdentity() {
+        if (!m_ipc.serviceMetadataKnown()) return;
+        const uint32_t capability = m_ipc.serviceCapability();
+        const uint64_t fingerprint = m_ipc.serviceGenerationFingerprint();
+        const uint32_t indexVersion = m_ipc.mixedIndexVersion();
+        if (m_observedIdentityKnown &&
+            (capability != m_observedCapability ||
+             fingerprint != m_observedFingerprint ||
+             indexVersion != m_observedIndexVersion)) {
+            ++m_dataEpoch;
+        }
+        m_observedIdentityKnown = true;
+        m_observedCapability = capability;
+        m_observedFingerprint = fingerprint;
+        m_observedIndexVersion = indexVersion;
+    }
+
     void ensureConnected() {
         if (m_ipc.isConnected()) return;
         const ULONGLONG now = GetTickCount64();
@@ -191,14 +255,26 @@ private:
             return;
         }
         m_lastConnectAttempt = now;
-        if (IpcClient::isServiceReady() && m_ipc.connect()) {
+        if (IpcClient::isServiceReady(m_endpoint) && m_ipc.connect()) {
             ++m_dataEpoch;
+            m_observedIdentityKnown = false;
             OutputDebugStringA("[DictClient] Reconnected to dict service\n");
         }
     }
 
     static constexpr ULONGLONG kConnectRetryIntervalMs = 1000;
+
+    IpcEndpoint m_endpoint;
     IpcClient m_ipc;
     std::uint64_t m_dataEpoch = 1;
     ULONGLONG m_lastConnectAttempt = 0;
+
+    bool m_observedIdentityKnown = false;
+    uint32_t m_observedCapability = 0;
+    uint64_t m_observedFingerprint = 0;
+    uint32_t m_observedIndexVersion = 0;
+
+    bool m_lastMixedQuerySucceeded = false;
+    std::uint64_t m_mixedRequestsSent = 0;
+    std::uint64_t m_mixedResponsesOk = 0;
 };

@@ -276,6 +276,43 @@ int main(int argc, char** argv) {
         return Fail("double-pinyin partial commit polluted the full lookup key");
     }
 
+    // T5: canonical mixed keys and old raw abbreviation keys coexist in the
+    // existing user.dict v2 schema; save/load must preserve both without
+    // migrating or rewriting the format.
+    {
+        PinyinEngine canonicalCompat;
+        canonicalCompat.loadUserDict();
+        canonicalCompat.reinforceUserCandidate("xianzai", "现在");
+        canonicalCompat.reinforceUserCandidate("xz", "现在");
+        canonicalCompat.reinforceUserCandidate("xianz", "现在");
+        canonicalCompat.saveUserDict();
+
+        const std::string compatSaved = ReadFile(dictPath);
+        if (compatSaved.find("# PinyinIME user dictionary v2") == std::string::npos ||
+            compatSaved.find("xianzai\t现在\t1000") == std::string::npos ||
+            compatSaved.find("xz\t现在\t1000") == std::string::npos ||
+            compatSaved.find("xianz\t现在\t1000") == std::string::npos) {
+            return Fail("canonical/raw learning was not saved in user.dict v2 format");
+        }
+
+        PinyinEngine compatLoaded;
+        compatLoaded.loadUserDict();
+        auto weightFor = [&](const char* key, const char* word) {
+            auto it = compatLoaded.m_userDict.find(key);
+            if (it == compatLoaded.m_userDict.end()) return 0;
+            for (const auto& entry : it->second) {
+                if (entry.first == word) return entry.second;
+            }
+            return 0;
+        };
+        if (compatLoaded.m_userDict.find("nihao") == compatLoaded.m_userDict.end() ||
+            weightFor("xianzai", "现在") != 1000 ||
+            weightFor("xz", "现在") != 1000 ||
+            weightFor("xianz", "现在") != 1000) {
+            return Fail("user.dict v2 reload lost canonical/legacy learned records");
+        }
+    }
+
     DeleteFileA(dictPath.c_str());
     DeleteFileA((dataDir + "\\user.dict.lock").c_str());
     RemoveDirectoryA(dataDir.c_str());

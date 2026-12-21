@@ -16,22 +16,36 @@ taskkill /F /IM test_service.exe >nul 2>&1
 timeout /T 1 /NOBREAK >nul
 
 :: Step 1: Build
-echo [1/4] Building test targets...
-cmake --build %~dp0..\build --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_theme --target test_compose --target test_mixed_perf --target test_candidate_policy --target test_composition_dict --target test_dictionary_compile_policy
+echo [1/5] Building test targets...
+cmake --build %~dp0..\build --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_theme --target test_compose --target test_mixed_perf --target test_mixed_index --target test_mixed_ipc --target test_mixed_pinyin --target test_candidate_policy --target test_composition_dict --target test_dictionary_compile_policy
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Build failed!
     exit /b 1
 )
 echo.
 
-:: Step 2: Start test service
-echo [2/4] Starting test dict service...
+:: Step 2: Run mixed-pinyin regression tests before the shared test service starts.
+:: test_mixed_pinyin.exe and test_mixed_ipc.exe start their own test_service.exe
+:: using the shared TEST IPC object names, so no other test_service.exe may be running.
+echo [2/5] Running mixed-pinyin regression tests...
+call :RunMixedTest test_mixed_index.exe
+if errorlevel 1 goto :MixedTestsFailed
+call :RunMixedTest test_mixed_ipc.exe
+if errorlevel 1 goto :MixedTestsFailed
+call :RunMixedTest test_mixed_pinyin.exe
+if errorlevel 1 goto :MixedTestsFailed
+taskkill /F /IM test_service.exe >nul 2>&1
+timeout /T 1 /NOBREAK >nul
+echo.
+
+:: Step 3: Start test service
+echo [3/5] Starting test dict service...
 start "" /B "%SERVICE%" > "%TEMP%\test_service_out.txt" 2>&1
 timeout /T 3 /NOBREAK >nul
 echo.
 
-:: Step 3: Run test client
-echo [3/4] Running test client...
+:: Step 4: Run test client
+echo [4/5] Running test client and core tests...
 "%CLIENT%" -v
 set TEST_RESULT=%ERRORLEVEL%
 "%TEST_DIR%\test_double_pinyin.exe"
@@ -48,8 +62,8 @@ if %ERRORLEVEL% NEQ 0 echo   [WARN] test_compose baseline has known long-sentenc
 if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 echo.
 
-:: Step 4: Run candidate policy and quick dict verification
-echo [4/4] Candidate policy and quick dict verification...
+:: Step 5: Run candidate policy and quick dict verification
+echo [5/5] Candidate policy and quick dict verification...
 "%TEST_DIR%\test_candidate_policy.exe"
 if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 "%TEST_DIR%\test_composition_dict.exe"
@@ -81,3 +95,29 @@ if %TEST_RESULT% EQU 0 (
 )
 
 exit /b %TEST_RESULT%
+
+:RunMixedTest
+set "MIXED_TEST_NAME=%~1"
+if not exist "%TEST_DIR%\%MIXED_TEST_NAME%" (
+    echo   [ERROR] Missing mixed-pinyin test program: %MIXED_TEST_NAME%
+    exit /b 1
+)
+echo   [RUN] %MIXED_TEST_NAME%
+"%TEST_DIR%\%MIXED_TEST_NAME%"
+set "MIXED_TEST_RC=%ERRORLEVEL%"
+if not "%MIXED_TEST_RC%"=="0" goto :RunMixedTestFailed
+echo   [PASS] %MIXED_TEST_NAME%
+exit /b 0
+
+:RunMixedTestFailed
+echo   [ERROR] %MIXED_TEST_NAME% failed with exit code %MIXED_TEST_RC%
+exit /b 1
+
+:MixedTestsFailed
+echo.
+echo Stopping any leftover test service...
+taskkill /F /IM test_service.exe >nul 2>&1
+echo ==========================================
+echo   ❌ Mixed-pinyin tests FAILED
+echo ==========================================
+exit /b 1

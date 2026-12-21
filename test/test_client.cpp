@@ -89,13 +89,17 @@ public:
         std::vector<std::pair<std::string, int>> results;
         if (pinyin.empty()) return results;
 
-        std::string key = pinyin;
-        if (key.size() >= IPC_MAX_INPUT_LEN) key.resize(IPC_MAX_INPUT_LEN - 1);
-        std::string payload = key;
+        std::string payload = pinyin;
+        if (payload.size() >= IPC_MAX_INPUT_LEN) return results;
         if (mixed) {
+            if (payload.size() >= IPC_MAX_INPUT_LEN - 1) return results;
+            const size_t rawBudget =
+                static_cast<size_t>(IPC_MAX_INPUT_LEN) - payload.size() - 2;
+            if (rawKey.size() > rawBudget) return results;
             payload.push_back('\0');
-            payload += rawKey;
+            payload.append(rawKey);
         }
+        if (payload.size() >= IPC_MAX_INPUT_LEN) return results;
 
         void* base = m_ipcView.get();
         if (!base) return results;

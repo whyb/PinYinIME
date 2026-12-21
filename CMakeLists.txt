@@ -65,6 +65,8 @@ add_subdirectory(opencc EXCLUDE_FROM_ALL)
 set(SHARED_HEADERS
     shared/install_state.h
     shared/dictionary_manifest.h
+    shared/mixed_index.h
+    shared/mixed_input.h
     shared/pinyin_settings.h
     shared/tsf_guids.h
     shared/utf_utils.h
@@ -125,6 +127,9 @@ set(DLL_HEADERS
     dll/composition_controller.h
     dll/context_model.h
     dll/pinyin_engine.h
+    dll/legacy_evidence.h
+    dll/learned_mixed_recall.h
+    dll/mixed_pinyin_types.h
     dll/candidate_window.h
     dll/dictionary.h
     dll/trie_dict.h
@@ -245,6 +250,9 @@ add_custom_command(TARGET PinyinIME POST_BUILD
 # ==================== Service: PinyinIMEDictService.exe ====================
 set(SERVICE_SOURCES
     service/dict_service.cpp
+    service/mixed_matcher.cpp
+    service/mixed_service.cpp
+    service/mixed_ipc.cpp
     service/PinyinIMEDictService.rc
 )
 
@@ -254,6 +262,11 @@ set(SERVICE_HEADERS
     shared/dictionary_build.h
     shared/dict_binary.h
     shared/ipc_protocol.h
+    service/mixed_matcher.h
+    service/mixed_service.h
+    service/mixed_ipc.h
+    service/service_startup.h
+    service/service_log.h
 )
 
 add_executable(PinyinIMEDictService ${SERVICE_SOURCES} ${SERVICE_HEADERS})
@@ -278,11 +291,14 @@ set_target_properties(PinyinIMEDictService PROPERTIES
 # Not shipped to end users; only used during packaging.
 set(COMPILER_SOURCES
     service/dict_compiler.cpp
+    service/mixed_index_builder.cpp
     service/dict_compiler.rc
 )
 
 set(COMPILER_HEADERS
     shared/dict_binary.h
+    shared/mixed_index.h
+    service/mixed_index_builder.h
 )
 
 add_executable(dict_compiler ${COMPILER_SOURCES} ${COMPILER_HEADERS})
@@ -573,10 +589,16 @@ add_dependencies(test_symbols_v cn_dict_runtime_resources)
 # Test dict service (isolated IPC names, no conflict with production)
 add_executable(test_service
     test/test_service.cpp
+    service/mixed_matcher.cpp
+    service/mixed_service.cpp
+    service/mixed_ipc.cpp
     ${SHARED_HEADERS}
     shared/dict_binary.h
     shared/ipc_protocol.h
     shared/unique_handle.h
+    service/mixed_matcher.h
+    service/mixed_service.h
+    service/mixed_ipc.h
 )
 
 target_include_directories(test_service PRIVATE
@@ -613,6 +635,57 @@ set_target_properties(test_service PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
+# Test-only build of the real dict_service.cpp with isolated IPC namespace tags.
+# Production PinyinIMEDictService.exe does not define PINYINIME_SERVICE_TESTING.
+add_executable(test_real_dict_service
+    ${SERVICE_SOURCES}
+    ${SERVICE_HEADERS}
+)
+
+target_include_directories(test_real_dict_service PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/service
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_compile_definitions(test_real_dict_service PRIVATE PINYINIME_SERVICE_TESTING)
+target_link_libraries(test_real_dict_service PRIVATE user32 kernel32 advapi32)
+
+set_target_properties(test_real_dict_service PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_executable(test_service_lifecycle
+    test/test_service_lifecycle.cpp
+    shared/dictionary_build.h
+    shared/dictionary_manifest.h
+    shared/install_state.h
+    shared/ime_ipc.h
+    shared/ipc_protocol.h
+    shared/runtime_paths.h
+    dll/ipc_client.h
+    dll/mixed_pinyin_types.h
+)
+
+target_include_directories(test_service_lifecycle PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/service
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_service_lifecycle PRIVATE user32 kernel32 advapi32)
+add_dependencies(test_service_lifecycle test_real_dict_service)
+
+set_target_properties(test_service_lifecycle PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
 # Test IPC client (simulates typing, prints candidates)
 add_executable(test_client
     test/test_client.cpp
@@ -1072,6 +1145,205 @@ add_custom_command(TARGET test_dictionary_compile_policy POST_BUILD
     COMMENT "Copying dict_compiler for policy test..."
 )
 
+# Mixed-pinyin sidecar format, builder, bounds and corruption regression.
+add_executable(test_mixed_index
+    test/test_mixed_index.cpp
+    shared/mixed_index.h
+    shared/dict_binary.h
+    shared/dictionary_build.h
+    shared/dictionary_manifest.h
+    shared/pinyin_syllables.h
+)
+
+target_include_directories(test_mixed_index PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_mixed_index PRIVATE kernel32 psapi)
+
+set_target_properties(test_mixed_index PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_dependencies(test_mixed_index dict_compiler)
+add_custom_command(TARGET test_mixed_index POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:dict_compiler>"
+        "$<TARGET_FILE_DIR:test_mixed_index>/dict_compiler.exe"
+    COMMENT "Copying dict_compiler for mixed-index test..."
+)
+
+# T2 mixed matcher and mode-3 IPC integration/performance test.
+add_executable(test_mixed_ipc
+    test/test_mixed_ipc.cpp
+    service/mixed_matcher.cpp
+    service/mixed_matcher.h
+    service/mixed_service.cpp
+    service/mixed_service.h
+    service/mixed_ipc.cpp
+    service/mixed_ipc.h
+    shared/mixed_index.h
+    shared/mixed_input.h
+    shared/ipc_protocol.h
+    shared/dict_binary.h
+    shared/unique_handle.h
+)
+
+target_include_directories(test_mixed_ipc PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/service
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_mixed_ipc PRIVATE kernel32 advapi32 user32)
+
+set_target_properties(test_mixed_ipc PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_dependencies(test_mixed_ipc dict_compiler test_service)
+add_custom_command(TARGET test_mixed_ipc POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:dict_compiler>"
+        "$<TARGET_FILE_DIR:test_mixed_ipc>/dict_compiler.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:test_service>"
+        "$<TARGET_FILE_DIR:test_mixed_ipc>/test_service.exe"
+    COMMENT "Copying tools for mixed IPC test..."
+)
+
+# T3 DLL mixed-pinyin gating, cache, capability and timeout integration tests.
+add_executable(test_mixed_pinyin
+    test/test_mixed_pinyin.cpp
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/incremental_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/candidate_meta.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/incremental_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
+    dll/symbols_v_repository.cpp
+    dll/symbols_v_repository.h
+    dll/smart_candidate_decorator.cpp
+    dll/smart_candidate_decorator.h
+    dll/text_resource_io.h
+    dll/legacy_evidence.h
+    dll/learned_mixed_recall.h
+    dll/mixed_pinyin_types.h
+    dll/dict_client.h
+    dll/ipc_client.h
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
+    shared/pinyin_syllables.h
+    shared/mixed_input.h
+    shared/ipc_protocol.h
+    shared/unique_handle.h
+)
+
+target_include_directories(test_mixed_pinyin PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_mixed_pinyin PRIVATE kernel32)
+
+set_target_properties(test_mixed_pinyin PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_dependencies(test_mixed_pinyin dict_compiler test_service)
+add_custom_command(TARGET test_mixed_pinyin POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:dict_compiler>"
+        "$<TARGET_FILE_DIR:test_mixed_pinyin>/dict_compiler.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:test_service>"
+        "$<TARGET_FILE_DIR:test_mixed_pinyin>/test_service.exe"
+    COMMENT "Copying tools for mixed-pinyin DLL test..."
+)
+
+# T6 mixed-pinyin recall and production Service/IPC performance benchmark
+add_executable(test_mixed_t6
+    test/test_mixed_t6.cpp
+    service/mixed_matcher.cpp
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/incremental_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/candidate_meta.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/incremental_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
+    dll/symbols_v_repository.cpp
+    dll/symbols_v_repository.h
+    dll/smart_candidate_decorator.cpp
+    dll/smart_candidate_decorator.h
+    dll/text_resource_io.h
+    dll/legacy_evidence.h
+    dll/learned_mixed_recall.h
+    dll/mixed_pinyin_types.h
+    dll/dict_client.h
+    dll/ipc_client.h
+    service/mixed_matcher.h
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
+    shared/pinyin_syllables.h
+    shared/mixed_input.h
+    shared/mixed_index.h
+    shared/dict_binary.h
+    shared/ipc_protocol.h
+    shared/unique_handle.h
+)
+
+target_include_directories(test_mixed_t6 PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/service
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_mixed_t6 PRIVATE kernel32 psapi)
+
+set_target_properties(test_mixed_t6 PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_dependencies(test_mixed_t6 dict_compiler test_service)
+add_custom_command(TARGET test_mixed_t6 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:dict_compiler>"
+        "$<TARGET_FILE_DIR:test_mixed_t6>/dict_compiler.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:test_service>"
+        "$<TARGET_FILE_DIR:test_mixed_t6>/test_service.exe"
+    COMMENT "Copying tools for T6 mixed-pinyin benchmark..."
+)
+
 # Settings compatibility and persistence test
 add_executable(test_pinyin_settings
     test/test_pinyin_settings.cpp
@@ -1132,6 +1404,26 @@ target_include_directories(test_install_state PRIVATE
 target_link_libraries(test_install_state PRIVATE kernel32)
 
 set_target_properties(test_install_state PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+add_executable(test_service_log
+    test/test_service_log.cpp
+    service/service_log.h
+    shared/runtime_paths.h
+)
+
+target_include_directories(test_service_log PRIVATE
+    ${CMAKE_SOURCE_DIR}/service
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_service_log PRIVATE kernel32)
+
+set_target_properties(test_service_log PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"

@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
+#include <mutex>
+#include <utility>
 
 #include "../shared/unique_handle.h"
 #include "../shared/dict_binary.h"
@@ -30,95 +32,86 @@
 #include "../shared/dictionary_build.h"
 #include "../shared/dictionary_manifest.h"
 #include "../shared/double_pinyin.h"
+#include "mixed_service.h"
+#include "mixed_ipc.h"
+#include "service_startup.h"
+#include "service_log.h"
 
 // ── Logging helper ──────────────────────────────────────────────────────
-// The service is started hidden by the installer and by Task Scheduler, so
-// stderr may not have a valid console. Use the Win32 file API instead of
-// freopen(stderr): the latter can fast-fail with 0xC0000409 in that context.
-inline void ServiceLog(const char* fmt, ...) {
-    char body[8192] = {};
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf_s(body, sizeof(body), _TRUNCATE, fmt, args);
-    va_end(args);
+// Query-path logging is asynchronous and bounded. The logger rotates at a
+// fixed size and never lets a failed disk prevent the service from answering
+// IPC requests. Normal successful query summaries are sampled unless the
+// diagnostic switch is enabled.
+static std::atomic<bool> g_verboseQueryLogging{false};
 
+inline bool ServiceLogVerboseQueries() {
+    return g_verboseQueryLogging.load();
+}
+
+inline void ServiceLogSetVerboseQueries(bool enabled) {
+    g_verboseQueryLogging.store(enabled);
+}
+
+inline pinyin_service::ServiceLogger& ServiceLogInstance() {
+    static pinyin_service::ServiceLogger logger;
+    static std::once_flag initOnce;
+    std::call_once(initOnce, [&] {
+        const std::wstring path = pinyin_paths::JoinPath(
+            pinyin_paths::GetPinyinLogsDirectoryW(), L"service.log");
+        (void)logger.Initialize(path);
+    });
+    return logger;
+}
+
+inline void ServiceLogShutdown() {
+    try {
+        ServiceLogInstance().Shutdown();
+    } catch (...) {
+    }
+}
+
+static bool IsCriticalServiceLog(const char* body) {
+    if (!body) return false;
+    return std::strncmp(body, "FAIL:", 5) == 0 ||
+           std::strncmp(body, "FATAL:", 6) == 0;
+}
+
+static void ServiceLogV(bool forceCritical, const char* fmt, va_list args) {
+    char body[4096] = {};
+    vsnprintf_s(body, sizeof(body), _TRUNCATE, fmt, args);
+    const bool critical = forceCritical || IsCriticalServiceLog(body);
     std::string line = "[svc] ";
     line += body;
     if (line.empty() || line.back() != '\n') line += "\n";
     OutputDebugStringA(line.c_str());
-
-    pinyin_paths::EnsurePinyinDataDirectoriesW();
-    const std::wstring path = pinyin_paths::JoinPath(
-        pinyin_paths::GetPinyinLogsDirectoryW(), L"service.log");
-    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(file, line.data(), (DWORD)line.size(), &written, nullptr);
-    CloseHandle(file);
+    try {
+        ServiceLogInstance().Enqueue(std::move(line), critical);
+    } catch (...) {
+        // Logging must never affect dictionary queries.
+    }
 }
+
+inline void ServiceLog(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    ServiceLogV(false, fmt, args);
+    va_end(args);
+}
+
+inline void ServiceLogCritical(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    ServiceLogV(true, fmt, args);
+    va_end(args);
+}
+
 #define LOG(...) ServiceLog(__VA_ARGS__)
+#define LOG_CRITICAL(...) ServiceLogCritical(__VA_ARGS__)
 
 namespace {
 
 void SortPrefixCompletions(std::vector<std::pair<std::string, int>>& results) {
     std::sort(results.begin(), results.end(), DictPrefixCompletionLess);
-}
-
-bool HasPendingRebootInstallState() {
-    const std::wstring statePath = install_state::DefaultPath();
-    const DWORD attributes = GetFileAttributesW(statePath.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
-        const DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
-            LOG("WARN: could not inspect install state (err=%lu)", error);
-        }
-        return false;
-    }
-
-    install_state::Record record;
-    std::wstring error;
-    if (!install_state::Load(&record, statePath, &error)) {
-        LOG("WARN: could not load install state: %ls", error.c_str());
-        return false;
-    }
-    return record.state == install_state::State::PendingReboot;
-}
-
-bool DictionaryVersionMatchesCurrentBuild(std::wstring* generationOut,
-                                          std::wstring* reason = nullptr) {
-    if (generationOut) generationOut->clear();
-    const std::wstring expected = PinyinDictionaryVersionStamp(PINYINIME_VERSION);
-    const std::wstring dataDir = pinyin_paths::GetPinyinDataDirectoryW();
-    std::wstring generation;
-    std::wstring detail;
-    if (!pinyin_dict::VerifyDictionarySetWithGeneration(dataDir, expected,
-                                                        &generation, &detail)) {
-        if (reason) *reason = detail;
-        LOG("dictionary set invalid: %ls", detail.c_str());
-        return false;
-    }
-    if (generationOut) *generationOut = generation;
-    LOG("dictionary generation '%ls' and manifest match %ls",
-        generation.c_str(), pinyin_paths::Utf8FromWide(expected).c_str());
-    return true;
-}
-
-bool VerifyPendingInstallCoreFiles(std::wstring* error) {
-    const std::wstring statePath = install_state::DefaultPath();
-    install_state::Record record;
-    std::wstring loadError;
-    if (!install_state::Load(&record, statePath, &loadError)) {
-        if (error) *error = loadError;
-        return false;
-    }
-    if (record.state != install_state::State::PendingReboot) return true;
-    if (record.pending_files.empty()) {
-        if (error) *error = L"PendingReboot 状态不包含待替换文件";
-        return false;
-    }
-    return install_state::VerifyFiles(record, error);
 }
 
 bool RunDictionaryCompilerCommand(const std::wstring& commandLine,
@@ -225,63 +218,62 @@ bool CompileAndPublishDictionaries(const std::wstring& installDir,
     return true;
 }
 
-void VerifyPendingInstallAfterServiceReady(bool dictionaryVersionVerified) {
+bool FinalizeInstallStateBeforePublish(bool dictionaryVersionVerified,
+                                               bool customDict) {
     const std::wstring statePath = install_state::DefaultPath();
-    const DWORD attributes = GetFileAttributesW(statePath.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
-        const DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
-            LOG("WARN: could not inspect install state (err=%lu)", error);
-        }
-        return;
+    const pinyin_service::InstallStateDecision decision =
+        pinyin_service::EvaluateInstallState(statePath);
+    if (!pinyin_service::ShouldStartService(decision)) {
+        LOG_CRITICAL("FAIL: post-init install state %ls: %ls",
+            pinyin_service::InstallStateDispositionName(decision.disposition),
+            decision.detail.c_str());
+        return false;
+    }
+    if (!pinyin_service::ShouldFinalizePendingReboot(decision)) return true;
+    if (customDict) {
+        LOG("NOTE: custom dictionary startup leaves PendingReboot state unchanged");
+        return true;
+    }
+    if (!dictionaryVersionVerified) {
+        LOG_CRITICAL("FAIL: dictionary version is not verified; cannot finalize PendingReboot");
+        return false;
     }
 
     install_state::Record record;
     std::wstring error;
     if (!install_state::Load(&record, statePath, &error)) {
-        LOG("WARN: could not load install state: %ls", error.c_str());
-        return;
+        LOG("WARN: could not reload install state before publish: %ls", error.c_str());
+        return false;
     }
-
     if (record.state == install_state::State::RepairRequired) {
-        LOG("WARN: install state requires repair: %s",
-            record.detail.empty() ? "(no detail)" : record.detail.c_str());
-        return;
+        LOG_CRITICAL("FAIL: install state changed to RepairRequired during startup");
+        return false;
     }
-    if (record.state != install_state::State::PendingReboot) return;
-
-    if (record.pending_files.empty()) {
-        LOG("WARN: PendingReboot install state contains no pending files; leaving state unchanged");
-        return;
+    if (record.state != install_state::State::PendingReboot) {
+        return true;
     }
-
-    if (!dictionaryVersionVerified) {
-        LOG("WARN: dictionary version is not verified; leaving PendingReboot state unchanged");
-        return;
-    }
-
     if (!install_state::VerifyFiles(record, &error)) {
-        LOG("NOTE: pending install files are not verified yet; waiting for reboot: %ls",
-            error.c_str());
-        return;
+        LOG_CRITICAL("FAIL: pending install files no longer verify: %ls",
+                     error.c_str());
+        return false;
     }
 
     record.state = install_state::State::RebootCompleted;
     record.detail = pinyin_paths::Utf8FromWide(
-        L"待替换文件、词库版本与正在运行的服务均已验证");
+        L"待替换文件、词库版本与服务发布前校验均已通过");
     if (!install_state::Save(record, statePath, &error)) {
         LOG("WARN: could not record RebootCompleted install state: %ls", error.c_str());
-        return;
+        return true;
     }
     if (!install_state::Remove(statePath, &error)) {
         LOG("WARN: post-reboot install verification passed, but state cleanup failed; "
             "RebootCompleted retained: %ls", error.c_str());
-        return;
+        return true;
     }
-
     LOG("OK: post-reboot install verification passed for %zu pending files; "
         "dictionary version verified; RebootCompleted recorded and state cleared",
         record.pending_files.size());
+    return true;
 }
 
 struct IpcCreationResult {
@@ -333,13 +325,40 @@ IpcCreationResult createMappingWithFallback(
 //  Dictionary service class
 // ═══════════════════════════════════════════════════════════════════════════
 
+#ifdef PINYINIME_SERVICE_TESTING
+struct ServiceTestOptions {
+    std::wstring ipc_tag;
+    bool skip_pending_rebuild = false;
+    bool fail_prepare = false;
+    bool mutate_state_after_prepare = false;
+    bool fail_ipc_channel = false;
+    bool fail_stop_event = false;
+    bool fail_ready_event = false;
+    bool invalidate_stop_before_run = false;
+};
+
+bool IsValidTestIpcTag(const std::wstring& tag) {
+    if (tag.size() < 5 || tag.size() > 64 || tag.rfind(L"T14_", 0) != 0) {
+        return false;
+    }
+    for (wchar_t ch : tag) {
+        const bool ok = (ch >= L'a' && ch <= L'z') ||
+                        (ch >= L'A' && ch <= L'Z') ||
+                        (ch >= L'0' && ch <= L'9') || ch == L'_';
+        if (!ok) return false;
+    }
+    return true;
+}
+#endif
+
 class DictService {
 public:
     DictService() = default;
     ~DictService() { shutdown(); }
 
-    bool initialize(const wchar_t* dictBinPath) {
-        LOG("=== initialize: dictPath='%ls' ===", dictBinPath);
+    bool prepare(const wchar_t* dictBinPath, bool allowMixedIndex) {
+        LOG("=== prepare: dictPath='%ls' ===", dictBinPath);
+        if (!dictBinPath) return false;
 
         if (!loadDictionary(dictBinPath)) {
             LOG("FAIL: loadDictionary");
@@ -351,10 +370,36 @@ public:
         const size_t slash = m_dataDir.find_last_of(L"\\/");
         if (slash != std::wstring::npos) m_dataDir.resize(slash + 1);
         else m_dataDir.clear();
+        m_dictFingerprint = pinyin_mixed::Fnv1a64(
+            m_dictView.get(), static_cast<size_t>(m_dictFileSize));
+        {
+            const std::wstring mixedPath = pinyin_mixed::DeriveMixedSidecarPath(
+                std::wstring(dictBinPath));
+            std::string mixedError;
+            if (!allowMixedIndex) {
+                m_mixed.reset();
+                LOG("Mixed index disabled: manifest validation did not authorize mode 3; "
+                    "legacy-only mode");
+            } else if (m_mixed.initialize(mixedPath, m_dictView.get(), m_dictFileSize,
+                                          m_dictReader, &mixedError)) {
+                if (m_mixed.generationFingerprint() != m_dictFingerprint) {
+                    LOG("WARN: mixed index fingerprint mismatch; disabling mixed queries");
+                    m_mixed.reset();
+                } else {
+                    LOG("OK: Mixed index loaded (%u nodes, %u terms, version=%u)",
+                        m_mixed.reader().header().node_count,
+                        m_mixed.reader().header().term_count,
+                        m_mixed.indexVersion());
+                }
+            } else {
+                LOG("WARN: mixed index unavailable (%s); legacy-only mode",
+                    mixedError.c_str());
+            }
+        }
         loadOptionalDictionarys();
 
-        // Load hot word cache without taking an exclusive file lock. The
-        // manifest validates the complete file before the service starts.
+        // Load the hot word cache before publishing IPC so a bad dictionary set
+        // is rejected without exposing a Ready channel.
         {
             std::wstring hotPath = dictBinPath;
             const size_t slash = hotPath.find_last_of(L"\\/");
@@ -375,72 +420,116 @@ public:
                 return false;
             }
         }
+#ifdef PINYINIME_SERVICE_TESTING
+        if (m_testOptions.fail_prepare) {
+            LOG_CRITICAL("TEST: forced prepare failure after dictionary load");
+            return false;
+        }
+#endif
+        LOG("=== prepare: SUCCESS ===");
+        return true;
+    }
 
+    bool publish() {
+        LOG("=== publish ===");
         if (!createIpcChannel()) {
-            LOG("FAIL: createIpcChannel");
+            LOG_CRITICAL("FAIL: createIpcChannel");
+            shutdown();
             return false;
         }
         LOG("OK: IPC channel created (namespace=%s)",
             m_ipcNamespace == IpcNamespace::Global ? "Global" : "Local");
 
-        // Step 3: Create the stop event
         {
             SandboxSecurityAttributes sd;
-            m_hEvtStop.reset(CreateEventW(&sd, TRUE, FALSE, PinyinIME_SERVICE_STOP_EVENT));
-            if (m_hEvtStop.valid()) {
-                ResetEvent(m_hEvtStop.get());
-                LOG("OK: Stop event created");
-            } else {
-                LOG("WARN: Could not create stop event (err=%lu)", GetLastError());
+            const std::wstring stopName = IpcObjectName(L"EvtStop", m_ipcNamespace);
+            bool forceFailure = false;
+#ifdef PINYINIME_SERVICE_TESTING
+            forceFailure = m_testOptions.fail_stop_event;
+#endif
+            if (!forceFailure) {
+                m_hEvtStop.reset(CreateEventW(&sd, TRUE, FALSE, stopName.c_str()));
             }
+            if (!m_hEvtStop.valid()) {
+                const DWORD error = GetLastError();
+                LOG_CRITICAL("FAIL: Could not create stop event (%ls, err=%lu)",
+                             stopName.c_str(), error);
+                shutdown();
+                return false;
+            }
+            ResetEvent(m_hEvtStop.get());
+            LOG("OK: Stop event created (%ls)", stopName.c_str());
         }
 
-        // Step 4: Signal readiness
         {
             SandboxSecurityAttributes sd;
-            const wchar_t* readyName = (m_ipcNamespace == IpcNamespace::Global)
-                ? L"Global\\PinyinIME_ServiceReady"
-                : L"Local\\PinyinIME_ServiceReady";
-            m_hServiceReady.reset(CreateEventW(&sd, TRUE, FALSE, readyName));
-            if (m_hServiceReady.valid()) {
-                SetEvent(m_hServiceReady.get());
-                LOG("OK: ServiceReady event signaled (%ls)", readyName);
-            } else {
-                LOG("WARN: Could not create ServiceReady event (err=%lu)", GetLastError());
+            const std::wstring readyName = IpcObjectName(L"ServiceReady", m_ipcNamespace);
+            bool forceFailure = false;
+#ifdef PINYINIME_SERVICE_TESTING
+            forceFailure = m_testOptions.fail_ready_event;
+#endif
+            if (!forceFailure) {
+                m_hServiceReady.reset(CreateEventW(&sd, TRUE, FALSE, readyName.c_str()));
             }
+            if (!m_hServiceReady.valid()) {
+                const DWORD error = GetLastError();
+                LOG_CRITICAL("FAIL: Could not create ServiceReady event (%ls, err=%lu)",
+                             readyName.c_str(), error);
+                shutdown();
+                return false;
+            }
+            if (!SetEvent(m_hServiceReady.get())) {
+                const DWORD error = GetLastError();
+                LOG_CRITICAL("FAIL: Could not signal ServiceReady (%ls, err=%lu)",
+                             readyName.c_str(), error);
+                shutdown();
+                return false;
+            }
+            LOG("OK: ServiceReady event signaled (%ls)", readyName.c_str());
         }
 
         m_running.store(true);
-        LOG("=== initialize: SUCCESS ===");
+        LOG("=== publish: SUCCESS ===");
         return true;
     }
 
-    void run() {
+    bool run() {
         LOG("=== IPC loop starting ===");
         HANDLE waitHandles[2] = { m_hEvtQuery.get(), m_hEvtStop.get() };
         uint64_t queryCount = 0;
 
         while (m_running.load()) {
             DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
-
             if (waitResult == WAIT_OBJECT_0) {
                 queryCount++;
                 processQuery(queryCount);
             } else if (waitResult == WAIT_OBJECT_0 + 1) {
                 LOG("Stop event signaled, shutting down (processed %llu queries)", queryCount);
                 m_running.store(false);
-                break;
+                LOG("=== IPC loop ended ===");
+                return true;
             } else {
-                LOG("WaitForMultipleObjects failed (err=%lu), exiting", GetLastError());
-                break;
+                const DWORD error = GetLastError();
+                LOG_CRITICAL("FAIL: WaitForMultipleObjects failed (err=%lu)", error);
+                m_running.store(false);
+                return false;
             }
         }
         LOG("=== IPC loop ended ===");
+        return true;
     }
+
+#ifdef PINYINIME_SERVICE_TESTING
+    void setTestOptionsForTest(const ServiceTestOptions& options) {
+        m_testOptions = options;
+    }
+    void invalidateStopEventForTest() { m_hEvtStop.reset(); }
+#endif
 
     void shutdown() {
         m_running.store(false);
         if (m_hEvtQuery.valid()) SetEvent(m_hEvtQuery.get());
+        m_mixed.reset();
         m_dictView.reset();
         m_dictMapping.reset();
         for (auto& mixedView : m_schemeMixedView) mixedView.reset();
@@ -455,6 +544,7 @@ public:
         m_hEvtReply.reset();
         m_hEvtStop.reset();
         m_hIpcMutex.reset();
+        if (m_hServiceReady.valid()) ResetEvent(m_hServiceReady.get());
         m_hServiceReady.reset();
     }
 
@@ -491,12 +581,48 @@ public:
     }
 
 private:
+    std::wstring IpcObjectName(const wchar_t* leaf, IpcNamespace ns) const {
+#ifdef PINYINIME_SERVICE_TESTING
+        if (!m_testOptions.ipc_tag.empty()) {
+            std::wstring name = (ns == IpcNamespace::Global)
+                ? L"Global\\PinyinIME_" : L"Local\\PinyinIME_";
+            name += m_testOptions.ipc_tag;
+            name += L"_";
+            name += leaf;
+            return name;
+        }
+#endif
+        const std::wstring key(leaf);
+        if (ns == IpcNamespace::Global) {
+            if (key == L"IpcChannel") return PinyinIME_IPC_MAPPING;
+            if (key == L"EvtQuery") return PinyinIME_IPC_EVT_QUERY;
+            if (key == L"EvtReply") return PinyinIME_IPC_EVT_REPLY;
+            if (key == L"IpcMutex") return PinyinIME_IPC_MUTEX;
+            if (key == L"EvtStop") return PinyinIME_SERVICE_STOP_EVENT;
+            if (key == L"ServiceReady") return PinyinIME_SERVICE_READY_EVENT;
+        } else {
+            if (key == L"IpcChannel") return PinyinIME_IPC_MAPPING_FALLBACK;
+            if (key == L"EvtQuery") return PinyinIME_IPC_EVT_QUERY_FALLBACK;
+            if (key == L"EvtReply") return PinyinIME_IPC_EVT_REPLY_FALLBACK;
+            if (key == L"IpcMutex") return PinyinIME_IPC_MUTEX_FALLBACK;
+            if (key == L"EvtStop") return PinyinIME_SERVICE_STOP_EVENT_FALLBACK;
+            if (key == L"ServiceReady") return PinyinIME_SERVICE_READY_EVENT_FALLBACK;
+        }
+        return key;
+    }
+
     bool loadDictionary(const wchar_t* path) {
         unique_handle hFile(CreateFileW(path, GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
         if (!hFile.valid()) {
             LOG("  FAIL: Cannot open file (err=%lu)", GetLastError());
+            return false;
+        }
+        LARGE_INTEGER fileSize = {};
+        if (!GetFileSizeEx(hFile.get(), &fileSize) ||
+            fileSize.QuadPart < static_cast<LONGLONG>(sizeof(DictFileHeader))) {
+            LOG("  FAIL: Cannot query dict.bin size (err=%lu)", GetLastError());
             return false;
         }
         LOG("  File opened OK");
@@ -512,6 +638,13 @@ private:
             LOG("  FAIL: Bad magic 0x%08X (expected 0x%08X)", diskHeader.magic, DICT_BIN_MAGIC);
             return false;
         }
+        if (static_cast<uint64_t>(diskHeader.total_file_size) !=
+            static_cast<uint64_t>(fileSize.QuadPart)) {
+            LOG("  FAIL: dict.bin size mismatch (header=%u file=%lld)",
+                diskHeader.total_file_size, fileSize.QuadPart);
+            return false;
+        }
+        m_dictFileSize = static_cast<uint64_t>(fileSize.QuadPart);
         LOG("  Header OK: v%u, %u states, %u entries, total=%u bytes",
             diskHeader.version, diskHeader.state_count, diskHeader.entry_count, diskHeader.total_file_size);
 
@@ -546,14 +679,14 @@ private:
 
         for (int attempt = 0; attempt < 2; ++attempt) {
             IpcNamespace ns = (attempt == 0) ? IpcNamespace::Global : IpcNamespace::Local;
-            const wchar_t* evtQueryName = (ns == IpcNamespace::Global) ? PinyinIME_IPC_EVT_QUERY  : PinyinIME_IPC_EVT_QUERY_FALLBACK;
-            const wchar_t* evtReplyName = (ns == IpcNamespace::Global) ? PinyinIME_IPC_EVT_REPLY  : PinyinIME_IPC_EVT_REPLY_FALLBACK;
-            const wchar_t* mappingName  = (ns == IpcNamespace::Global) ? PinyinIME_IPC_MAPPING    : PinyinIME_IPC_MAPPING_FALLBACK;
+            const std::wstring evtQueryName = IpcObjectName(L"EvtQuery", ns);
+            const std::wstring evtReplyName = IpcObjectName(L"EvtReply", ns);
+            const std::wstring mappingName = IpcObjectName(L"IpcChannel", ns);
             const char* nsName = (ns == IpcNamespace::Global) ? "Global" : "Local";
 
             LOG("  Attempt %d: %s\\ namespace", attempt + 1, nsName);
 
-            unique_handle hQuery(CreateEventW(&sd, FALSE, FALSE, evtQueryName));
+            unique_handle hQuery(CreateEventW(&sd, FALSE, FALSE, evtQueryName.c_str()));
             if (!hQuery.valid()) {
                 DWORD err = GetLastError();
                 LOG("    EvtQuery FAIL (err=%lu)", err);
@@ -565,14 +698,22 @@ private:
             }
             LOG("    EvtQuery OK (isNew=%d)", GetLastError() != ERROR_ALREADY_EXISTS);
 
-            unique_handle hReply(CreateEventW(&sd, FALSE, FALSE, evtReplyName));
+            unique_handle hReply(CreateEventW(&sd, FALSE, FALSE, evtReplyName.c_str()));
             if (!hReply.valid()) {
                 LOG("    EvtReply FAIL (err=%lu)", GetLastError());
                 return false;
             }
             LOG("    EvtReply OK");
+#ifdef PINYINIME_SERVICE_TESTING
+            if (m_testOptions.fail_ipc_channel) {
+                LOG_CRITICAL("TEST: forced IPC channel failure after event creation");
+                return false;
+            }
+#endif
 
-            unique_handle hMapping(CreateFileMappingW(INVALID_HANDLE_VALUE, &sd, PAGE_READWRITE, 0, IPC_MAPPING_SIZE, mappingName));
+            unique_handle hMapping(CreateFileMappingW(
+                INVALID_HANDLE_VALUE, &sd, PAGE_READWRITE, 0, IPC_MAPPING_SIZE,
+                mappingName.c_str()));
             if (!hMapping.valid()) {
                 DWORD err = GetLastError();
                 LOG("    Mapping FAIL (err=%lu)", err);
@@ -594,10 +735,8 @@ private:
             hdr->query_id = 0;
             hdr->status = IPC_STATUS_IDLE;
 
-            // Create IPC mutex (prevents concurrent multi-DLL query corruption)
-            const wchar_t* mutexName = (ns == IpcNamespace::Global)
-                ? PinyinIME_IPC_MUTEX : L"Local\\PinyinIME_IpcMutex";
-            unique_handle hMutex(CreateMutexW(&sd, FALSE, mutexName));
+            const std::wstring mutexName = IpcObjectName(L"IpcMutex", ns);
+            unique_handle hMutex(CreateMutexW(&sd, FALSE, mutexName.c_str()));
             LOG("    IpcMutex %s", hMutex.valid() ? "OK" : "FAIL (best-effort)");
 
             m_ipcView.reset(view);
@@ -618,22 +757,81 @@ private:
 
         uint32_t status = InterlockedCompareExchange(
             reinterpret_cast<volatile LONG*>(&hdr->status),
-            IPC_STATUS_IDLE, IPC_STATUS_QUERY_PENDING);
+            IPC_STATUS_PROCESSING, IPC_STATUS_QUERY_PENDING);
 
         if (status != IPC_STATUS_QUERY_PENDING) {
             LOG("Q#%llu: spurious wakeup (status=%u)", queryId, status);
             return;
         }
+        const uint32_t requestId = hdr->query_id;
+        auto publishResponse = [&](LONG terminalStatus) -> bool {
+            if (hdr->query_id != requestId) {
+                InterlockedCompareExchange(
+                    reinterpret_cast<volatile LONG*>(&hdr->status),
+                    IPC_STATUS_IDLE, IPC_STATUS_PROCESSING);
+                LOG_CRITICAL("Q#%llu: discarded stale response (request=%u current=%u)",
+                    queryId, requestId, hdr->query_id);
+                return false;
+            }
+            const LONG previous = InterlockedCompareExchange(
+                reinterpret_cast<volatile LONG*>(&hdr->status),
+                terminalStatus, IPC_STATUS_PROCESSING);
+            if (previous != IPC_STATUS_PROCESSING) {
+                LOG_CRITICAL("Q#%llu: channel changed before publish (status=%u)",
+                    queryId, previous);
+                return false;
+            }
+            SetEvent(m_hEvtReply.get());
+            return true;
+        };
+
         if (hdr->reserved[3] != IPC_PROTOCOL_ABI_VERSION) {
-            LOG("Q#%llu: protocol ABI mismatch (got=%u expected=%u)",
+            LOG_CRITICAL("Q#%llu: protocol ABI mismatch (got=%u expected=%u)",
                 queryId, hdr->reserved[3], IPC_PROTOCOL_ABI_VERSION);
             hdr->error_code = IPC_ERROR_PROTOCOL_MISMATCH;
             hdr->output_count = 0;
             hdr->output_total = 0;
             hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
             hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
-            hdr->status = IPC_STATUS_ERROR;
-            SetEvent(m_hEvtReply.get());
+            publishResponse(IPC_STATUS_ERROR);
+            return;
+        }
+
+        const uint32_t rawMode = hdr->reserved[0];
+        if (rawMode > static_cast<uint32_t>(IPC_QUERY_MODE_MIXED)) {
+            pinyin_mixed::FillIpcReplyCapability(
+                hdr, m_mixed.isAvailable(), m_dictFingerprint, m_mixed.indexVersion());
+            hdr->error_code = IPC_ERROR_UNSUPPORTED_MODE;
+            hdr->output_count = 0;
+            hdr->output_total = 0;
+            hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
+            hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
+            publishResponse(IPC_STATUS_ERROR);
+            LOG_CRITICAL("Q#%llu: unsupported query mode=%u", queryId, rawMode);
+            return;
+        }
+        if (rawMode == static_cast<uint32_t>(IPC_QUERY_MODE_MIXED)) {
+            pinyin_mixed::MixedIpcOutcome outcome;
+            pinyin_mixed::ProcessMixedIpcQuery(base, hdr, m_mixed, m_dictFingerprint,
+                                               nullptr, &outcome);
+            hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
+            hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
+            publishResponse(static_cast<LONG>(outcome.transportStatus));
+            const bool notable =
+                outcome.errorCode != IPC_ERROR_NONE ||
+                (outcome.mixedStatus !=
+                     static_cast<uint32_t>(MixedSearchStatus::Complete) &&
+                 outcome.mixedStatus !=
+                     static_cast<uint32_t>(MixedSearchStatus::Partial) &&
+                 outcome.mixedStatus !=
+                     static_cast<uint32_t>(MixedSearchStatus::Deferred));
+            if (pinyin_service::ShouldEmitQueryLog(
+                    queryId, notable, ServiceLogVerboseQueries())) {
+                LOG("Q#%llu: mode=3 status=%u error=%u sent=%u/%u elapsed_us=%u states=%u",
+                    queryId, outcome.mixedStatus, outcome.errorCode,
+                    outcome.resultCount, outcome.outputTotal,
+                    outcome.searchElapsedUs, outcome.statesExpanded);
+            }
             return;
         }
 
@@ -641,10 +839,11 @@ private:
         if (inputLen == 0 || inputLen > IPC_MAX_INPUT_LEN) {
             hdr->error_code = IPC_ERROR_QUERY_TOO_LONG;
             hdr->output_count = 0;
+            hdr->output_total = 0;
+            hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
             hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
-            hdr->status = IPC_STATUS_ERROR;
-            SetEvent(m_hEvtReply.get());
-            LOG("Q#%llu: invalid input_len=%u", queryId, inputLen);
+            publishResponse(IPC_STATUS_ERROR);
+            LOG_CRITICAL("Q#%llu: invalid input_len=%u", queryId, inputLen);
             return;
         }
 
@@ -666,15 +865,15 @@ private:
         if (!m_dictReader.isReady()) {
             hdr->error_code = IPC_ERROR_DICT_NOT_READY;
             hdr->output_count = 0;
+            hdr->output_total = 0;
+            hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
             hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
-            hdr->status = IPC_STATUS_ERROR;
-            SetEvent(m_hEvtReply.get());
-            LOG("Q#%llu: dict not ready", queryId);
+            publishResponse(IPC_STATUS_ERROR);
+            LOG_CRITICAL("Q#%llu: dict not ready", queryId);
             return;
         }
 
-        const IpcQueryMode queryMode =
-            static_cast<IpcQueryMode>(hdr->reserved[0]);
+        const IpcQueryMode queryMode = static_cast<IpcQueryMode>(rawMode);
         std::vector<std::pair<std::string, int>> sorted;
 
         if (queryMode == IPC_QUERY_MODE_COMPOSE) {
@@ -724,13 +923,29 @@ private:
                 });
             std::unordered_set<std::string> exactWords;
             for (const auto& item : ordinaryExact) exactWords.insert(item.first);
-            std::unordered_map<std::string, int> prefixMap;
-            m_dictReader.prefixSearch(query, prefixMap, 4, 0);
-            std::vector<std::pair<std::string, int>> ordinaryPrefix;
-            for (const auto& item : prefixMap) {
-                if (!exactWords.count(item.first)) ordinaryPrefix.push_back(item);
+
+            // Prefix queries for single letters such as "z" can match tens of
+            // thousands of keys. Materializing and sorting the entire match set
+            // used to exceed the 50 ms IPC deadline, leaving the caller with no
+            // candidates. Keep only enough top-ranked prefix entries to fill
+            // the reply after exact-match filtering and hot-cache merging.
+            const std::size_t kReplyCandidateLimit =
+                static_cast<std::size_t>(IPC_MAX_CANDIDATES);
+            const std::size_t prefixPoolLimit =
+                kReplyCandidateLimit + exactWords.size();
+            std::vector<std::pair<std::string, int>> ordinaryPrefix =
+                m_dictReader.queryPrefixTopK(query, 4, 0, prefixPoolLimit);
+            if (!exactWords.empty()) {
+                ordinaryPrefix.erase(
+                    std::remove_if(ordinaryPrefix.begin(), ordinaryPrefix.end(),
+                        [&](const auto& item) {
+                            return exactWords.count(item.first) != 0;
+                        }),
+                    ordinaryPrefix.end());
             }
-            SortPrefixCompletions(ordinaryPrefix);
+            if (ordinaryPrefix.size() > kReplyCandidateLimit) {
+                ordinaryPrefix.resize(kReplyCandidateLimit);
+            }
 
             // Augment with hot cache (fast prefix-matched multi-char words)
             if (m_hotCache.isLoaded()) {
@@ -738,14 +953,21 @@ private:
                 // Merge: add hot words not already in sorted, with frequencies
                 // from the hot cache. Hot cache entries are sorted by freq desc.
                 std::unordered_set<std::string> seen;
-                for (auto& s : ordinaryExact) seen.insert(s.first);
-                for (auto& s : ordinaryPrefix) seen.insert(s.first);
+                for (const auto& s : ordinaryExact) seen.insert(s.first);
+                for (const auto& s : ordinaryPrefix) seen.insert(s.first);
+                bool addedHot = false;
                 for (auto& h : hotResults) {
                     if (seen.insert(h.first).second) {
-                        ordinaryPrefix.push_back(h);
+                        ordinaryPrefix.push_back(std::move(h));
+                        addedHot = true;
                     }
                 }
-                SortPrefixCompletions(ordinaryPrefix);
+                if (addedHot) {
+                    SortPrefixCompletions(ordinaryPrefix);
+                    if (ordinaryPrefix.size() > kReplyCandidateLimit) {
+                        ordinaryPrefix.resize(kReplyCandidateLimit);
+                    }
+                }
             }
             if (mixedEnabled) {
                 std::unordered_set<std::string> seen;
@@ -790,15 +1012,17 @@ private:
         hdr->error_code = IPC_ERROR_NONE;
         hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
         hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
-        InterlockedExchange(reinterpret_cast<volatile LONG*>(&hdr->status), IPC_STATUS_REPLY_READY);
-        SetEvent(m_hEvtReply.get());
+        pinyin_mixed::FillIpcReplyCapability(
+            hdr, m_mixed.isAvailable(), m_dictFingerprint, m_mixed.indexVersion());
+        publishResponse(IPC_STATUS_REPLY_READY);
 
-        // Log query summary
-        if (outCount > 0 || queryId <= 3 || queryId % 100 == 0) {
+        // Log query summary only when sampled or explicitly enabled.
+        if (pinyin_service::ShouldEmitQueryLog(
+                queryId, false, ServiceLogVerboseQueries())) {
             LOG("Q#%llu: '%s' mode=%u -> total=%u sent=%u/%u",
                 queryId, query.c_str(), static_cast<uint32_t>(queryMode),
                 totalFound, outCount, totalFound);
-            if (outCount > 0) {
+            if (outCount > 0 && (ServiceLogVerboseQueries() || queryId <= 3)) {
                 LOG("  top: '%s' (freq=%d)", sorted[0].first.c_str(), sorted[0].second);
             }
         }
@@ -907,6 +1131,9 @@ private:
     scoped_unmap m_fullMixedView;
     scoped_unmap m_schemeMixedView[kDoublePinyinSchemeCount];
     std::wstring m_dataDir;
+    pinyin_mixed::MixedServiceIndex m_mixed;
+    uint64_t m_dictFileSize = 0;
+    uint64_t m_dictFingerprint = 0;
     HotWordCache     m_hotCache;      // Top-N frequent multi-char words
     unique_handle    m_ipcMapping;
     scoped_unmap     m_ipcView;
@@ -917,6 +1144,9 @@ private:
     unique_handle    m_hServiceReady;
     std::atomic<bool> m_running{false};
     IpcNamespace     m_ipcNamespace = IpcNamespace::Global;
+#ifdef PINYINIME_SERVICE_TESTING
+    ServiceTestOptions m_testOptions;
+#endif
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -944,6 +1174,9 @@ int wmain(int argc, wchar_t* argv[])
     LOG("========================================");
     LOG("PinyinIMEDictService starting (pid=%lu)", GetCurrentProcessId());
     LOG("========================================");
+    struct ServiceLogShutdownGuard {
+        ~ServiceLogShutdownGuard() { ServiceLogShutdown(); }
+    } serviceLogShutdownGuard;
 
     // ── Determine paths ─────────────────────────────────────────────────
     // Application binaries and dictionary sources stay under Program Files.
@@ -957,18 +1190,54 @@ int wmain(int argc, wchar_t* argv[])
 
     // ── Check command line ──────────────────────────────────────────────
     bool runTest = false;
+#ifdef PINYINIME_SERVICE_TESTING
+    ServiceTestOptions testOptions;
+#endif
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--dict") == 0 && i + 1 < argc) {
             dictPath = argv[++i];
         } else if (wcscmp(argv[i], L"--test") == 0) {
             runTest = true;
+        } else if (wcscmp(argv[i], L"--verbose-query-log") == 0) {
+            ServiceLogSetVerboseQueries(true);
         }
+#ifdef PINYINIME_SERVICE_TESTING
+        else if (wcscmp(argv[i], L"--test-ipc-tag") == 0 && i + 1 < argc) {
+            testOptions.ipc_tag = argv[++i];
+        } else if (wcscmp(argv[i], L"--test-skip-pending-rebuild") == 0) {
+            testOptions.skip_pending_rebuild = true;
+        } else if (wcscmp(argv[i], L"--test-fail-prepare") == 0) {
+            testOptions.fail_prepare = true;
+        } else if (wcscmp(argv[i], L"--test-mutate-state-after-prepare") == 0) {
+            testOptions.mutate_state_after_prepare = true;
+        } else if (wcscmp(argv[i], L"--test-fail-ipc-channel") == 0) {
+            testOptions.fail_ipc_channel = true;
+        } else if (wcscmp(argv[i], L"--test-fail-stop-event") == 0) {
+            testOptions.fail_stop_event = true;
+        } else if (wcscmp(argv[i], L"--test-fail-ready-event") == 0) {
+            testOptions.fail_ready_event = true;
+        } else if (wcscmp(argv[i], L"--test-invalidate-stop-before-run") == 0) {
+            testOptions.invalidate_stop_before_run = true;
+        }
+#endif
     }
+#ifdef PINYINIME_SERVICE_TESTING
+    if (!IsValidTestIpcTag(testOptions.ipc_tag)) {
+        LOG_CRITICAL("FAIL: test service requires --test-ipc-tag T14_<safe-id>");
+        return 2;
+    }
+#endif
 
     // ── Single-instance check MUST happen before any dictionary work ────
     // Otherwise a second instance can race the active service while both try
     // to rebuild or replace the same dictionary files.
-    unique_handle hSingleInstance(CreateMutexW(nullptr, TRUE, PinyinIME_DICT_SERVICE_MUTEX));
+#ifdef PINYINIME_SERVICE_TESTING
+    const std::wstring serviceMutexName =
+        L"Local\\PinyinIME_" + testOptions.ipc_tag + L"_DictService_SingleInstance";
+#else
+    const std::wstring serviceMutexName = PinyinIME_DICT_SERVICE_MUTEX;
+#endif
+    unique_handle hSingleInstance(CreateMutexW(nullptr, TRUE, serviceMutexName.c_str()));
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         DWORD waitResult = WaitForSingleObject(hSingleInstance.get(), 0);
         if (waitResult == WAIT_ABANDONED) {
@@ -985,94 +1254,189 @@ int wmain(int argc, wchar_t* argv[])
         return 0;
     }
 
+    // ── Installation state gates all core loading ────────────────────────
+    const pinyin_service::InstallStateDecision installDecision =
+        pinyin_service::EvaluateInstallState(install_state::DefaultPath());
+    if (!pinyin_service::ShouldStartService(installDecision)) {
+        LOG_CRITICAL("FAIL: Service startup blocked by install state %ls: %ls",
+            pinyin_service::InstallStateDispositionName(installDecision.disposition),
+            installDecision.detail.c_str());
+        return 1;
+    }
+    const bool pendingReboot =
+        pinyin_service::ShouldFinalizePendingReboot(installDecision);
+    if (pendingReboot) {
+        LOG("PendingReboot core files are in place; dictionary verification/rebuild required");
+    }
+
     // ── Verify or rebuild dictionary set ────────────────────────────────
     const std::wstring dataDir = pinyin_paths::GetPinyinDataDirectoryW();
+    const std::wstring defaultDictPath = pinyin_paths::GetPinyinDictPathW();
     const bool customDict =
-        _wcsicmp(dictPath.c_str(), pinyin_paths::GetPinyinDictPathW().c_str()) != 0;
-    const bool pendingReboot = HasPendingRebootInstallState();
-    if (!customDict && pendingReboot) {
-        std::wstring pendingError;
-        if (!VerifyPendingInstallCoreFiles(&pendingError)) {
-            LOG("FAIL: pending reboot core files are not in place yet: %ls",
-                pendingError.c_str());
-            return 1;
+        _wcsicmp(dictPath.c_str(), defaultDictPath.c_str()) != 0;
+    const std::wstring expectedStamp =
+        PinyinDictionaryVersionStamp(PINYINIME_VERSION);
+
+    pinyin_service::DictionaryStartupPlan plan =
+        pinyin_service::PlanDictionaryStartup(
+            dataDir, expectedStamp, customDict, dictPath);
+    bool dictionaryVersionVerified = customDict || plan.legacyReady;
+    if (!customDict && !plan.legacyReady) {
+        LOG_CRITICAL("dictionary set invalid: %ls", plan.detail.c_str());
+    } else if (!customDict) {
+        LOG("dictionary generation '%ls' and core manifest match %ls",
+            plan.generation.c_str(),
+            pinyin_paths::Utf8FromWide(expectedStamp).c_str());
+        if (!plan.mixedIndexAllowed) {
+            LOG("WARN: %ls", plan.detail.c_str());
         }
     }
-    std::wstring activeGeneration;
-    std::wstring invalidReason;
-    bool dictionaryVersionVerified =
-        customDict || DictionaryVersionMatchesCurrentBuild(&activeGeneration, &invalidReason);
 
-    if (!customDict && (pendingReboot || !dictionaryVersionVerified)) {
+    bool dictionaryRebuildRequired = !customDict &&
+        (pendingReboot || !dictionaryVersionVerified);
+#ifdef PINYINIME_SERVICE_TESTING
+    if (testOptions.skip_pending_rebuild && pendingReboot &&
+        dictionaryVersionVerified) {
+        // Test-only: the fixture manifest was already verified; avoid a full
+        // dict_compiler rebuild while still exercising pre-publish finalization.
+        dictionaryRebuildRequired = false;
+        LOG("TEST: skipping PendingReboot dictionary rebuild for already verified manifest");
+    }
+#endif
+    if (dictionaryRebuildRequired) {
         LOG("Dictionary rebuild required (%s): %ls",
             pendingReboot ? "PendingReboot" : "invalid dictionary set",
-            invalidReason.c_str());
+            plan.detail.c_str());
 
         HANDLE compileMutex = nullptr;
         std::wstring mutexError;
         if (!pinyin_dict::AcquireDictionaryCompileMutex(&compileMutex, 10 * 60 * 1000,
                                                          &mutexError)) {
-            LOG("FAIL: cannot acquire dictionary compile mutex: %ls", mutexError.c_str());
+            LOG_CRITICAL("FAIL: cannot acquire dictionary compile mutex: %ls",
+                         mutexError.c_str());
             return 1;
         }
 
-        // Re-check after waiting for another compiler; PendingReboot still
-        // forces one rebuild to guarantee the new compiler produced the set.
-        invalidReason.clear();
-        const bool validNow = DictionaryVersionMatchesCurrentBuild(
-            &activeGeneration, &invalidReason);
+        plan = pinyin_service::DictionaryStartupPlan{};
+        plan = pinyin_service::PlanDictionaryStartup(
+            dataDir, expectedStamp, false, L"");
+        const bool validNow = plan.legacyReady;
         if (pendingReboot || !validNow) {
-            // The old lock file is obsolete; use only the named mutex.
             DeleteFileW(pinyin_paths::JoinPath(dataDir, L"dict.bin.lock").c_str());
             std::wstring compileError;
             if (!CompileAndPublishDictionaries(dir, &compileError)) {
                 pinyin_dict::ReleaseDictionaryCompileMutex(&compileMutex);
-                LOG("FAIL: dictionary rebuild failed: %ls", compileError.c_str());
+                LOG_CRITICAL("FAIL: dictionary rebuild failed: %ls", compileError.c_str());
                 return 1;
             }
-            invalidReason.clear();
-            dictionaryVersionVerified = DictionaryVersionMatchesCurrentBuild(
-                &activeGeneration, &invalidReason);
-        } else {
-            dictionaryVersionVerified = true;
+            plan = pinyin_service::DictionaryStartupPlan{};
+            plan = pinyin_service::PlanDictionaryStartup(
+                dataDir, expectedStamp, false, L"");
         }
+        dictionaryVersionVerified = plan.legacyReady;
         pinyin_dict::ReleaseDictionaryCompileMutex(&compileMutex);
     }
 
-    LOG("dictionary version verified: %s", dictionaryVersionVerified ? "yes" : "no");
     if (!customDict && !dictionaryVersionVerified) {
-        LOG("FAIL: no verified dictionary set is available; service will not start");
+        LOG_CRITICAL("FAIL: no verified dictionary set is available; service will not start");
         return 1;
     }
-    if (!customDict) {
-        if (activeGeneration.empty()) {
-            LOG("FAIL: no active dictionary generation is available");
-            return 1;
-        }
-        dictPath = pinyin_paths::JoinPath(
-            pinyin_dict::GenerationPath(dataDir, activeGeneration), L"dict.bin");
-        LOG("active dict path: %ls", dictPath.c_str());
+    if (!customDict && plan.generation.empty()) {
+        LOG_CRITICAL("FAIL: no active dictionary generation is available");
+        return 1;
     }
 
-    // ── Start service ───────────────────────────────────────────────────
+    const bool mixedIndexManifestOk =
+        !customDict && plan.mixedIndexAllowed;
+    if (!customDict) {
+        dictPath = plan.dictPath;
+        LOG("active dict path: %ls", dictPath.c_str());
+        if (!mixedIndexManifestOk) {
+            LOG("WARN: %ls", plan.detail.empty()
+                ? L"mixed index unavailable; legacy-only mode"
+                : plan.detail.c_str());
+        }
+    } else {
+        dictPath = plan.dictPath;
+        LOG("custom dict path: %ls; mixed mode disabled (no manifest authority)",
+            dictPath.c_str());
+    }
+
+    // Re-check installation state after a potentially long dictionary
+    // verification/rebuild so a repair-required state cannot be raced.
+    const pinyin_service::InstallStateDecision preStartDecision =
+        pinyin_service::EvaluateInstallState(install_state::DefaultPath());
+    if (!pinyin_service::ShouldStartService(preStartDecision)) {
+        LOG_CRITICAL("FAIL: install state changed during dictionary startup (%ls): %ls",
+            pinyin_service::InstallStateDispositionName(preStartDecision.disposition),
+            preStartDecision.detail.c_str());
+        return 1;
+    }
+
+    // ── Prepare dictionary resources before exposing any IPC object ─────
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
     DictService service;
+#ifdef PINYINIME_SERVICE_TESTING
+    service.setTestOptionsForTest(testOptions);
+#endif
     g_pService = &service;
 
-    if (!service.initialize(dictPath.c_str())) {
-        LOG("=== INITIALIZATION FAILED ===");
-        // Do not signal ServiceReady on failure.
+    if (!service.prepare(dictPath.c_str(), mixedIndexManifestOk)) {
+        LOG_CRITICAL("=== PREPARE FAILED ===");
+        // No IPC channel or Ready event has been created yet.
+        service.shutdown();
         g_pService = nullptr;
+        SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
+        return 1;
+    }
+
+#ifdef PINYINIME_SERVICE_TESTING
+    if (testOptions.mutate_state_after_prepare) {
+        install_state::Record forced;
+        forced.state = install_state::State::RepairRequired;
+        forced.version = "T14-test";
+        forced.install_dir = "C:\\";
+        forced.detail = "forced final install-state check failure";
+        std::wstring saveError;
+        if (!install_state::Save(forced, install_state::DefaultPath(), &saveError)) {
+            LOG_CRITICAL("TEST: failed to inject final-state failure: %ls",
+                         saveError.c_str());
+            service.shutdown();
+            g_pService = nullptr;
+            SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
+            return 1;
+        }
+    }
+#endif
+
+    if (!FinalizeInstallStateBeforePublish(dictionaryVersionVerified, customDict)) {
+        LOG_CRITICAL("FAIL: pre-publish install state requires repair; stopping service");
+        service.shutdown();
+        g_pService = nullptr;
+        SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
         return 1;
     }
 
     if (!customDict) {
-        // The current generation is mapped. Older generations can now be
-        // removed best-effort; if another process still maps one, it is left
-        // in place and retried on a later startup.
-        pinyin_dict::CleanupOtherDictionaryGenerations(dataDir, activeGeneration);
-        VerifyPendingInstallAfterServiceReady(dictionaryVersionVerified);
+        // The current generation is verified. Older generations can now be
+        // removed best-effort before any client can observe ServiceReady.
+        pinyin_dict::CleanupOtherDictionaryGenerations(dataDir, plan.generation);
     }
+
+    if (!service.publish()) {
+        LOG_CRITICAL("=== PUBLISH FAILED ===");
+        service.shutdown();
+        g_pService = nullptr;
+        SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
+        return 1;
+    }
+
+#ifdef PINYINIME_SERVICE_TESTING
+    if (testOptions.invalidate_stop_before_run) {
+        LOG_CRITICAL("TEST: invalidating stop event before run()");
+        service.invalidateStopEventForTest();
+    }
+#endif
 
     // ── If --test flag: run a few test lookups then exit ────────────────
     if (runTest) {
@@ -1085,16 +1449,22 @@ int wmain(int argc, wchar_t* argv[])
         service.testLookup("a");
         service.testLookup("sh");
         LOG("=== TEST COMPLETE ===");
+        service.shutdown();
         g_pService = nullptr;
+        SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
         return 0;
     }
 
     // ── Run the IPC loop ────────────────────────────────────────────────
     LOG("Entering IPC loop (Ctrl+C to stop)...");
-    service.run();
-
+    const bool runOk = service.run();
+    service.shutdown();
     g_pService = nullptr;
     SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
+    if (!runOk) {
+        LOG_CRITICAL("FAIL: IPC loop terminated with an error");
+        return 1;
+    }
     LOG("=== Stopped ===");
     return 0;
 }

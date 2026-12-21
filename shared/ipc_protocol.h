@@ -54,7 +54,7 @@
 //   │    input_len    — bytes in input buffer (incl. null term)    │
 //   │    output_count — number of valid IpcCandidate in output[]   │
 //   │    output_total — total matches found (may exceed output_count)│
-//   │    status       — 0=idle, 1=query_pending, 2=reply_ready    │
+//   │    status       — 0=idle, 1=pending, 2=reply, 3=error, 4=processing│
 //   │    error_code   — 0=OK, nonzero=error                        │
 //   │    reserved[...]                                             │
 //   ├──────────────────────────────────────────────────────────────┤
@@ -70,20 +70,22 @@
 //   2. DLL sets status = QUERY_PENDING (InterlockedExchange)
 //   3. DLL signals Evt_Query (SetEvent)
 //   4. DLL waits on Evt_Reply with 50ms timeout (WaitForSingleObject)
-//   5. Service wakes on Evt_Query, reads input buffer
-//   6. Service queries dict.bin, writes candidates to output buffer
-//   7. Service sets status = REPLY_READY (InterlockedExchange)
+//   5. Service CASes status QUERY_PENDING -> PROCESSING and reads input
+//   6. Service queries dict.bin / mixed sidecar and writes output buffers
+//   7. Service checks query_id and CASes PROCESSING -> REPLY_READY/ERROR
 //   8. Service signals Evt_Reply (SetEvent)
-//   9. DLL wakes, reads output buffer, returns candidates to engine
+//   9. DLL wakes, validates query_id/ABI/magic, reads output, resets IDLE
 //
 // TIMEOUT BEHAVIOR:
-//   If DLL times out (50ms), it returns empty results — the IME shows no
-//   candidates for this keystroke. The next keystroke retries. This prevents
-//   a dead/hung service from freezing the user's application.
+//   If DLL times out (50ms), it returns empty/structured status so the host
+//   app never freezes. New clients leave PROCESSING intact and drain the late
+//   reply before publishing another request; a stale response is never allowed
+//   to masquerade as the next query.
 //
 #pragma once
 #include <windows.h>
 #include <sddl.h>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -110,9 +112,13 @@
 
 enum IpcStatus : uint32_t {
     IPC_STATUS_IDLE          = 0,  // Channel is free
-    IPC_STATUS_QUERY_PENDING = 1,  // DLL has written a query, waiting for reply
+    IPC_STATUS_QUERY_PENDING = 1,  // DLL has claimed the channel and is writing a query
     IPC_STATUS_REPLY_READY   = 2,  // Service has written results
     IPC_STATUS_ERROR         = 3,  // Service encountered an error
+    // Service has atomically claimed the request and is still executing it.
+    // New clients must not overwrite a PROCESSING channel: a timed-out client
+    // may have released its mutex, but the old reply can still finish later.
+    IPC_STATUS_PROCESSING    = 4,
 };
 
 // Query mode is carried in IpcHeader::reserved[0]. The field was previously
@@ -121,7 +127,48 @@ enum IpcQueryMode : uint32_t {
     IPC_QUERY_MODE_LOOKUP  = 0,
     IPC_QUERY_MODE_COMPOSE = 1,
     IPC_QUERY_MODE_EXACT   = 2,
+    IPC_QUERY_MODE_MIXED   = 3,
 };
+
+enum class MixedSearchStatus : uint32_t {
+    Complete = 0,
+    Partial = 1,
+    Deferred = 2,
+    Unsupported = 3,
+    Error = 4,
+    InvalidInput = 5,
+};
+
+enum class MixedCandidateKind : uint8_t {
+    FullDictionaryWord = 0,
+    ComposedSentence = 1,
+    Prefix = 2,
+};
+
+enum IpcMixedReplyFlags : uint32_t {
+    IPC_MIXED_REPLY_STATE_BUDGET_HIT = 1u << 0,
+    IPC_MIXED_REPLY_DEADLINE_HIT = 1u << 1,
+    IPC_MIXED_REPLY_BEAM_PRUNED = 1u << 2,
+    IPC_MIXED_REPLY_MATCH_TRUNCATED = 1u << 3,
+    IPC_MIXED_REPLY_CANDIDATE_TRUNCATED = 1u << 4,
+    IPC_MIXED_REPLY_DEFERRED = 1u << 5,
+    IPC_MIXED_REPLY_INVALID_INPUT = 1u << 6,
+};
+
+enum IpcMixedCandidateFlags : uint8_t {
+    IPC_MIXED_CANDIDATE_VALID = 1u << 0,
+    IPC_MIXED_CANDIDATE_SEARCH_PARTIAL = 1u << 1,
+};
+
+enum IpcReplyCapability : uint32_t {
+    IPC_REPLY_CAP_MIXED_QUERY = 1u << 0,
+};
+
+constexpr uint32_t IPC_MIXED_REQUEST_MAGIC = 0x51524D50u;  // "PMRQ"
+constexpr uint16_t IPC_MIXED_REQUEST_VERSION = 1;
+constexpr uint32_t IPC_MIXED_REPLY_VERSION = 1;
+constexpr uint32_t IPC_MIXED_REQUEST_FLAG_SUPPLEMENT = 1u << 0;
+constexpr uint32_t IPC_MAX_MIXED_RAW_LEN = 128;
 
 // reserved[1] is a bit mask so one request can carry the mixed-input state
 // without changing the more commonly used query mode field.
@@ -149,6 +196,9 @@ enum IpcError : uint32_t {
     IPC_ERROR_QUERY_TOO_LONG  = 2,  // Input exceeds IPC_MAX_INPUT_LEN
     IPC_ERROR_INTERNAL        = 3,  // Internal service error
     IPC_ERROR_PROTOCOL_MISMATCH = 4, // Peer uses a different shared-memory layout
+    IPC_ERROR_UNSUPPORTED_MODE = 5,  // Unknown IpcHeader::reserved[0] mode
+    IPC_ERROR_INVALID_MIXED_REQUEST = 6, // Malformed mode-3 request or input
+    IPC_ERROR_MIXED_UNAVAILABLE = 7, // Sidecar missing, corrupt or mismatched
 };
 
 // ── Packed IPC structures ───────────────────────────────────────────────
@@ -162,7 +212,9 @@ struct IpcHeader {
     uint32_t output_total;       // Total matches (may exceed output_count)
     volatile uint32_t status;    // IpcStatus — atomic read/write across processes
     uint32_t error_code;         // IpcError — valid when status==IPC_STATUS_ERROR
-    uint32_t reserved[10];       // [0]=mode [1]=flags [2]=scheme [3]=ABI; pad to 64 bytes
+    uint32_t reserved[10];       // [0]=mode [1]=flags [2]=scheme [3]=ABI [4]=reply magic
+                                 // [5]=reply capability [6..7]=generation fingerprint
+                                 // [8]=mixed index version [9]=mode-3 search status
 };
 static_assert(sizeof(IpcHeader) == 64, "IpcHeader must be 64 bytes");
 
@@ -181,6 +233,59 @@ struct IpcCandidate {
     // this string data area. The service writes words consecutively.
 };
 static_assert(sizeof(IpcCandidate) == 8, "IpcCandidate must be 8 bytes");
+
+// Mode 3 request lives at IPC_INPUT_OFFSET (64); encoded input follows it at
+// IPC_MIXED_REQUEST_DATA_OFFSET (96). Mode 0/1/2 keep using IPC_INPUT_OFFSET as
+// their NUL-terminated string buffer.
+struct IpcMixedRequest {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t header_size;
+    uint32_t flags;
+    uint32_t encoded_len;       // bytes excluding NUL
+    uint32_t raw_len;           // bytes excluding apostrophes
+    uint32_t boundary_count;    // explicit boundary count
+    uint32_t reserved[2];
+};
+static_assert(sizeof(IpcMixedRequest) == 32, "IpcMixedRequest must be 32 bytes");
+
+// Mode 3 response layout starts at IPC_OUTPUT_OFFSET (576), reinterpreting the
+// mode-3 output region only. Mode 0/1/2 layout and IpcCandidate remain intact.
+struct IpcMixedReplyHeader {
+    uint32_t version;
+    uint32_t status;             // MixedSearchStatus
+    uint32_t flags;              // IpcMixedReplyFlags
+    uint32_t result_count;       // IpcMixedCandidate entries written
+    uint32_t output_total;       // candidates before output cap
+    uint32_t best_raw_end;
+    uint32_t states_expanded;
+    uint32_t beam_pruned;
+    uint32_t raw_matches;
+    uint32_t search_elapsed_us;
+    uint32_t reserved[6];        // reserved[0] = serialized response bytes
+                                 // reserved[1] = echoed request input_len
+};
+static_assert(sizeof(IpcMixedReplyHeader) == 64, "IpcMixedReplyHeader must be 64 bytes");
+
+struct IpcMixedCandidate {
+    uint32_t word_offset;                // mapping base -> UTF-8 word
+    uint32_t canonical_offset;           // mapping base -> canonical full pinyin
+    uint32_t canonical_syllables_offset; // mapping base -> xian+zai form (required)
+    int32_t  frequency;
+    uint16_t raw_begin;
+    uint16_t raw_end;                    // half-open raw byte span, no apostrophes
+    uint16_t syllable_count;
+    uint8_t  token_count;
+    uint8_t  initial_count;
+    uint8_t  kind;                       // MixedCandidateKind
+    uint8_t  flags;                      // IpcMixedCandidateFlags
+    uint16_t reserved;
+};
+static_assert(sizeof(IpcMixedCandidate) == 28, "IpcMixedCandidate must be 28 bytes");
+static_assert(offsetof(IpcMixedCandidate, raw_begin) == 16,
+              "IpcMixedCandidate raw_begin offset changed");
+static_assert(offsetof(IpcMixedCandidate, kind) == 24,
+              "IpcMixedCandidate kind offset changed");
 
 #pragma pack(pop)
 
@@ -208,12 +313,43 @@ constexpr uint32_t IPC_STRING_AREA_OFFSET = IPC_OUTPUT_OFFSET
     + IPC_MAX_CANDIDATES * sizeof(IpcCandidate);
 constexpr uint32_t IPC_STRING_AREA_SIZE   = IPC_MAPPING_SIZE - IPC_STRING_AREA_OFFSET;
 
+// Mode 3 uses a distinct output layout beginning at IPC_OUTPUT_OFFSET. The old
+// IpcCandidate/string layout above is never read or written for mode 3; mode 3
+// clients use the helpers below and validate every offset against the mapping.
+constexpr uint32_t IPC_MIXED_REQUEST_DATA_OFFSET = IPC_INPUT_OFFSET
+    + sizeof(IpcMixedRequest);
+constexpr uint32_t IPC_MIXED_REQUEST_DATA_SIZE =
+    IPC_MAX_INPUT_LEN - sizeof(IpcMixedRequest);
+constexpr uint32_t IPC_MIXED_OUTPUT_OFFSET = IPC_OUTPUT_OFFSET;
+constexpr uint32_t IPC_MIXED_CANDIDATES_OFFSET = IPC_MIXED_OUTPUT_OFFSET
+    + sizeof(IpcMixedReplyHeader);
+constexpr uint32_t IPC_MIXED_STRING_AREA_OFFSET = IPC_MIXED_CANDIDATES_OFFSET
+    + IPC_MAX_CANDIDATES * sizeof(IpcMixedCandidate);
+constexpr uint32_t IPC_MIXED_STRING_AREA_SIZE =
+    IPC_MAPPING_SIZE - IPC_MIXED_STRING_AREA_OFFSET;
+
 // ── Inline helpers for accessing mapped regions ─────────────────────────
 
 inline IpcHeader*      ipcHeader(void* base)      { return static_cast<IpcHeader*>(base); }
 inline char*           ipcInputBuf(void* base)     { return static_cast<char*>(base) + IPC_INPUT_OFFSET; }
 inline IpcCandidate*   ipcOutputBuf(void* base)    { return reinterpret_cast<IpcCandidate*>(static_cast<char*>(base) + IPC_OUTPUT_OFFSET); }
 inline char*           ipcStringArea(void* base)   { return static_cast<char*>(base) + IPC_STRING_AREA_OFFSET; }
+
+inline IpcMixedRequest* ipcMixedRequest(void* base) {
+    return reinterpret_cast<IpcMixedRequest*>(static_cast<char*>(base) + IPC_INPUT_OFFSET);
+}
+inline char* ipcMixedRequestData(void* base) {
+    return static_cast<char*>(base) + IPC_MIXED_REQUEST_DATA_OFFSET;
+}
+inline IpcMixedReplyHeader* ipcMixedReplyHeader(void* base) {
+    return reinterpret_cast<IpcMixedReplyHeader*>(static_cast<char*>(base) + IPC_MIXED_OUTPUT_OFFSET);
+}
+inline IpcMixedCandidate* ipcMixedOutputBuf(void* base) {
+    return reinterpret_cast<IpcMixedCandidate*>(static_cast<char*>(base) + IPC_MIXED_CANDIDATES_OFFSET);
+}
+inline char* ipcMixedStringArea(void* base) {
+    return static_cast<char*>(base) + IPC_MIXED_STRING_AREA_OFFSET;
+}
 
 // ── Sandbox-penetrating security descriptor (RAII) ───────────────────────
 //

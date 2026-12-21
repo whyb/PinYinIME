@@ -15,12 +15,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
 #include "dict_binary.h"
 #include "dictionary_build.h"
 #include "hot_dict.h"
+#include "mixed_index.h"
 #include "runtime_paths.h"
 
 namespace pinyin_dict {
@@ -29,11 +31,12 @@ inline constexpr wchar_t kVersionFileName[] = L".dict-version";
 inline constexpr wchar_t kManifestFileName[] = L".dict-manifest";
 inline constexpr wchar_t kGenerationsDirectoryName[] = L"dicts";
 inline constexpr char kManifestSignature[] = "PinyinIME-dict-manifest";
-inline constexpr uint32_t kManifestFormat = 2;
+inline constexpr uint32_t kManifestFormat = 3;
 
 inline constexpr const wchar_t* kGeneratedFiles[] = {
     L"dict.bin",
     L"dict_hotwords.bin",
+    L"dict_mixed.bin",
     L"en_dict.bin",
     L"cn_en.bin",
     L"cn_en_double_pinyin.bin",
@@ -298,10 +301,74 @@ inline bool WriteTextAtomic(const std::wstring& path, const std::string& text,
     return true;
 }
 
+inline bool ValidateMixedIndexFile(const std::wstring& mixedPath,
+                                   const std::wstring& dictPath,
+                                   std::wstring* error = nullptr) {
+    auto map_readonly = [](const std::wstring& path, HANDLE* fileOut,
+                           HANDLE* mappingOut, void** viewOut,
+                           uint64_t* sizeOut) -> bool {
+        *fileOut = INVALID_HANDLE_VALUE;
+        *mappingOut = nullptr;
+        *viewOut = nullptr;
+        *sizeOut = 0;
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        *fileOut = file;
+        LARGE_INTEGER size = {};
+        if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
+            static_cast<uint64_t>(size.QuadPart) > (std::numeric_limits<size_t>::max)()) {
+            return false;
+        }
+        HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!mapping) return false;
+        *mappingOut = mapping;
+        void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        if (!view) return false;
+        *viewOut = view;
+        *sizeOut = static_cast<uint64_t>(size.QuadPart);
+        return true;
+    };
+
+    HANDLE mixedFile = INVALID_HANDLE_VALUE;
+    HANDLE mixedMapping = nullptr;
+    HANDLE dictFile = INVALID_HANDLE_VALUE;
+    HANDLE dictMapping = nullptr;
+    void* mixedView = nullptr;
+    void* dictView = nullptr;
+    uint64_t mixedSize = 0;
+    uint64_t dictSize = 0;
+
+    bool ok = map_readonly(mixedPath, &mixedFile, &mixedMapping, &mixedView, &mixedSize) &&
+              map_readonly(dictPath, &dictFile, &dictMapping, &dictView, &dictSize);
+    if (!ok) {
+        SetError(error, L"cannot map mixed index or source dict.bin for validation");
+    } else {
+        pinyin_mixed::MixedIndexReader reader;
+        std::string mixedError;
+        ok = reader.attach(mixedView, static_cast<size_t>(mixedSize),
+                           dictView, static_cast<size_t>(dictSize), &mixedError);
+        if (!ok) {
+            std::wstring message = L"invalid mixed index: ";
+            message.append(mixedError.begin(), mixedError.end());
+            SetError(error, message);
+        }
+    }
+
+    if (mixedView) UnmapViewOfFile(mixedView);
+    if (dictView) UnmapViewOfFile(dictView);
+    if (mixedMapping) CloseHandle(mixedMapping);
+    if (dictMapping) CloseHandle(dictMapping);
+    if (mixedFile != INVALID_HANDLE_VALUE) CloseHandle(mixedFile);
+    if (dictFile != INVALID_HANDLE_VALUE) CloseHandle(dictFile);
+    return ok;
+}
 inline bool ValidateStagedDictionary(const std::wstring& path,
                                      const std::wstring& name,
                                      std::wstring* error = nullptr) {
     const bool hotwords = _wcsicmp(name.c_str(), L"dict_hotwords.bin") == 0;
+    const bool mixedIndex = _wcsicmp(name.c_str(), L"dict_mixed.bin") == 0;
     uint64_t size = 0;
     std::string hash;
     if (!ComputeFileFingerprint(path, &size, &hash, error)) return false;
@@ -323,6 +390,13 @@ inline bool ValidateStagedDictionary(const std::wstring& path,
             return false;
         }
         return true;
+    }
+    if (mixedIndex) {
+        const size_t slash = path.find_last_of(L"\\/");
+        const std::wstring dictPath = slash == std::wstring::npos
+            ? std::wstring(L"dict.bin")
+            : path.substr(0, slash + 1) + L"dict.bin";
+        return ValidateMixedIndexFile(path, dictPath, error);
     }
 
     HANDLE file = CreateFileW(
@@ -555,6 +629,53 @@ inline bool VerifyManifest(const std::wstring& dataDir,
         }
     }
     if (generationOut) *generationOut = generation;
+    return true;
+}
+
+inline bool VerifyManifestCore(const std::wstring& dataDir,
+                               const std::wstring& expectedStamp,
+                               std::wstring* generationOut,
+                               bool* mixedOkOut,
+                               std::wstring* error = nullptr) {
+    if (mixedOkOut) *mixedOkOut = false;
+    if (generationOut) generationOut->clear();
+    std::string text;
+    DWORD readError = ERROR_SUCCESS;
+    if (!ReadSmallFile(ManifestPath(dataDir), &text, &readError)) {
+        SetError(error, L"dictionary manifest not found or unreadable: " +
+                            FormatWin32Error(readError));
+        return false;
+    }
+    std::wstring generation;
+    std::vector<ManifestFile> expected;
+    if (!ParseManifest(text, expectedStamp, &generation, &expected, error)) {
+        return false;
+    }
+    const std::wstring generationDir = GenerationPath(dataDir, generation);
+    bool mixedOk = true;
+    for (size_t i = 0; i < kGeneratedFileCount; ++i) {
+        const std::wstring name = kGeneratedFiles[i];
+        const std::wstring path = pinyin_paths::JoinPath(generationDir, name);
+        uint64_t actualSize = 0;
+        std::string actualHash;
+        if (_wcsicmp(name.c_str(), L"dict_mixed.bin") == 0) {
+            std::wstring mixedError;
+            if (!ComputeFileFingerprint(path, &actualSize, &actualHash, &mixedError) ||
+                actualSize != expected[i].size || actualHash != expected[i].hash) {
+                mixedOk = false;
+            }
+            continue;
+        }
+        if (!ComputeFileFingerprint(path, &actualSize, &actualHash, error)) {
+            return false;
+        }
+        if (actualSize != expected[i].size || actualHash != expected[i].hash) {
+            SetError(error, L"dictionary artifact mismatch: " + name);
+            return false;
+        }
+    }
+    if (generationOut) *generationOut = generation;
+    if (mixedOkOut) *mixedOkOut = mixedOk;
     return true;
 }
 

@@ -863,6 +863,48 @@ std::vector<CandidateMeta> DecodeWithInputCompletions(
     return AssembleLattice(std::move(lattice));
 }
 
+// Regression for the single-letter "z" IPC timeout: bounded prefix queries
+// must preserve the unlimited full-list ordering without materializing and
+// sorting tens of thousands of matches on every keystroke. The unfinished-tail
+// composer also uses bounded frequency-only selection for single letters.
+void TestSingleLetterBoundedPrefixQuery(const BinaryDictReader& reader) {
+    const char* const keys[] = {"z", "s", "y", "n", "j", "a"};
+    for (const char* key : keys) {
+        const auto bounded = reader.query(key, IPC_MAX_CANDIDATES);
+        Expect(!bounded.empty(),
+               "real dictionary: single-letter bounded query is empty");
+        const auto full = reader.query(key, 0);
+        Expect(full.size() >= bounded.size(),
+               "real dictionary: full single-letter query is smaller than bounded");
+        std::vector<std::pair<std::string, int>> expected(
+            full.begin(),
+            full.begin() + (std::min)(full.size(), bounded.size()));
+        Expect(expected == bounded,
+               "real dictionary: bounded single-letter query diverges from full order");
+    }
+
+    for (const char* key : {"z", "s", "y", "n"}) {
+        std::unordered_map<std::string, int> tailMap;
+        reader.prefixSearch(key, tailMap, 4, 6);
+        std::vector<std::pair<std::string, int>> expected(
+            tailMap.begin(), tailMap.end());
+        std::sort(expected.begin(), expected.end(),
+                  [](const auto& left, const auto& right) {
+                      if (left.second != right.second) {
+                          return left.second > right.second;
+                      }
+                      return left.first < right.first;
+                  });
+        if (expected.size() > 64) expected.resize(64);
+        const auto boundedTail = reader.queryPrefixTopK(
+            key, 4, 6, 64, DictPrefixRankOrder::FrequencyThenText);
+        Expect(boundedTail == expected,
+               "real dictionary: bounded frequency tail diverges from full order");
+        Expect(!reader.compose(key, IPC_MAX_CANDIDATES).empty(),
+               "real dictionary: single-letter compose is empty");
+    }
+}
+
 void TestRealDictionaryCandidatePolicy(const BinaryDictReader& reader) {
     const auto nijintian = DecodeReal(reader, "nijintian");
     const auto xian = DecodeReal(reader, "xian");
@@ -1275,6 +1317,7 @@ int main() {
 
     std::printf("Loaded: %zu keys, %zu entries\n\n",
                 reader.stateCount(), reader.entryCount());
+    TestSingleLetterBoundedPrefixQuery(reader);
     TestRealDictionaryCandidatePolicy(reader);
     TestRealDictionaryCompletionLengthPolicy(reader);
     TestFullAndDoublePinyinCandidatePoolParity(reader);

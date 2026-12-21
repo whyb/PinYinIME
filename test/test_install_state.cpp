@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../shared/install_state.h"
+#include "../service/service_startup.h"
 
 namespace {
 
@@ -183,6 +184,12 @@ int RunTests() {
           "missing state file does not load");
     Check(install_state::Remove(statePath, &error),
           "removing a missing state file succeeds");
+    {
+        const auto decision = pinyin_service::EvaluateInstallState(statePath);
+        Check(decision.disposition == pinyin_service::InstallStateDisposition::Normal &&
+                  pinyin_service::ShouldStartService(decision),
+              "missing install state resolves to normal startup");
+    }
 
     install_state::PendingFile fingerprint;
     Check(install_state::ComputeFileFingerprint(payloadPath, &fingerprint, &error),
@@ -211,6 +218,14 @@ int RunTests() {
     Check(ReadBytes(statePath, &stateBytes), "state file can be read");
     Check(stateBytes.find(record.detail) != std::string::npos,
           "state file stores detail as UTF-8");
+    {
+        const auto decision = pinyin_service::EvaluateInstallState(statePath);
+        Check(decision.disposition ==
+                  pinyin_service::InstallStateDisposition::PendingRebootApplied &&
+                  pinyin_service::ShouldStartService(decision) &&
+                  pinyin_service::ShouldFinalizePendingReboot(decision),
+              "PendingReboot with verified files permits startup and finalization");
+    }
 
     install_state::Record loaded;
     Check(install_state::Load(&loaded, statePath, &error),
@@ -236,14 +251,52 @@ int RunTests() {
     Check(WriteBytes(payloadPath, "HELLO"), "tampered file rewritten with same size");
     Check(!install_state::VerifyFiles(loaded, &error),
           "same-size tampering is detected by hash");
+    {
+        const auto decision = pinyin_service::EvaluateInstallState(statePath);
+        Check(decision.disposition ==
+                  pinyin_service::InstallStateDisposition::PendingRebootNotApplied &&
+                  !pinyin_service::ShouldStartService(decision),
+              "PendingReboot with unapplied files blocks startup");
+    }
     Check(WriteBytes(payloadPath, "hello"), "original pending file restored");
     Check(install_state::VerifyFiles(loaded, &error),
           "restored pending file verifies again");
+    {
+        const auto decision = pinyin_service::EvaluateInstallState(statePath);
+        Check(decision.disposition ==
+                  pinyin_service::InstallStateDisposition::PendingRebootApplied,
+              "restored PendingReboot file set becomes startable again");
+    }
 
     Check(DeleteFileW(payloadPath.c_str()) != FALSE, "pending file removed");
     Check(!install_state::VerifyFiles(loaded, &error),
           "missing pending file fails verification");
 
+    {
+        install_state::Record repair = record;
+        repair.state = install_state::State::RepairRequired;
+        repair.detail = "interrupted core replacement";
+        Check(install_state::Save(repair, statePath, &error),
+              "RepairRequired state saved");
+        const auto decision = pinyin_service::EvaluateInstallState(statePath);
+        Check(decision.state == install_state::State::RepairRequired &&
+                  decision.disposition ==
+                      pinyin_service::InstallStateDisposition::RepairRequired &&
+                  !pinyin_service::ShouldStartService(decision) &&
+                  !pinyin_service::ShouldFinalizePendingReboot(decision),
+              "RepairRequired is distinct from PendingReboot and blocks startup");
+    }
+    {
+        install_state::Record normal = record;
+        normal.state = install_state::State::Normal;
+        Check(install_state::Save(normal, statePath, &error),
+              "Normal state saved");
+        const auto decision = pinyin_service::EvaluateInstallState(statePath);
+        Check(decision.disposition ==
+                  pinyin_service::InstallStateDisposition::Normal &&
+                  pinyin_service::ShouldStartService(decision),
+              "Normal state allows startup");
+    }
     Check(WriteBytes(statePath,
                      "[install]\n"
                      "signature=PinyinIME-install-state\n"
@@ -253,6 +306,13 @@ int RunTests() {
     install_state::Record corrupt;
     Check(!install_state::Load(&corrupt, statePath, &error),
           "truncated state file is rejected");
+    {
+        const auto decision = pinyin_service::EvaluateInstallState(statePath);
+        Check(decision.disposition ==
+                  pinyin_service::InstallStateDisposition::Invalid &&
+                  !pinyin_service::ShouldStartService(decision),
+              "corrupt install state blocks startup");
+    }
 
     Check(WriteBytes(statePath,
                      "[install]\n"

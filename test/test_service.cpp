@@ -4,8 +4,9 @@
 // from the production PinyinIME service). Loads dict.bin and serves
 // queries via the same IPC protocol as the production service.
 //
-// Usage: test_service.exe [path\to\dict.bin]
+// Usage: test_service.exe [path\to\dict.bin] [mixed-delay-ms] [corrupt-mixed]
 //   If no path given, looks for dict.bin next to the executable.
+//   The optional delay/corrupt flags are test-only fault injection for mode-3 IPC.
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
@@ -13,9 +14,12 @@
 #include <vector>
 #include <cstdint>
 #include <cstdarg>
+#include <cstdlib>
 #include <unordered_map>
 
 #include "../shared/dict_binary.h"
+#include "../service/mixed_service.h"
+#include "../service/mixed_ipc.h"
 #include "../shared/hot_dict.h"
 #include <unordered_set>
 #include "../shared/ipc_protocol.h"
@@ -59,6 +63,15 @@ public:
         }
         LOG("[TestService] Header: magic=0x%08X ver=%u size=%u entries=%u\n",
             diskHeader.magic, diskHeader.version, diskHeader.total_file_size, diskHeader.entry_count);
+        LARGE_INTEGER fileSize = {};
+        if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0 ||
+            static_cast<uint64_t>(diskHeader.total_file_size) !=
+                static_cast<uint64_t>(fileSize.QuadPart)) {
+            LOG("[TestService] FAIL: dict.bin size mismatch\n");
+            CloseHandle(hFile);
+            return false;
+        }
+        m_dictFileSize = static_cast<uint64_t>(fileSize.QuadPart);
 
         if (diskHeader.magic != DICT_BIN_MAGIC) {
             LOG("[TestService] FAIL: Bad magic\n");
@@ -103,6 +116,24 @@ public:
         const std::wstring path(dictPath);
         const size_t slashPos = path.find_last_of(L"\\/");
         m_dataDir = slashPos == std::wstring::npos ? std::wstring() : path.substr(0, slashPos + 1);
+        m_dictFingerprint = pinyin_mixed::Fnv1a64(
+            m_dictView.get(), static_cast<size_t>(m_dictFileSize));
+        {
+            const std::wstring mixedPath = pinyin_mixed::DeriveMixedSidecarPath(path);
+            std::string mixedError;
+            if (m_mixed.initialize(mixedPath, m_dictView.get(), m_dictFileSize,
+                                   m_dictReader, &mixedError) &&
+                m_mixed.generationFingerprint() == m_dictFingerprint) {
+                LOG("[TestService] Mixed index loaded: nodes=%u terms=%u version=%u\n",
+                    m_mixed.reader().header().node_count,
+                    m_mixed.reader().header().term_count,
+                    m_mixed.indexVersion());
+            } else {
+                m_mixed.reset();
+                LOG("[TestService] WARN: mixed index unavailable (%s); legacy-only\n",
+                    mixedError.c_str());
+            }
+        }
         auto attach = [&](BinaryDictReader& reader, unique_handle& mapping,
                           scoped_unmap& view, const wchar_t* name) {
             const std::wstring filePath = m_dataDir + name;
@@ -235,8 +266,12 @@ public:
         }
     }
 
+    void setMixedDelayMs(uint32_t delayMs) { m_mixedDelayMs = delayMs; }
+    void setCorruptMixedReply(bool corrupt) { m_corruptMixedReply = corrupt; }
+
     void shutdown() {
         if (m_hEvtQuery.valid()) SetEvent(m_hEvtQuery.get());  // Wake loop
+        m_mixed.reset();
         m_dictView.reset();
         m_dictMapping.reset();
         m_ipcView.reset();
@@ -255,14 +290,37 @@ private:
 
         IpcHeader* hdr = ipcHeader(base);
 
-        // Check status — must be QUERY_PENDING
+        // Check status — must be QUERY_PENDING. Once claimed, mark PROCESSING
+        // so no new client can overwrite a slow search while it is running.
         uint32_t status = InterlockedCompareExchange(
             reinterpret_cast<volatile LONG*>(&hdr->status),
-            IPC_STATUS_IDLE, IPC_STATUS_QUERY_PENDING);
+            IPC_STATUS_PROCESSING, IPC_STATUS_QUERY_PENDING);
         if (status != IPC_STATUS_QUERY_PENDING) {
             LOG("  [%llu] Spurious wakeup (status=%u)\n", queryId, status);
             return;
         }
+        const uint32_t requestId = hdr->query_id;
+        auto publishResponse = [&](LONG terminalStatus) -> bool {
+            if (hdr->query_id != requestId) {
+                InterlockedCompareExchange(
+                    reinterpret_cast<volatile LONG*>(&hdr->status),
+                    IPC_STATUS_IDLE, IPC_STATUS_PROCESSING);
+                LOG("  [%llu] Discarded stale response (request=%u current=%u)\n",
+                    queryId, requestId, hdr->query_id);
+                return false;
+            }
+            const LONG previous = InterlockedCompareExchange(
+                reinterpret_cast<volatile LONG*>(&hdr->status),
+                terminalStatus, IPC_STATUS_PROCESSING);
+            if (previous != IPC_STATUS_PROCESSING) {
+                LOG("  [%llu] Channel changed before publish (status=%u)\n",
+                    queryId, previous);
+                return false;
+            }
+            SetEvent(m_hEvtReply.get());
+            return true;
+        };
+
         if (hdr->reserved[3] != IPC_PROTOCOL_ABI_VERSION) {
             LOG("  [%llu] Protocol ABI mismatch (got=%u expected=%u)\n",
                 queryId, hdr->reserved[3], IPC_PROTOCOL_ABI_VERSION);
@@ -271,8 +329,46 @@ private:
             hdr->output_total = 0;
             hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
             hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
-            hdr->status = IPC_STATUS_ERROR;
-            SetEvent(m_hEvtReply.get());
+            publishResponse(IPC_STATUS_ERROR);
+            return;
+        }
+
+        const uint32_t rawMode = hdr->reserved[0];
+        if (rawMode > static_cast<uint32_t>(IPC_QUERY_MODE_MIXED)) {
+            pinyin_mixed::FillIpcReplyCapability(
+                hdr, m_mixed.isAvailable(), m_dictFingerprint, m_mixed.indexVersion());
+            hdr->error_code = IPC_ERROR_UNSUPPORTED_MODE;
+            hdr->output_count = 0;
+            hdr->output_total = 0;
+            hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
+            hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
+            publishResponse(IPC_STATUS_ERROR);
+            return;
+        }
+        if (rawMode == static_cast<uint32_t>(IPC_QUERY_MODE_MIXED)) {
+            if (m_mixedDelayMs > 0) {
+                Sleep(m_mixedDelayMs);
+                if (hdr->query_id != requestId) {
+                    InterlockedCompareExchange(
+                        reinterpret_cast<volatile LONG*>(&hdr->status),
+                        IPC_STATUS_IDLE, IPC_STATUS_PROCESSING);
+                    LOG("  [%llu] Stale delayed mixed request dropped\n", queryId);
+                    return;
+                }
+            }
+            pinyin_mixed::MixedIpcOutcome outcome;
+            pinyin_mixed::ProcessMixedIpcQuery(base, hdr, m_mixed, m_dictFingerprint,
+                                               nullptr, &outcome);
+            if (m_corruptMixedReply &&
+                outcome.transportStatus == IPC_STATUS_REPLY_READY) {
+                ipcMixedReplyHeader(base)->version = IPC_MIXED_REPLY_VERSION + 1;
+            }
+            hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
+            hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
+            publishResponse(static_cast<LONG>(outcome.transportStatus));
+            LOG("  [%llu] mode=3 status=%u error=%u sent=%u/%u elapsed_us=%u\n",
+                queryId, outcome.mixedStatus, outcome.errorCode,
+                outcome.resultCount, outcome.outputTotal, outcome.searchElapsedUs);
             return;
         }
 
@@ -280,9 +376,11 @@ private:
         uint32_t inputLen = hdr->input_len;
         if (inputLen == 0 || inputLen > IPC_MAX_INPUT_LEN) {
             hdr->error_code = IPC_ERROR_QUERY_TOO_LONG;
+            hdr->output_count = 0;
+            hdr->output_total = 0;
+            hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
             hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
-            hdr->status = IPC_STATUS_ERROR;
-            SetEvent(m_hEvtReply.get());
+            publishResponse(IPC_STATUS_ERROR);
             return;
         }
 
@@ -301,14 +399,31 @@ private:
             }
         }
 
-        const IpcQueryMode queryMode =
-            static_cast<IpcQueryMode>(hdr->reserved[0]);
+        const IpcQueryMode queryMode = static_cast<IpcQueryMode>(rawMode);
         LOG("  [%llu] Query (mode=%u): \"%s\"", queryId,
             static_cast<uint32_t>(queryMode), query.c_str());
 
         std::vector<std::pair<std::string, int>> results;
         if (queryMode == IPC_QUERY_MODE_COMPOSE) {
             results = m_dictReader.compose(query, IPC_MAX_CANDIDATES);
+        } else if (queryMode == IPC_QUERY_MODE_EXACT) {
+            uint32_t exactCount = 0;
+            const DictFileEntry* exact = m_dictReader.find(query, exactCount);
+            if (exact && exactCount > 0) {
+                std::unordered_map<std::string, int> exactMap;
+                for (uint32_t i = 0; i < exactCount; ++i) {
+                    const char* word = m_dictReader.getWord(exact[i].word_offset);
+                    if (!word || word[0] == '\0') continue;
+                    auto& frequency = exactMap[std::string(word)];
+                    frequency = (std::max)(frequency, exact[i].frequency);
+                }
+                results.assign(exactMap.begin(), exactMap.end());
+                std::sort(results.begin(), results.end(),
+                    [](const auto& left, const auto& right) {
+                        if (left.second != right.second) return left.second > right.second;
+                        return left.first < right.first;
+                    });
+            }
         } else {
             results = m_dictReader.query(query, IPC_MAX_CANDIDATES);
 
@@ -363,11 +478,11 @@ private:
         hdr->error_code = IPC_ERROR_NONE;
         hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
         hdr->reserved[4] = IPC_PROTOCOL_ABI_REPLY_MAGIC;
+        pinyin_mixed::FillIpcReplyCapability(
+            hdr, m_mixed.isAvailable(), m_dictFingerprint, m_mixed.indexVersion());
 
         // Signal reply
-        InterlockedExchange(reinterpret_cast<volatile LONG*>(&hdr->status),
-                            IPC_STATUS_REPLY_READY);
-        SetEvent(m_hEvtReply.get());
+        publishResponse(IPC_STATUS_REPLY_READY);
     }
 
     // ── Members ──────────────────────────────────────────────────────────
@@ -384,6 +499,9 @@ private:
     scoped_unmap m_fullMixedView;
     scoped_unmap m_schemeMixedView[kDoublePinyinSchemeCount];
     std::wstring m_dataDir;
+    pinyin_mixed::MixedServiceIndex m_mixed;
+    uint64_t m_dictFileSize = 0;
+    uint64_t m_dictFingerprint = 0;
     HotWordCache     m_hotCache;
     unique_handle    m_hIpcMapping;
     scoped_unmap     m_ipcView;
@@ -392,6 +510,8 @@ private:
     unique_handle    m_hEvtStop;
     unique_handle    m_hIpcMutex;
     unique_handle    m_hServiceReady;
+    uint32_t         m_mixedDelayMs = 0;
+    bool             m_corruptMixedReply = false;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -400,6 +520,14 @@ int main(int argc, char* argv[]) {
     LOG("=== Test PinyinIME Dict Service ===\n");
 
     std::wstring dictPathStr;
+    uint32_t mixedDelayMs = 0;
+    bool corruptMixedReply = false;
+    if (argc >= 3) {
+        mixedDelayMs = static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 10));
+    }
+    if (argc >= 4) {
+        corruptMixedReply = std::atoi(argv[3]) != 0;
+    }
 
     if (argc >= 2) {
         // User-provided path: convert from UTF-8
@@ -416,6 +544,8 @@ int main(int argc, char* argv[]) {
     LOG("[TestService] dict.bin path: %ls\n", dictPath);
 
     TestDictService service;
+    service.setMixedDelayMs(mixedDelayMs);
+    service.setCorruptMixedReply(corruptMixedReply);
     if (!service.initialize(dictPath)) {
         LOG("[TestService] FAIL: Initialization failed\n");
         return 1;

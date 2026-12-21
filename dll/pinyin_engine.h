@@ -11,6 +11,7 @@
 #undef max
 #endif
 #include <string>
+#include <memory>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +22,9 @@
 #include <set>
 #include <algorithm>
 #include "dict_client.h"
+#include "legacy_evidence.h"
+#include "mixed_pinyin_types.h"
+#include "learned_mixed_recall.h"
 #include "input_session.h"
 #include "candidate_assembler.h"
 #include "candidate_meta.h"
@@ -99,7 +103,50 @@ public:
     // Bounded exact-input candidate snapshots for fast Backspace restore.
     std::unordered_map<std::string, std::vector<CandidateMeta>> m_candidateCache;
     std::deque<std::string> m_candidateCacheOrder;
+    struct LegacyEvidenceCacheEntry {
+        LegacyEvidence evidence;
+        std::list<std::string>::iterator lru;
+    };
+    std::unordered_map<std::string, LegacyEvidenceCacheEntry> m_legacyEvidenceCache;
+    std::list<std::string> m_legacyEvidenceLru;
+    std::uint64_t m_legacyEvidenceCacheEvictions = 0;
     static constexpr std::size_t CANDIDATE_CACHE_LIMIT = 256;
+    static constexpr std::size_t LEGACY_EVIDENCE_CACHE_LIMIT = 256;
+    bool m_legacyQueryBlockedByMixed = false;
+
+    // ── T3 mixed-pinyin side channel (never mixed into m_candidates) ──────
+    // T3 stores mode-3 results in an independent snapshot/cache so legacy
+    // ordering, pagination, partial commit and learning remain untouched.
+    bool m_mixedPinyinSchedulingEnabled = true;
+    LegacyEvidence m_lastLegacyEvidence;
+    MixedQueryDispatchState m_lastMixedDispatchState = MixedQueryDispatchState::Idle;
+    MixedPinyinSnapshot m_lastMixedSnapshot;
+    std::unordered_map<std::string, MixedPinyinReply> m_mixedCache;
+    std::deque<std::string> m_mixedCacheOrder;
+    std::size_t m_mixedCacheBytes = 0;
+    mutable std::unique_ptr<pinyin_learned_recall::LearnedMixedRecallIndex>
+        m_learnedMixedRecallIndex;
+    mutable std::uint64_t m_learnedMixedRecallIndexEpoch = 0;
+    static constexpr std::size_t MIXED_CACHE_LIMIT = 64;
+    static constexpr std::size_t MIXED_CACHE_MAX_BYTES = 1024 * 1024;
+    static constexpr uint32_t MIXED_SEARCH_RULES_VERSION = 1;
+    std::uint64_t m_mixedRequestSequence = 0;
+    std::uint64_t m_mixedQueryAttempts = 0;
+    std::uint64_t m_mixedQuerySuccesses = 0;
+    std::uint64_t m_mixedQueryTimeouts = 0;
+    std::uint64_t m_mixedCacheHits = 0;
+    std::uint64_t m_mixedCacheClears = 0;
+    std::uint64_t m_mixedStaleRepliesDropped = 0;
+    std::uint64_t m_mixedLocalDeferred = 0;
+    ULONGLONG m_mixedBackoffUntilMs = 0;
+    uint32_t m_mixedBackoffMs = 0;
+    struct ObservedServiceIdentity {
+        bool known = false;
+        uint32_t capability = 0;
+        uint64_t fingerprint = 0;
+        uint32_t index_version = 0;
+    };
+    ObservedServiceIdentity m_observedServiceIdentity;
     std::string m_lastCandidateLookup;
     std::string m_lastCandidateLeadingText;
     std::size_t m_lastCandidateRawLength = 0;
@@ -155,6 +202,10 @@ public:
         if (recomputeCandidates) {
             m_incrementalDecoder.reset();
             clearCandidateCache();
+            clearMixedCache();
+            clearMixedSnapshotState();
+            m_mixedBackoffUntilMs = 0;
+            m_mixedBackoffMs = 0;
             resetContinuationState();
             m_pageIndex = 0;
         }
@@ -171,6 +222,57 @@ public:
 
     static constexpr std::size_t syllableCacheMaxBytes() {
         return SYLLABLE_CACHE_MAX_BYTES;
+    }
+
+    std::size_t mixedCacheSize() const { return m_mixedCache.size(); }
+    std::size_t mixedCacheBytes() const { return m_mixedCacheBytes; }
+    std::uint64_t mixedCacheClears() const { return m_mixedCacheClears; }
+    std::uint64_t mixedCacheHits() const { return m_mixedCacheHits; }
+    std::size_t candidateCacheSize() const { return m_candidateCache.size(); }
+    static constexpr std::size_t candidateCacheMaxEntries() {
+        return CANDIDATE_CACHE_LIMIT;
+    }
+    bool hasCandidateCacheEntry(const std::string& key) const {
+        return m_candidateCache.find(key) != m_candidateCache.end();
+    }
+    std::size_t legacyEvidenceCacheSize() const { return m_legacyEvidenceCache.size(); }
+    bool hasLegacyEvidenceCacheEntry(const std::string& key) const {
+        return m_legacyEvidenceCache.find(key) != m_legacyEvidenceCache.end();
+    }
+    static constexpr std::size_t legacyEvidenceCacheMaxEntries() {
+        return LEGACY_EVIDENCE_CACHE_LIMIT;
+    }
+    std::uint64_t legacyEvidenceCacheEvictions() const {
+        return m_legacyEvidenceCacheEvictions;
+    }
+    std::size_t legacyEvidenceCacheApproxBytes() const {
+        std::size_t bytes = 0;
+        for (const auto& item : m_legacyEvidenceCache) {
+            bytes += sizeof(LegacyEvidenceCacheEntry) + item.first.capacity() + 64;
+        }
+        return bytes;
+    }
+    bool legacyQueryBlockedByMixed() const {
+        return m_legacyQueryBlockedByMixed;
+    }
+
+    // Returns true only when a captured request still matches the current raw
+    // input, lookup, session/commit generation, input mode and dictionary epoch.
+    bool isMixedRequestCurrent(const MixedQueryRequestContext& request) const {
+        if (!request.valid || !m_pSettings || !m_session.hasInput()) return false;
+        if (m_session.generation() != request.session_generation ||
+            m_session.commitGeneration() != request.commit_generation) {
+            return false;
+        }
+        if (m_session.rawInput() != request.raw_input ||
+            m_session.encodeWithExplicitBoundaries() != request.encoded_input ||
+            m_lookupKey != request.lookup_key ||
+            m_dict.dataEpoch() != request.dict_data_epoch) {
+            return false;
+        }
+        return static_cast<uint32_t>(m_pSettings->inputMode) == request.input_mode &&
+               static_cast<uint32_t>(m_pSettings->doublePinyinScheme) ==
+                   request.double_pinyin_scheme;
     }
 
     InputSession& session() { return m_session; }
@@ -233,6 +335,8 @@ public:
         m_dict.shutdown();
         m_incrementalDecoder.reset();
         clearCandidateCache();
+        clearMixedCache();
+        clearMixedSnapshotState();
         resetContinuationState();
         clearSyllableCache();
     }
@@ -491,6 +595,486 @@ public:
                context.continuation_raw_key + "|" + contextHints;
     }
 
+    std::string makeMixedCacheKey(const std::string& lookup) const {
+        const std::uint32_t policy = candidatePolicyBits(m_pSettings);
+        const ContextState& context = m_session.contextState();
+        std::vector<std::pair<std::string, double>> sortedHints(
+            context.continuation_hints.begin(), context.continuation_hints.end());
+        std::sort(sortedHints.begin(), sortedHints.end(),
+            [](const auto& left, const auto& right) { return left.first < right.first; });
+        std::string contextHints;
+        for (const auto& hint : sortedHints) {
+            contextHints += hint.first + "=" + std::to_string(hint.second) + ";";
+        }
+        return m_session.encodeWithExplicitBoundaries() + "|" + lookup + "|" +
+               std::to_string(static_cast<int>(m_session.inputMode())) + "|" +
+               std::to_string(static_cast<int>(m_session.doublePinyinScheme())) + "|" +
+               std::to_string(m_dict.dataEpoch()) + "|" +
+               std::to_string(m_dict.serviceGenerationFingerprint()) + "|" +
+               std::to_string(m_dict.mixedIndexVersion()) + "|" +
+               std::to_string(MIXED_SEARCH_RULES_VERSION) + "|" +
+               std::to_string(m_session.commitGeneration()) + "|" +
+               std::to_string(policy) + "|" + context.confirmed_text + "|" +
+               context.continuation_raw_key + "|" + contextHints;
+    }
+
+    static std::size_t EstimateMixedReplyBytes(const MixedPinyinReply& reply) {
+        std::size_t bytes = sizeof(MixedPinyinReply) + 64;
+        bytes += reply.candidates.capacity() * sizeof(MixedPinyinCandidate);
+        for (const auto& candidate : reply.candidates) {
+            bytes += candidate.word.capacity() +
+                     candidate.canonical_key.capacity() +
+                     candidate.canonical_syllables.capacity();
+        }
+        return bytes;
+    }
+
+    void clearMixedSnapshotState() {
+        m_lastMixedSnapshot = MixedPinyinSnapshot{};
+        m_lastMixedDispatchState = MixedQueryDispatchState::Idle;
+    }
+
+    void clearMixedCache() {
+        if (!m_mixedCache.empty()) ++m_mixedCacheClears;
+        m_mixedCache.clear();
+        m_mixedCacheOrder.clear();
+        m_mixedCacheBytes = 0;
+    }
+
+    bool restoreCachedMixed(const std::string& key, MixedPinyinReply* out) const {
+        if (!out) return false;
+        auto it = m_mixedCache.find(key);
+        if (it == m_mixedCache.end()) return false;
+        *out = it->second;
+        return true;
+    }
+
+    void storeCachedMixed(const std::string& key, const MixedPinyinReply& reply) {
+        if (key.empty() || !reply.IsCacheable()) return;
+        const std::size_t bytes = EstimateMixedReplyBytes(reply);
+        if (bytes > MIXED_CACHE_MAX_BYTES) return;
+        auto existing = m_mixedCache.find(key);
+        if (existing != m_mixedCache.end()) {
+            m_mixedCacheBytes -= EstimateMixedReplyBytes(existing->second);
+            m_mixedCacheBytes += bytes;
+            existing->second = reply;
+            return;
+        }
+        while (!m_mixedCacheOrder.empty() &&
+               (m_mixedCache.size() >= MIXED_CACHE_LIMIT ||
+                m_mixedCacheBytes + bytes > MIXED_CACHE_MAX_BYTES)) {
+            const std::string oldest = m_mixedCacheOrder.front();
+            m_mixedCacheOrder.pop_front();
+            auto it = m_mixedCache.find(oldest);
+            if (it != m_mixedCache.end()) {
+                m_mixedCacheBytes -= EstimateMixedReplyBytes(it->second);
+                m_mixedCache.erase(it);
+            }
+        }
+        m_mixedCache.emplace(key, reply);
+        m_mixedCacheOrder.push_back(key);
+        m_mixedCacheBytes += bytes;
+    }
+
+    void storeCachedLegacyEvidence(const std::string& key, const LegacyEvidence& evidence) {
+        if (key.empty()) return;
+        auto existing = m_legacyEvidenceCache.find(key);
+        if (existing != m_legacyEvidenceCache.end()) {
+            existing->second.evidence = evidence;
+            m_legacyEvidenceLru.splice(
+                m_legacyEvidenceLru.begin(), m_legacyEvidenceLru,
+                existing->second.lru);
+            return;
+        }
+        while (m_legacyEvidenceCache.size() >= LEGACY_EVIDENCE_CACHE_LIMIT) {
+            if (m_legacyEvidenceLru.empty()) return;
+            const std::string victim = m_legacyEvidenceLru.back();
+            m_legacyEvidenceLru.pop_back();
+            auto victimIt = m_legacyEvidenceCache.find(victim);
+            if (victimIt == m_legacyEvidenceCache.end()) continue;
+            m_legacyEvidenceCache.erase(victimIt);
+            ++m_legacyEvidenceCacheEvictions;
+        }
+        auto lruIt = m_legacyEvidenceLru.insert(m_legacyEvidenceLru.begin(), key);
+        m_legacyEvidenceCache.emplace(
+            key, LegacyEvidenceCacheEntry{evidence, lruIt});
+    }
+
+    bool restoreCachedLegacyEvidence(const std::string& key, LegacyEvidence* out) {
+        if (!out) return false;
+        auto it = m_legacyEvidenceCache.find(key);
+        if (it == m_legacyEvidenceCache.end()) return false;
+        *out = it->second.evidence;
+        m_legacyEvidenceLru.splice(
+            m_legacyEvidenceLru.begin(), m_legacyEvidenceLru,
+            it->second.lru);
+        return true;
+    }
+
+    void SynchronizeServiceIdentity() {
+        if (!m_dict.serviceMetadataKnown()) return;
+        ObservedServiceIdentity current;
+        current.known = true;
+        current.capability = m_dict.serviceCapability();
+        current.fingerprint = m_dict.serviceGenerationFingerprint();
+        current.index_version = m_dict.mixedIndexVersion();
+        if (m_observedServiceIdentity.known &&
+            (current.capability != m_observedServiceIdentity.capability ||
+             current.fingerprint != m_observedServiceIdentity.fingerprint ||
+             current.index_version != m_observedServiceIdentity.index_version)) {
+            clearCandidateCache();
+            clearMixedCache();
+            clearMixedSnapshotState();
+            m_mixedBackoffUntilMs = 0;
+            m_mixedBackoffMs = 0;
+            m_incrementalDecoder.reset();
+            resetContinuationState();
+        }
+        m_observedServiceIdentity = current;
+    }
+
+    void TryScheduleMixedPinyin(bool legacyTransportHealthy,
+                                bool allow_network_query = true) {
+        if (!m_mixedPinyinSchedulingEnabled) {
+            m_lastMixedDispatchState = MixedQueryDispatchState::Disabled;
+            return;
+        }
+        if (!m_pSettings || m_pSettings->inputMode != InputMode::FullPinyin ||
+            isVModeInputActive() || !m_session.hasInput()) {
+            m_lastMixedDispatchState = MixedQueryDispatchState::NotApplicable;
+            return;
+        }
+        if (!legacyTransportHealthy) {
+            m_lastMixedDispatchState =
+                MixedQueryDispatchState::LegacyTransportUnhealthy;
+            return;
+        }
+        if (!ShouldQueryMixedPinyin(m_lastLegacyEvidence, true, true, false,
+                                    m_session.rawInput().empty(), true)) {
+            m_lastMixedDispatchState = MixedQueryDispatchState::ProtectedByEvidence;
+            return;
+        }
+        if (!m_dict.serviceMetadataKnown()) {
+            m_lastMixedDispatchState = MixedQueryDispatchState::NotProbed;
+            return;
+        }
+        if (!m_dict.mixedQuerySupported()) {
+            m_lastMixedDispatchState = MixedQueryDispatchState::UnsupportedService;
+            return;
+        }
+
+        const std::string encoded = m_session.encodeWithExplicitBoundaries();
+        MixedQueryRequestContext request;
+        request.raw_input = m_session.rawInput();
+        request.encoded_input = encoded;
+        request.lookup_key = m_lookupKey;
+        request.session_generation = m_session.generation();
+        request.commit_generation = m_session.commitGeneration();
+        request.dict_data_epoch = m_dict.dataEpoch();
+        request.input_mode = static_cast<uint32_t>(m_pSettings->inputMode);
+        request.double_pinyin_scheme =
+            static_cast<uint32_t>(m_pSettings->doublePinyinScheme);
+        request.valid = true;
+
+        if (request.raw_input.size() > IPC_MAX_MIXED_RAW_LEN ||
+            request.encoded_input.size() + 1 > IPC_MIXED_REQUEST_DATA_SIZE) {
+            ++m_mixedLocalDeferred;
+            MixedPinyinReply deferred;
+            deferred.transport = MixedQueryTransport::LocalDeferred;
+            deferred.status = MixedSearchStatus::Deferred;
+            deferred.flags = IPC_MIXED_REPLY_DEFERRED;
+            deferred.error_code = IPC_ERROR_NONE;
+            m_lastMixedSnapshot.valid = true;
+            m_lastMixedSnapshot.request = request;
+            m_lastMixedSnapshot.legacy_evidence_kind =
+                static_cast<uint32_t>(m_lastLegacyEvidence.kind);
+            m_lastMixedSnapshot.reply = std::move(deferred);
+            m_lastMixedDispatchState = MixedQueryDispatchState::LocalDeferred;
+            return;
+        }
+
+        const std::string cacheKey = makeMixedCacheKey(m_lookupKey);
+        MixedPinyinReply cached;
+        if (restoreCachedMixed(cacheKey, &cached)) {
+            ++m_mixedCacheHits;
+            m_lastMixedSnapshot.valid = true;
+            m_lastMixedSnapshot.request = request;
+            m_lastMixedSnapshot.cache_key = cacheKey;
+            m_lastMixedSnapshot.legacy_evidence_kind =
+                static_cast<uint32_t>(m_lastLegacyEvidence.kind);
+            m_lastMixedSnapshot.reply = std::move(cached);
+            m_lastMixedDispatchState = MixedQueryDispatchState::CacheHit;
+            return;
+        }
+
+        if (!allow_network_query) {
+            // Candidate-cache restore already contains the final mixed
+            // candidates. If the smaller mixed cache was evicted, do not issue
+            // an extra IPC request just to rebuild diagnostics.
+            return;
+        }
+        if (m_mixedBackoffUntilMs != 0 &&
+            GetTickCount64() < m_mixedBackoffUntilMs) {
+            m_lastMixedDispatchState = MixedQueryDispatchState::Backoff;
+            return;
+        }
+
+        request.request_sequence = ++m_mixedRequestSequence;
+        const uint64_t sentBefore = m_dict.mixedRequestsSent();
+        MixedPinyinReply reply = m_dict.queryMixedPinyin(encoded);
+        if (m_dict.mixedRequestsSent() > sentBefore) ++m_mixedQueryAttempts;
+
+        if (m_mixedRequestSequence != request.request_sequence ||
+            !isMixedRequestCurrent(request)) {
+            ++m_mixedStaleRepliesDropped;
+            SynchronizeServiceIdentity();
+            clearMixedSnapshotState();
+            m_lastMixedDispatchState = MixedQueryDispatchState::StaleDiscarded;
+            return;
+        }
+
+        m_lastMixedSnapshot.valid = true;
+        m_lastMixedSnapshot.request = request;
+        m_lastMixedSnapshot.cache_key = cacheKey;
+        m_lastMixedSnapshot.legacy_evidence_kind =
+            static_cast<uint32_t>(m_lastLegacyEvidence.kind);
+        m_lastMixedSnapshot.reply = reply;
+        m_lastMixedDispatchState = MixedQueryDispatchState::Queried;
+
+        if (reply.transport == MixedQueryTransport::Unsupported) {
+            m_lastMixedDispatchState =
+                MixedQueryDispatchState::UnsupportedService;
+        } else if (reply.transport == MixedQueryTransport::LocalDeferred) {
+            ++m_mixedLocalDeferred;
+            m_lastMixedDispatchState = MixedQueryDispatchState::LocalDeferred;
+        } else if (reply.transport == MixedQueryTransport::Ok &&
+                   reply.HasUsableSearch()) {
+            ++m_mixedQuerySuccesses;
+            m_mixedBackoffUntilMs = 0;
+            m_mixedBackoffMs = 0;
+            if (reply.IsCacheable()) storeCachedMixed(cacheKey, reply);
+        } else {
+            if (reply.transport == MixedQueryTransport::Timeout) {
+                ++m_mixedQueryTimeouts;
+            }
+            m_mixedBackoffMs = m_mixedBackoffMs == 0
+                ? 250u : (std::min)(2000u, m_mixedBackoffMs * 2u);
+            m_mixedBackoffUntilMs = GetTickCount64() + m_mixedBackoffMs;
+        }
+    }
+
+    static CandidateSearchStatus MapMixedSearchStatus(MixedSearchStatus status) {
+        switch (status) {
+            case MixedSearchStatus::Complete:
+                return CandidateSearchStatus::Complete;
+            case MixedSearchStatus::Partial:
+                return CandidateSearchStatus::Partial;
+            case MixedSearchStatus::Deferred:
+                return CandidateSearchStatus::Deferred;
+            case MixedSearchStatus::Unsupported:
+            case MixedSearchStatus::Error:
+            case MixedSearchStatus::InvalidInput:
+            default:
+                return CandidateSearchStatus::Unavailable;
+        }
+    }
+
+    static CandidateMatchKind MapMixedMatchKind(std::uint8_t kind) {
+        switch (static_cast<MixedCandidateKind>(kind)) {
+            case MixedCandidateKind::FullDictionaryWord:
+                return CandidateMatchKind::MixedDictionaryWord;
+            case MixedCandidateKind::ComposedSentence:
+                return CandidateMatchKind::MixedComposedSentence;
+            case MixedCandidateKind::Prefix:
+                return CandidateMatchKind::MixedPrefix;
+            default:
+                return CandidateMatchKind::Legacy;
+        }
+    }
+
+    int mixedUserFrequency(const std::string& canonical_key,
+                           const std::string& word) const {
+        if (canonical_key.empty() || word.empty()) return 0;
+        auto it = m_userDict.find(canonical_key);
+        if (it == m_userDict.end()) return 0;
+        int best = 0;
+        for (const auto& entry : it->second) {
+            if (entry.first == word) best = (std::max)(best, entry.second);
+        }
+        return best;
+    }
+
+    std::vector<CandidateMeta> BuildMixedCandidates(
+        std::size_t raw_length,
+        const std::string& continuation_anchor) const {
+        std::vector<CandidateMeta> result;
+        if (!m_lastMixedSnapshot.valid ||
+            !m_lastMixedSnapshot.reply.HasUsableSearch()) {
+            return result;
+        }
+        const MixedPinyinReply& reply = m_lastMixedSnapshot.reply;
+        const CandidateSearchStatus searchStatus =
+            MapMixedSearchStatus(reply.status);
+        auto spanKey = [](const std::string& word, std::size_t rawEnd) {
+            std::string key = word;
+            key.push_back('\0');
+            key.append(std::to_string(rawEnd));
+            return key;
+        };
+        std::unordered_set<std::string> emittedSpans;
+        emittedSpans.reserve(reply.candidates.size() + 16);
+        result.reserve(reply.candidates.size());
+        for (std::size_t sourceIndex = 0;
+             sourceIndex < reply.candidates.size(); ++sourceIndex) {
+            const auto& source = reply.candidates[sourceIndex];
+            if (source.word.empty() || source.canonical_key.empty() ||
+                source.canonical_syllables.empty()) {
+                continue;
+            }
+            if (source.raw_begin != 0 || source.raw_end == 0 ||
+                source.raw_end > raw_length || source.syllable_count == 0 ||
+                source.token_count == 0) {
+                continue;
+            }
+            const CandidateMatchKind matchKind =
+                MapMixedMatchKind(source.kind);
+            if (matchKind == CandidateMatchKind::Legacy) continue;
+
+            MixedCandidateInput input;
+            input.text = source.word;
+            input.canonical_key = source.canonical_key;
+            input.canonical_syllables = source.canonical_syllables;
+            input.system_frequency = source.frequency;
+            input.user_frequency =
+                mixedUserFrequency(source.canonical_key, source.word);
+            input.raw_begin = source.raw_begin;
+            input.raw_end = source.raw_end;
+            input.syllable_count = source.syllable_count;
+            input.token_count = source.token_count;
+            input.initial_count = source.initial_count;
+            input.match_kind = matchKind;
+            input.search_status = searchStatus;
+            input.search_flags = reply.flags;
+            input.mixed_source_rank = static_cast<std::uint32_t>(sourceIndex);
+            input.continuation_match =
+                !continuation_anchor.empty() &&
+                source.word.rfind(continuation_anchor, 0) == 0;
+            input.continuation_exact =
+                !continuation_anchor.empty() &&
+                source.word == continuation_anchor;
+            result.push_back(CandidateAssembler::MakeMixedCandidate(input));
+            emittedSpans.insert(spanKey(source.word, source.raw_end));
+        }
+
+        // M4: the Service has already truncated its system candidates.  Rebuild
+        // learned words from canonical keys locally and let them enter the
+        // existing assembler/dedupe/quota pipeline without enlarging Service.
+        const bool usableForRecall =
+            reply.transport == MixedQueryTransport::Ok &&
+            (reply.status == MixedSearchStatus::Complete ||
+             reply.status == MixedSearchStatus::Partial);
+        if (!usableForRecall || m_userDict.empty() || raw_length == 0) {
+            return result;
+        }
+        MixedInput parsed;
+        if (!ParseMixedInput(m_session.encodeWithExplicitBoundaries(), &parsed) ||
+            parsed.raw.size() != raw_length) {
+            return result;
+        }
+
+        struct LearnedRecall {
+            std::string word;
+            std::string canonical_key;
+            std::string canonical_syllables;
+            int user_frequency = 0;
+            int initial_count = 0;
+            std::size_t raw_end = 0;
+            std::size_t syllable_count = 0;
+            bool complete_raw = false;
+        };
+        if (!m_learnedMixedRecallIndex ||
+            m_learnedMixedRecallIndexEpoch != m_userDictEpoch) {
+            m_learnedMixedRecallIndex =
+                std::make_unique<pinyin_learned_recall::LearnedMixedRecallIndex>();
+            m_learnedMixedRecallIndex->Build(m_userDict);
+            m_learnedMixedRecallIndexEpoch = m_userDictEpoch;
+        }
+        std::vector<pinyin_learned_recall::LearnedMixedEntry> matches;
+        m_learnedMixedRecallIndex->Match(parsed, &matches);
+        std::vector<LearnedRecall> learned;
+        learned.reserve(matches.size());
+        for (const auto& matched : matches) {
+            if (matched.word.empty() || matched.user_frequency <= 0) continue;
+            if (pinyin_learned_recall::Utf8CharCount(matched.word) !=
+                matched.syllable_count) {
+                continue;
+            }
+            LearnedRecall recall;
+            recall.word = matched.word;
+            recall.canonical_key = matched.canonical_key;
+            recall.canonical_syllables = matched.canonical_syllables;
+            recall.user_frequency = matched.user_frequency;
+            recall.initial_count = matched.initial_count;
+            recall.raw_end = matched.raw_end;
+            recall.syllable_count = matched.syllable_count;
+            recall.complete_raw = matched.complete_raw;
+            learned.push_back(std::move(recall));
+        }
+        if (learned.empty()) return result;
+        std::sort(learned.begin(), learned.end(),
+                  [](const LearnedRecall& left, const LearnedRecall& right) {
+                      if (left.complete_raw != right.complete_raw) {
+                          return left.complete_raw;
+                      }
+                      if (left.raw_end != right.raw_end) {
+                          return left.raw_end > right.raw_end;
+                      }
+                      if (left.user_frequency != right.user_frequency) {
+                          return left.user_frequency > right.user_frequency;
+                      }
+                      if (left.canonical_key != right.canonical_key) {
+                          return left.canonical_key < right.canonical_key;
+                      }
+                      return left.word < right.word;
+                  });
+        constexpr std::size_t kMaxLearnedRecall = 64;
+        std::unordered_set<std::string> addedSpans;
+        addedSpans.reserve((std::min)(learned.size(), kMaxLearnedRecall));
+        std::size_t added = 0;
+        for (const LearnedRecall& recall : learned) {
+            if (added >= kMaxLearnedRecall) break;
+            const std::string key = spanKey(recall.word, recall.raw_end);
+            if (emittedSpans.count(key) != 0 || !addedSpans.insert(key).second) {
+                continue;
+            }
+            MixedCandidateInput input;
+            input.text = recall.word;
+            input.canonical_key = recall.canonical_key;
+            input.canonical_syllables = recall.canonical_syllables;
+            input.system_frequency = 0;
+            input.user_frequency = recall.user_frequency;
+            input.raw_begin = 0;
+            input.raw_end = recall.raw_end;
+            input.syllable_count = recall.syllable_count;
+            input.token_count = 1;
+            input.initial_count = recall.initial_count;
+            input.match_kind = recall.complete_raw
+                ? CandidateMatchKind::MixedDictionaryWord
+                : CandidateMatchKind::MixedPrefix;
+            input.search_status = searchStatus;
+            input.search_flags = reply.flags;
+            input.continuation_match =
+                !continuation_anchor.empty() &&
+                recall.word.rfind(continuation_anchor, 0) == 0;
+            input.continuation_exact =
+                !continuation_anchor.empty() &&
+                recall.word == continuation_anchor;
+            result.push_back(CandidateAssembler::MakeMixedCandidate(input));
+            ++added;
+        }
+        return result;
+    }
+
     std::uint64_t decoderVersion() const {
         return m_userDictEpoch ^
                (m_dict.dataEpoch() * 1099511628211ull);
@@ -540,6 +1124,31 @@ public:
     void clearCandidateCache() {
         m_candidateCache.clear();
         m_candidateCacheOrder.clear();
+        m_legacyEvidenceCache.clear();
+        m_legacyEvidenceLru.clear();
+    }
+
+    bool MixedDispatchAllowsCandidateCache() const {
+        if (!m_mixedPinyinSchedulingEnabled) return true;
+        switch (m_lastMixedDispatchState) {
+            case MixedQueryDispatchState::Idle:
+            case MixedQueryDispatchState::Disabled:
+            case MixedQueryDispatchState::NotApplicable:
+            case MixedQueryDispatchState::ProtectedByEvidence:
+            case MixedQueryDispatchState::UnsupportedService:
+            case MixedQueryDispatchState::CacheHit:
+                return true;
+            case MixedQueryDispatchState::Queried:
+                return m_lastMixedSnapshot.valid &&
+                       m_lastMixedSnapshot.reply.IsCacheable();
+            case MixedQueryDispatchState::NotProbed:
+            case MixedQueryDispatchState::LegacyTransportUnhealthy:
+            case MixedQueryDispatchState::LocalDeferred:
+            case MixedQueryDispatchState::StaleDiscarded:
+            case MixedQueryDispatchState::Backoff:
+            default:
+                return false;
+        }
     }
 
     void resetContinuationState() {
@@ -578,6 +1187,11 @@ public:
         m_session.clear();
         m_incrementalDecoder.reset();
         clearCandidateCache();
+        clearMixedCache();
+        clearMixedSnapshotState();
+        m_mixedBackoffUntilMs = 0;
+        m_mixedBackoffMs = 0;
+        m_observedServiceIdentity = {};
         resetContinuationState();
         m_dictQueriesSucceeded = true;
         m_lookupKey.clear();
@@ -645,48 +1259,46 @@ public:
         }
 
         const std::vector<DictClient::Entry>* cachedEntries = nullptr;
+        const std::uint64_t dictEpoch = m_dict.dataEpoch();
         auto cacheIt = m_sylCache.find(syl);
-        if (cacheIt == m_sylCache.end()) {
-            ++m_sylCacheStats.misses;
+        if (cacheIt != m_sylCache.end() &&
+            cacheIt->second.queryEpoch == dictEpoch) {
+            ++m_sylCacheStats.hits;
+            cachedEntries = &cacheIt->second.entries;
+            TouchSyllableCache(cacheIt);
+        } else {
+            if (cacheIt == m_sylCache.end()) {
+                ++m_sylCacheStats.misses;
+            } else {
+                ++m_sylCacheStats.revalidations;
+                ++m_sylCacheStats.stale_hits;
+                // Never feed an old-epoch syllable snapshot into the current
+                // candidate graph. It may only be replaced by a successful
+                // lookup in the current epoch.
+            }
             if (m_dict.isReady() &&
-                m_dict.dataEpoch() != m_sylCacheFailedEpoch) {
+                dictEpoch != m_sylCacheFailedEpoch) {
                 auto entries = m_dict.find(syl);
                 if (m_dict.lastQuerySucceeded()) {
                     m_sylCacheFailedEpoch = 0;
                     cachedEntries = StoreSyllableCacheEntry(
                         syl, std::move(entries));
+                } else if (m_dict.lastQueryBlockedByPending()) {
+                    // A mixed request still owns the IPC channel. Treat this
+                    // update as temporary: do not use stale-epoch data and do
+                    // not cache the resulting fallback candidate list.
+                    m_legacyQueryBlockedByMixed = true;
+                    ++m_sylCacheStats.rejected_failures;
                 } else {
-                    m_sylCacheFailedEpoch = m_dict.dataEpoch();
+                    m_sylCacheFailedEpoch = dictEpoch;
                     ++m_sylCacheStats.rejected_failures;
                 }
             } else {
                 ++m_sylCacheStats.rejected_failures;
-            }
-        } else if (cacheIt->second.queryEpoch != m_dict.dataEpoch()) {
-            ++m_sylCacheStats.revalidations;
-            if (m_dict.isReady() &&
-                m_dict.dataEpoch() != m_sylCacheFailedEpoch) {
-                auto entries = m_dict.find(syl);
-                if (m_dict.lastQuerySucceeded()) {
-                    m_sylCacheFailedEpoch = 0;
-                    cachedEntries = StoreSyllableCacheEntry(
-                        syl, std::move(entries));
-                } else {
-                    m_sylCacheFailedEpoch = m_dict.dataEpoch();
-                    ++m_sylCacheStats.rejected_failures;
-                    ++m_sylCacheStats.stale_hits;
-                    cachedEntries = &cacheIt->second.entries;
-                    TouchSyllableCache(cacheIt);
+                if (m_dict.lastQueryBlockedByPending()) {
+                    m_legacyQueryBlockedByMixed = true;
                 }
-            } else {
-                ++m_sylCacheStats.stale_hits;
-                cachedEntries = &cacheIt->second.entries;
-                TouchSyllableCache(cacheIt);
             }
-        } else {
-            ++m_sylCacheStats.hits;
-            cachedEntries = &cacheIt->second.entries;
-            TouchSyllableCache(cacheIt);
         }
 
         if (cachedEntries) {
@@ -938,6 +1550,10 @@ public:
 
         m_dict.trySwapBackground();  // 检查后台词库是否加载完成
         m_candidates.clear();
+        m_legacyQueryBlockedByMixed = false;
+        m_lastMixedSnapshot = MixedPinyinSnapshot{};
+        m_lastMixedDispatchState = MixedQueryDispatchState::Idle;
+        m_lastLegacyEvidence = LegacyEvidence{};
         m_pageIndex = 0;
         m_vModeCandidates = false;
         if (!m_session.hasInput()) {
@@ -948,6 +1564,7 @@ public:
 
         m_lookupKey.clear();
         if (isVModeInputActive()) {
+            m_lastMixedDispatchState = MixedQueryDispatchState::NotApplicable;
             resetContinuationState();
             const std::string& raw = m_session.rawInput();
             // Bare v/V shows the help table immediately; full vhelp/Vhelp still works.
@@ -979,6 +1596,7 @@ public:
             return;
         }
         if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
+            m_lastMixedDispatchState = MixedQueryDispatchState::NotApplicable;
             // Double-pinyin mode is strict: never fall back to treating the
             // raw scheme code as full pinyin.
             if (!DoublePinyin::TryDecodeBest(
@@ -996,8 +1614,51 @@ public:
         }
         const std::string& lookup = m_lookupKey;
         const std::size_t rawLength = m_session.rawInput().size();
-        const std::vector<pinyin_syllables::SyllableSegment> segments =
+        std::vector<pinyin_syllables::SyllableSegment> segments =
             pinyin_syllables::Segment(lookup);
+        bool explicitBoundaryCompatible = false;
+        const bool fullPinyinMode =
+            !m_pSettings || m_pSettings->inputMode != InputMode::DoublePinyin;
+        if (fullPinyinMode && !m_session.explicitBoundaries().empty()) {
+            std::set<std::size_t> cuts = m_session.explicitBoundaries();
+            cuts.insert(0);
+            cuts.insert(lookup.size());
+            std::vector<pinyin_syllables::SyllableSegment> boundarySegments;
+            bool valid = true;
+            std::size_t previous = 0;
+            for (std::size_t cut : cuts) {
+                if (cut <= previous) continue;
+                if (cut > lookup.size()) {
+                    valid = false;
+                    break;
+                }
+                const std::string_view chunk(
+                    lookup.data() + previous, cut - previous);
+                std::vector<pinyin_syllables::SyllableSegment> part =
+                    pinyin_syllables::Segment(chunk);
+                if (part.empty()) {
+                    valid = false;
+                    break;
+                }
+                for (pinyin_syllables::SyllableSegment segment : part) {
+                    if (segment.begin > segment.end ||
+                        segment.end > chunk.size()) {
+                        valid = false;
+                        break;
+                    }
+                    segment.begin += previous;
+                    segment.end += previous;
+                    boundarySegments.push_back(segment);
+                }
+                if (!valid) break;
+                previous = cut;
+            }
+            if (valid && previous == lookup.size() &&
+                !boundarySegments.empty()) {
+                segments = std::move(boundarySegments);
+                explicitBoundaryCompatible = true;
+            }
+        }
         const std::size_t syllableCount = (std::max)(
             static_cast<std::size_t>(1), segments.size());
         const bool completeKey =
@@ -1006,6 +1667,10 @@ public:
                 [](const auto& segment) { return segment.complete; });
         const bool incompleteTail =
             !segments.empty() && !segments.back().complete;
+        const auto boundaryCompatibleWord = [&](const std::string& word) {
+            if (!explicitBoundaryCompatible) return true;
+            return pinyin_learned_recall::Utf8CharCount(word) == syllableCount;
+        };
         const bool appendCompatible =
             !previousLookup.empty() &&
             lookup.size() >= previousLookup.size() &&
@@ -1018,11 +1683,24 @@ public:
             : std::string();
 
         m_dictQueriesSucceeded = true;
+        bool auxiliaryExactQueryFailed = false;
+        auto recordLegacyQuery = [&]() -> bool {
+            if (m_dict.lastQuerySucceeded()) return true;
+            if (m_dict.lastQueryBlockedByPending()) {
+                m_legacyQueryBlockedByMixed = true;
+                return true;
+            }
+            return false;
+        };
         const std::string candidateCacheKey = makeCandidateCacheKey(lookup);
         if (!appendCompatible && m_dict.isReady() &&
+            m_legacyEvidenceCache.find(candidateCacheKey) !=
+                m_legacyEvidenceCache.end() &&
             restoreCachedCandidates(candidateCacheKey)) {
+            restoreCachedLegacyEvidence(candidateCacheKey, &m_lastLegacyEvidence);
             rememberCandidateState(
                 lookup, rawLength, completeKey, appendCompatible);
+            TryScheduleMixedPinyin(true, false);
             return;
         }
 
@@ -1033,8 +1711,12 @@ public:
         std::vector<std::pair<std::string,int>> dictVec;
         std::vector<std::pair<std::string,int>> fuzzyVec;
         std::unordered_set<std::string> exactWords;
+        std::unordered_set<std::string> evidenceExactWords;
         std::unordered_map<std::string, int> learnedWeights;
         std::unordered_map<std::string, int> dictionaryFrequencies;
+        bool hasUserExact = false;
+        bool hasSystemExact = false;
+        bool exactClassificationUnknown = false;
 
         // 1. Learned choices for this exact pinyin key lead the page. Their
         // weight is independent from dictionary frequency, so it cannot be
@@ -1042,6 +1724,9 @@ public:
         auto uit = m_userDict.find(lookup);
         if (uit != m_userDict.end()) {
             for (const auto& entry : uit->second) {
+                if (!boundaryCompatibleWord(entry.first)) continue;
+                hasUserExact = true;
+                evidenceExactWords.insert(entry.first);
                 int& learnedWeight = learnedWeights[entry.first];
                 learnedWeight = (std::max)(learnedWeight, entry.second);
                 if (seen.insert(entry.first).second) {
@@ -1068,7 +1753,15 @@ public:
         }
         auto entries = m_dict.find(lookup, mixed);
         m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
-                                 m_dict.lastQuerySucceeded();
+                                 recordLegacyQuery();
+        if (explicitBoundaryCompatible) {
+            entries.erase(
+                std::remove_if(entries.begin(), entries.end(),
+                    [&](const auto& entry) {
+                        return !boundaryCompatibleWord(entry.word);
+                    }),
+                entries.end());
+        }
         for (const auto& entry : entries) {
             int& systemFrequency = dictionaryFrequencies[entry.word];
             systemFrequency = (std::max)(systemFrequency, entry.freq);
@@ -1083,13 +1776,64 @@ public:
         if (completeKey) {
             auto exactEntries = m_dict.findExact(lookup);
             m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
-                                     m_dict.lastQuerySucceeded();
+                                     recordLegacyQuery();
+            if (explicitBoundaryCompatible) {
+                exactEntries.erase(
+                    std::remove_if(exactEntries.begin(), exactEntries.end(),
+                        [&](const auto& entry) {
+                            return !boundaryCompatibleWord(entry.word);
+                        }),
+                    exactEntries.end());
+            }
+            hasSystemExact = !exactEntries.empty();
             for (const auto& entry : exactEntries) {
+                evidenceExactWords.insert(entry.word);
                 int& systemFrequency = dictionaryFrequencies[entry.word];
                 systemFrequency = (std::max)(systemFrequency, entry.freq);
                 exactWords.insert(entry.word);
                 if (seen.insert(entry.word).second)
                     dictVec.push_back({entry.word, entry.freq});
+            }
+        } else if (!hasUserExact && !entries.empty()) {
+            // Explicit abbreviation keys are stored as ordinary exact keys.
+            // For a non-complete key, the primary query cannot distinguish an
+            // exact abbreviation such as "xz" from a prefix. Perform a
+            // classification-only exact lookup; it never changes dictVec or
+            // candidate scores. If it fails/blocked, treat the result as
+            // prefix evidence and let mixed decoding remain available.
+            auto exactEntries = m_dict.findExact(lookup);
+            if (m_dict.lastQueryBlockedByPending()) {
+                m_legacyQueryBlockedByMixed = true;
+                auxiliaryExactQueryFailed = true;
+                exactClassificationUnknown = true;
+            } else if (!m_dict.lastQuerySucceeded()) {
+                // This lookup is classification-only: failure must not alter
+                // the already-computed legacy candidate set or decoder state.
+                auxiliaryExactQueryFailed = true;
+                exactClassificationUnknown = true;
+            } else {
+                hasSystemExact = !exactEntries.empty();
+                for (const auto& entry : exactEntries) {
+                    evidenceExactWords.insert(entry.word);
+                }
+            }
+        }
+        for (const auto& entry : exactWords) {
+            evidenceExactWords.insert(entry);
+        }
+
+        bool hasPrefixEntries = false;
+        if (!entries.empty()) {
+            if (exactClassificationUnknown) {
+                hasPrefixEntries = true;
+            } else {
+                for (const auto& entry : entries) {
+                    if (evidenceExactWords.find(entry.word) ==
+                        evidenceExactWords.end()) {
+                        hasPrefixEntries = true;
+                        break;
+                    }
+                }
             }
         }
 
@@ -1098,7 +1842,7 @@ public:
         for (auto& fv : fuzzyVariants) {
             auto fe = m_dict.find(fv);
             m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
-                                     m_dict.lastQuerySucceeded();
+                                     recordLegacyQuery();
             for (auto& p : fe) {
                 if (seen.insert(p.word).second)
                     fuzzyVec.push_back({p.word, (std::max)(1, p.freq / 3)});
@@ -1116,12 +1860,29 @@ public:
             decoderBoundaries(),
             raw_aligned,
             decoderVersion(),
-            [this](const std::string& key) {
+            [this, &recordLegacyQuery](const std::string& key) {
                 auto entries = lookupExactForLattice(key);
                 m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
-                                         m_dict.lastQuerySucceeded();
+                                         recordLegacyQuery();
                 return entries;
             });
+        const bool hasCoherentComposition = !lattice.full_sentence.empty();
+        std::size_t bestFullRawEnd = 0;
+        for (const auto& candidate : lattice.full_sentence) {
+            if (candidate.consumed_raw.valid) {
+                bestFullRawEnd = (std::max)(
+                    bestFullRawEnd,
+                    (std::min)(candidate.consumed_raw.end, rawLength));
+            }
+        }
+        std::size_t bestPrefixRawEnd = 0;
+        for (const auto& candidate : lattice.prefixes) {
+            if (candidate.consumed_raw.valid) {
+                bestPrefixRawEnd = (std::max)(
+                    bestPrefixRawEnd,
+                    (std::min)(candidate.consumed_raw.end, rawLength));
+            }
+        }
 
         // 6. Compose unfinished tails into full-span predictions. The previous
         // stable segmentation receives a small ranking bonus below, but it is
@@ -1131,7 +1892,7 @@ public:
         if (incompleteTail || lookup.size() >= 8 || dictVec.empty()) {
             auto composed = m_dict.compose(lookup);
             m_dictQueriesSucceeded = m_dictQueriesSucceeded &&
-                                     m_dict.lastQuerySucceeded();
+                                     recordLegacyQuery();
             std::stable_sort(composed.begin(), composed.end(),
                 [](const auto& a, const auto& b) { return a.freq > b.freq; });
             for (auto& p : composed) {
@@ -1205,6 +1966,36 @@ public:
             }
         }
 
+        // Synchronize the Service dictionary identity after all legacy
+        // queries. A seamless generation switch invalidates both legacy and
+        // mixed caches before this update stores or schedules new results.
+        SynchronizeServiceIdentity();
+
+        const bool hasPrefixResults = hasPrefixEntries || !lattice.prefixes.empty();
+        LegacyEvidenceInput evidenceInput;
+        evidenceInput.complete_key = completeKey;
+        evidenceInput.incomplete_tail = incompleteTail;
+        evidenceInput.has_exact_full = completeKey && (hasSystemExact || hasUserExact);
+        evidenceInput.has_exact_abbrev = !completeKey && (hasSystemExact || hasUserExact);
+        evidenceInput.has_prefix_results = hasPrefixResults;
+        evidenceInput.has_coherent_composition = hasCoherentComposition;
+        evidenceInput.has_speculative_composition = !composedVec.empty();
+        evidenceInput.has_dp_fallback = !dpVec.empty();
+        evidenceInput.has_fuzzy_fallback = !fuzzyVec.empty();
+        evidenceInput.raw_length = rawLength;
+        evidenceInput.best_full_raw_end = bestFullRawEnd;
+        evidenceInput.best_prefix_raw_end = bestPrefixRawEnd;
+        m_lastLegacyEvidence = ClassifyLegacyEvidence(evidenceInput);
+
+        // T4: schedule mode 3 before final assembly so mixed candidates can
+        // participate in the same dedupe/ranking/quota pipeline as legacy
+        // candidates, without changing m_lookupKey or the legacy pools.
+        TryScheduleMixedPinyin(
+            m_dictQueriesSucceeded && !m_legacyQueryBlockedByMixed &&
+                !auxiliaryExactQueryFailed);
+        std::vector<CandidateMeta> mixedCandidates =
+            BuildMixedCandidates(rawLength, continuationAnchor);
+
         std::vector<CandidateMeta> fallback;
         fallback.reserve(fuzzyVec.size() + dpVec.size());
         for (const auto& entry : fuzzyVec) {
@@ -1222,10 +2013,13 @@ public:
             lattice.prefixes, m_session.contextState(), m_lookupKey);
         ContextModel::Apply(
             fallback, m_session.contextState(), m_lookupKey);
+        ContextModel::Apply(
+            mixedCandidates, m_session.contextState(), m_lookupKey);
 
         std::vector<CandidateMeta> assembled = CandidateAssembler::Assemble(
             std::move(lattice),
             std::move(fallback),
+            std::move(mixedCandidates),
             24,
             16,
             48);
@@ -1240,8 +2034,10 @@ public:
             lookup, rawLength, completeKey, appendCompatible);
         if (!m_dictQueriesSucceeded) {
             m_incrementalDecoder.reset();
-        } else {
-            storeCachedCandidates(makeCandidateCacheKey(lookup));
+        } else if (!m_legacyQueryBlockedByMixed &&
+                   MixedDispatchAllowsCandidateCache()) {
+            storeCachedCandidates(candidateCacheKey);
+            storeCachedLegacyEvidence(candidateCacheKey, m_lastLegacyEvidence);
         }
     }
 
@@ -1400,20 +2196,30 @@ public:
         auto& selected = m_candidates[globalIdx];
         const bool vMode = m_vModeCandidates;
         if (!vMode && !selected.suppress_learning) {
-            std::string lowerKey = m_lookupKey;
-            if (lowerKey.empty()) {
-                if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
-                    DoublePinyin::TryDecodeBest(
-                        m_session.encodeWithExplicitBoundaries(),
-                        m_pSettings->doublePinyinScheme, lowerKey);
-                } else {
-                    lowerKey = DoublePinyin::NormalizeFullPinyin(m_session.rawInput());
+            std::string learningKey;
+            if (!selected.canonical_key.empty()) {
+                // Use the complete canonical pronunciation for mixed or
+                // mixed-deduped candidates; never persist the raw mixed key.
+                learningKey = CompositionController::CanonicalLearningKey(selected);
+            } else {
+                std::string lowerKey = m_lookupKey;
+                if (lowerKey.empty()) {
+                    if (m_pSettings && m_pSettings->inputMode == InputMode::DoublePinyin) {
+                        DoublePinyin::TryDecodeBest(
+                            m_session.encodeWithExplicitBoundaries(),
+                            m_pSettings->doublePinyinScheme, lowerKey);
+                    } else {
+                        lowerKey = DoublePinyin::NormalizeFullPinyin(m_session.rawInput());
+                    }
                 }
+                learningKey = std::move(lowerKey);
             }
 
             // Learning is memory-only here. Persistence is deferred to TSF
             // Deactivate, so candidate commits never perform disk I/O.
-            reinforceUserCandidate(lowerKey, selected.text);
+            if (!learningKey.empty()) {
+                reinforceUserCandidate(learningKey, selected.text);
+            }
         }
 
         // Committing is centralized in CPinyinTextService so normal and partial

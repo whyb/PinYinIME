@@ -1,4 +1,7 @@
 // service/dict_compiler.cpp — Offline dictionary compiler (sorted array version)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
@@ -8,12 +11,18 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <array>
+#include <iterator>
+#include <string_view>
 #include <cmath>
+#include <limits>
 #include <fstream>
 #include <cctype>
 
 #include "../shared/dict_binary.h"
 #include "../shared/dictionary_build.h"
+#include "../shared/pinyin_syllables.h"
+#include "mixed_index_builder.h"
 
 inline int utf8CharCount(const std::string& s) {
     int count = 0;
@@ -41,7 +50,14 @@ inline std::vector<std::string> utf8SplitChars(const std::string& s) {
     }
     return chars;
 }
-struct RawEntry { std::string pinyin, word; int32_t freq; };
+struct RawEntry {
+    std::string pinyin;
+    std::string word;
+    int32_t freq = 0;
+    std::array<uint16_t, 16> syllable_ids{};
+    uint8_t syllable_count = 0;
+    bool full_pinyin = false;
+};
 using CharPinyinMap = std::unordered_map<std::string, std::vector<std::pair<std::string, int>>>;
 static int g_maxChars = kPinyinDictionaryMaxChars;
 static int g_phraseMinFreq = 500;
@@ -63,6 +79,38 @@ static std::string asciiLower(std::string value) {
     return value;
 }
 
+static bool ParseSyllablePattern(const std::string& variant,
+                                 std::array<uint16_t, 16>& ids,
+                                 uint8_t& count) {
+    count = 0;
+    std::string token;
+    auto flush = [&]() -> bool {
+        if (token.empty()) return true;
+        auto it = std::lower_bound(
+            std::begin(pinyin_syllables::kSyllables),
+            std::end(pinyin_syllables::kSyllables), token,
+            [](std::string_view left, const std::string& right) {
+                return left < right;
+            });
+        if (it == std::end(pinyin_syllables::kSyllables) || *it != token) return false;
+        if (count >= kPinyinDictionaryMaxChars) return false;
+        ids[count++] = static_cast<uint16_t>(
+            std::distance(std::begin(pinyin_syllables::kSyllables), it));
+        token.clear();
+        return true;
+    };
+    for (char ch : variant) {
+        if (ch == ' ' || ch == '\'') {
+            if (!flush()) return false;
+        } else {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            if (ch < 'a' || ch > 'z') return false;
+            token.push_back(ch);
+        }
+    }
+    if (!flush()) return false;
+    return count > 0;
+}
 static bool asciiAlphaOnly(const std::string& value) {
     if (value.empty()) return false;
     for (unsigned char ch : value) {
@@ -339,13 +387,24 @@ int loadRimeFile(const std::string& fp, bool addAbbrev, bool buildCharMap,
             bool valid = true;
             for (char ch : pc) if (ch < 'a' || ch > 'z') { valid = false; break; }
             if (!valid) continue;
+            std::array<uint16_t, 16> pattern_ids{};
+            uint8_t pattern_count = 0;
+            if (!ParseSyllablePattern(variant, pattern_ids, pattern_count) ||
+                pattern_count != cc) {
+                pattern_count = 0;
+            }
+            RawEntry full;
+            full.pinyin = pc;
+            full.word = w;
+            full.freq = fr;
+            full.syllable_ids = pattern_ids;
+            full.syllable_count = pattern_count;
+            full.full_pinyin = true;
             if (lowFrequencyPhrase) {
-                if (deferredExplicit) {
-                    deferredExplicit->push_back({pc, w, fr});
-                }
+                if (deferredExplicit) deferredExplicit->push_back(std::move(full));
                 continue;
             }
-            out.push_back({pc, w, fr}); cnt++;
+            out.push_back(std::move(full)); cnt++;
             if (addAbbrev && cc >= 2) {
                 std::string ab; bool startOfSyllable = true;
                 for (char ch : variant) {
@@ -356,7 +415,11 @@ int loadRimeFile(const std::string& fp, bool addAbbrev, bool buildCharMap,
                     bool abbrevValid = true;
                     for (char ch : ab) if (ch < 'a' || ch > 'z') { abbrevValid = false; break; }
                     if (abbrevValid) {
-                        out.push_back({ab, w, (fr > 200 ? fr - 200 : 1)});
+                        RawEntry abbrev;
+                        abbrev.pinyin = ab;
+                        abbrev.word = w;
+                        abbrev.freq = (fr > 200 ? fr - 200 : 1);
+                        out.push_back(std::move(abbrev));
                         cnt++;
                     }
                 }
@@ -509,6 +572,19 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "ERROR: missing or empty core dictionary source\n");
         return 1;
     }
+    size_t fullPinyinRows = 0;
+    size_t indexedPinyinRows = 0;
+    for (const RawEntry& entry : all) {
+        if (!entry.full_pinyin) continue;
+        ++fullPinyinRows;
+        if (entry.syllable_count > 0) ++indexedPinyinRows;
+    }
+    printf("  mixed pattern coverage: %zu/%zu full rows have unambiguous syllable boundaries\n",
+           indexedPinyinRows, fullPinyinRows);
+    if (indexedPinyinRows < fullPinyinRows) {
+        printf("  NOTE: %zu full entries without a valid one-syllable-per-character pattern are omitted from dict_mixed.bin\n",
+               fullPinyinRows - indexedPinyinRows);
+    }
 
     // Phase 2: Group
     printf("[Phase2] Grouping...\n");
@@ -524,6 +600,31 @@ int main(int argc, char* argv[]) {
         v.clear(); for (auto& p : best) v.push_back(p);
         std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
     }
+
+    // Keep pointers to the full-pinyin entries that carry real syllable boundaries.
+    // The final dict.bin entry index and word offset are assigned in Phase 3 below,
+    // so the sidecar is bound to the exact v3 entries that this compiler writes.
+    std::vector<const RawEntry*> mixedPatterns;
+    mixedPatterns.reserve(all.size());
+    for (const RawEntry& entry : all) {
+        if (entry.full_pinyin && entry.syllable_count > 0) {
+            mixedPatterns.push_back(&entry);
+        }
+    }
+    std::sort(mixedPatterns.begin(), mixedPatterns.end(),
+              [](const RawEntry* left, const RawEntry* right) {
+        if (left->pinyin != right->pinyin) return left->pinyin < right->pinyin;
+        if (left->word != right->word) return left->word < right->word;
+        if (left->syllable_count != right->syllable_count) {
+            return left->syllable_count < right->syllable_count;
+        }
+        for (size_t i = 0; i < left->syllable_count; ++i) {
+            if (left->syllable_ids[i] != right->syllable_ids[i]) {
+                return left->syllable_ids[i] < right->syllable_ids[i];
+            }
+        }
+        return false;
+    });
 
     // Phase 3: Build sorted key array + entry index + string pool
     printf("[Phase3] Building arrays...\n");
@@ -549,8 +650,25 @@ int main(int argc, char* argv[]) {
     std::vector<uint32_t> keyCounts;   // count for this key
     std::vector<DictFileEntry> entries;
     std::vector<char> keyPool;
+    std::vector<pinyin_mixed::MixedBuildEntry> mixedEntries;
+    mixedEntries.reserve(mixedPatterns.size());
 
-    for (auto& key : keys) {
+    struct FinalEntryView {
+        const std::string* word = nullptr;
+        uint32_t word_offset = 0;
+        uint32_t source_entry_index = 0;
+        int32_t frequency = 0;
+    };
+    std::vector<FinalEntryView> finalEntryViews;
+    finalEntryViews.reserve(8);
+    size_t patternCursor = 0;
+
+    if (keys.size() > (std::numeric_limits<uint32_t>::max)()) {
+        fprintf(stderr, "ERROR: dictionary has too many keys\n");
+        return 1;
+    }
+    for (uint32_t keyIndex = 0; keyIndex < static_cast<uint32_t>(keys.size()); ++keyIndex) {
+        const std::string& key = keys[keyIndex];
         keyOffsets.push_back((uint32_t)keyPool.size());
         keyPool.insert(keyPool.end(), key.begin(), key.end());
         keyPool.push_back('\0');
@@ -558,9 +676,53 @@ int main(int argc, char* argv[]) {
         auto& vec = grp[key];
         keyStarts.push_back((uint32_t)entries.size());
         keyCounts.push_back((uint32_t)vec.size());
+        finalEntryViews.clear();
         for (auto& p : vec) {
-            entries.push_back({intern(p.first), p.second});
+            const uint32_t wordOffset = intern(p.first);
+            const uint32_t entryIndex = (uint32_t)entries.size();
+            entries.push_back({wordOffset, p.second});
+            finalEntryViews.push_back({&p.first, wordOffset, entryIndex, p.second});
         }
+
+        while (patternCursor < mixedPatterns.size() &&
+               mixedPatterns[patternCursor]->pinyin < key) {
+            ++patternCursor;
+        }
+        const size_t patternBegin = patternCursor;
+        while (patternCursor < mixedPatterns.size() &&
+               mixedPatterns[patternCursor]->pinyin == key) {
+            ++patternCursor;
+        }
+        if (patternBegin == patternCursor || finalEntryViews.empty()) continue;
+        std::sort(finalEntryViews.begin(), finalEntryViews.end(),
+                  [](const FinalEntryView& left, const FinalEntryView& right) {
+                      return *left.word < *right.word;
+                  });
+        for (size_t i = patternBegin; i < patternCursor; ++i) {
+            const RawEntry* pattern = mixedPatterns[i];
+            const auto ref = std::lower_bound(
+                finalEntryViews.begin(), finalEntryViews.end(), pattern->word,
+                [](const FinalEntryView& view, const std::string& word) {
+                    return *view.word < word;
+                });
+            if (ref == finalEntryViews.end() || *ref->word != pattern->word) {
+                continue;
+            }
+            pinyin_mixed::MixedBuildEntry mixed{};
+            mixed.syllable_count = pattern->syllable_count;
+            for (size_t syllable = 0; syllable < pattern->syllable_count; ++syllable) {
+                mixed.syllables[syllable] = pattern->syllable_ids[syllable];
+            }
+            mixed.source_entry_index = ref->source_entry_index;
+            mixed.word_offset = ref->word_offset;
+            mixed.source_key_index = keyIndex;
+            mixed.frequency = ref->frequency;
+            mixedEntries.push_back(mixed);
+        }
+    }
+    if (patternCursor != mixedPatterns.size()) {
+        fprintf(stderr, "ERROR: internal mixed pattern/key mismatch\n");
+        return 1;
     }
     uint32_t keyCount = (uint32_t)keys.size();
     uint32_t maxKeyBytes = 0;
@@ -611,6 +773,26 @@ int main(int argc, char* argv[]) {
     memcpy(buf.data() + kpOff, keyPool.data(), kpSize);
     memcpy(buf.data() + spOff, strPool.data(), spSize);
 
+    const uint64_t dictChecksum = pinyin_mixed::Fnv1a64(buf.data(), buf.size());
+    std::vector<uint8_t> mixedBuffer;
+    pinyin_mixed::MixedBuildStats mixedStats;
+    std::string mixedError;
+    if (!pinyin_mixed::BuildMixedIndex(mixedEntries, *h, dictChecksum, &mixedBuffer,
+                                        &mixedStats, &mixedError)) {
+        fprintf(stderr, "ERROR: cannot build mixed index: %s\n", mixedError.c_str());
+        return 1;
+    }
+    {
+        pinyin_mixed::MixedIndexReader verify;
+        std::string verifyError;
+        if (!verify.attach(mixedBuffer.data(), mixedBuffer.size(),
+                           buf.data(), buf.size(), &verifyError)) {
+            fprintf(stderr, "ERROR: generated mixed index failed validation: %s\n",
+                    verifyError.c_str());
+            return 1;
+        }
+    }
+
     FILE* f = fopen(op.c_str(), "wb");
     if (!f) { fprintf(stderr, "ERROR: open\n"); return 1; }
     bool dictWriteOk = fwrite(buf.data(), 1, total, f) == total;
@@ -625,6 +807,24 @@ int main(int argc, char* argv[]) {
     printf("Built: max-chars=%d phrase-min-freq=%d Keys=%u Entries=%zu Total=%u bytes (%.2f MB)\n",
            g_maxChars, g_phraseMinFreq, keyCount, entries.size(), total,
            total / (1024.0 * 1024.0));
+
+    const std::string mixedPath = pinyin_mixed::DeriveMixedIndexPath(op);
+    if (!pinyin_mixed::WriteMixedIndexFile(mixedPath, mixedBuffer.data(),
+                                           mixedBuffer.size(), &mixedError)) {
+        DeleteFileA(op.c_str());
+        fprintf(stderr, "ERROR: cannot write mixed index %s: %s\n",
+                mixedPath.c_str(), mixedError.c_str());
+        return 1;
+    }
+    printf("  Mixed index: inputs=%llu unique=%llu skipped=%llu nodes=%llu edges=%llu terms=%llu bytes=%llu -> %s\n",
+           static_cast<unsigned long long>(mixedStats.input_entries),
+           static_cast<unsigned long long>(mixedStats.unique_entries),
+           static_cast<unsigned long long>(mixedStats.skipped_invalid_sequence),
+           static_cast<unsigned long long>(mixedStats.nodes),
+           static_cast<unsigned long long>(mixedStats.edges),
+           static_cast<unsigned long long>(mixedStats.terms),
+           static_cast<unsigned long long>(mixedStats.file_bytes),
+           mixedPath.c_str());
 
     // Phase 5: Hot words compilation (optional)
     if (hotCount > 0) {
@@ -666,6 +866,7 @@ int main(int argc, char* argv[]) {
         if (!hf) {
             fprintf(stderr, "  ERROR: cannot create hotwords file\n");
             DeleteFileA(op.c_str());
+            DeleteFileA(mixedPath.c_str());
             return 1;
         }
         uint32_t count = (uint32_t)hotEntries.size();
@@ -684,6 +885,7 @@ int main(int argc, char* argv[]) {
         if (!hotWriteOk) {
             DeleteFileA(hotPath.c_str());
             DeleteFileA(op.c_str());
+            DeleteFileA(mixedPath.c_str());
             fprintf(stderr, "  ERROR: cannot write hotwords file\n");
             return 1;
         }
