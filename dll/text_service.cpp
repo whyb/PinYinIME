@@ -2,6 +2,7 @@
 // TSF 文本服务核心: 激活/停用, 按键处理, 组合管理, 候选窗口
 #include "text_service.h"
 #include "class_factory.h"
+#include "window_class_utils.h"
 #include <atomic>
 #include "../shared/dpi_helper.h"
 #include "../shared/system_theme.h"
@@ -61,9 +62,18 @@ CPinyinTextService::CPinyinTextService()
       m_pendingStripQuote(false), m_nextDoubleQuoteOpen(true),
       m_nextSingleQuoteOpen(true)
 {
+    // Every live text service instance owns module-lifetime state (including
+    // its candidate window). DllCanUnloadNow must stay S_FALSE until it dies.
+    InterlockedIncrement(&g_cDllRef);
 }
 
 CPinyinTextService::~CPinyinTextService() {
+    m_candidateWin.m_onCandidateClick = nullptr;
+    m_candidateWin.m_onThemeChanged = nullptr;
+    m_candidateWin.m_onSettingsChanged = nullptr;
+    m_candidateWin.m_convertForDisplay = nullptr;
+    m_candidateWin.destroy();
+    if (g_pSharedEngine == &m_engine) g_pSharedEngine = nullptr;
     removeLangBarItem();
     if (m_pThreadMgr) {
         m_pThreadMgr->Release();
@@ -495,13 +505,7 @@ private:
     int m_rowRadius = 0;
 
     ~ThemedLangBarMenu() {
-        g_langBarThemedMenuActive.store(false, std::memory_order_relaxed);
-        if (m_hwnd) {
-            if (GetCapture() == m_hwnd) ReleaseCapture();
-            DestroyWindow(m_hwnd);
-            m_hwnd = nullptr;
-        }
-        ReleaseResources();
+        Shutdown();
     }
 
     int px(int logical) const {
@@ -513,16 +517,9 @@ private:
     }
 
     bool RegisterWindowClass() {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.style = CS_DROPSHADOW;
-        wc.lpfnWndProc = WndProc;
-        wc.hInstance = m_instance;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = kWindowClassName;
-        if (RegisterClassExW(&wc)) return true;
-        return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+        return RegisterModuleWindowClass(
+            m_instance, kWindowClassName, WndProc, CS_DROPSHADOW,
+            LoadCursorW(nullptr, IDC_ARROW), nullptr);
     }
 
     bool CreateFonts() {
@@ -656,8 +653,12 @@ private:
         g_langBarThemedMenuActive.store(false, std::memory_order_relaxed);
         if (m_hwnd) {
             if (GetCapture() == m_hwnd) ReleaseCapture();
-            DestroyWindow(m_hwnd);
+            if (IsWindow(m_hwnd)) DestroyWindow(m_hwnd);
             m_hwnd = nullptr;
+        }
+        if (m_instance) {
+            UnregisterModuleWindowClass(m_instance, kWindowClassName);
+            m_instance = nullptr;
         }
         ReleaseResources();
     }
@@ -1633,6 +1634,7 @@ private:
             if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
         case WM_NCDESTROY:
+            if (self->m_hwnd == hwnd) self->m_hwnd = nullptr;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             return DefWindowProcW(hwnd, message, wParam, lParam);
         default:
@@ -1894,7 +1896,10 @@ STDMETHODIMP_(ULONG) CPinyinTextService::AddRef() {
 
 STDMETHODIMP_(ULONG) CPinyinTextService::Release() {
     LONG c = InterlockedDecrement(&m_cRef);
-    if (c == 0) delete this;
+    if (c == 0) {
+        delete this;
+        InterlockedDecrement(&g_cDllRef);
+    }
     return c;
 }
 
@@ -2087,6 +2092,14 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
     if (m_gdiplusToken) {
         Gdiplus::GdiplusShutdown(m_gdiplusToken);
         m_gdiplusToken = 0;
+    }
+
+    // ITfTextInputProcessor::Deactivate must release every reference to the
+    // thread manager before returning. Any pending edit session now holds its
+    // own service reference and observes m_pThreadMgr == nullptr as a no-op.
+    if (m_pThreadMgr) {
+        m_pThreadMgr->Release();
+        m_pThreadMgr = nullptr;
     }
 
     return S_OK;
@@ -2970,7 +2983,7 @@ STDMETHODIMP CPinyinTextService::OnCompositionTerminated(TfEditCookie, ITfCompos
 // ==================== ITfDisplayAttributeProvider ====================
 STDMETHODIMP CPinyinTextService::EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo** ppEnum) {
     if (!ppEnum) return E_POINTER;
-    auto* pInfo = new (std::nothrow) CPinyinDisplayAttributeInfo(&m_settings);
+    auto* pInfo = new (std::nothrow) CPinyinDisplayAttributeInfo(m_settings);
     if (!pInfo) return E_OUTOFMEMORY;
     *ppEnum = new (std::nothrow) CPinyinDisplayAttributeEnum(pInfo);
     pInfo->Release();
@@ -2983,7 +2996,7 @@ STDMETHODIMP CPinyinTextService::GetDisplayAttributeInfo(REFGUID guidInfo,
     *ppInfo = nullptr;
 
     if (guidInfo == GUID_PinyinDisplayAttribute) {
-        *ppInfo = new (std::nothrow) CPinyinDisplayAttributeInfo(&m_settings);
+        *ppInfo = new (std::nothrow) CPinyinDisplayAttributeInfo(m_settings);
         return (*ppInfo) ? S_OK : E_OUTOFMEMORY;
     }
     return E_FAIL;
@@ -3654,9 +3667,18 @@ void CPinyinTextService::cancelComposition() {
 CPinyinEditSession::CPinyinEditSession(CPinyinTextService* pService)
     : m_cRef(1), m_pService(pService), m_requestedAction(0),
       m_partialPlan() {
+    InterlockedIncrement(&g_cDllRef);
     if (m_pService) {
+        m_pService->AddRef();
         m_requestedAction = static_cast<int>(m_pService->m_pendingAction);
         m_partialPlan = m_pService->m_pendingPartialCommit;
+    }
+}
+
+CPinyinEditSession::~CPinyinEditSession() {
+    if (m_pService) {
+        m_pService->Release();
+        m_pService = nullptr;
     }
 }
 
@@ -3664,6 +3686,10 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
     if (!m_pService) return E_FAIL;
 
     CPinyinTextService* svc = m_pService;
+    // Deactivate participates in the same service lifetime. An edit session
+    // queued before shutdown must become a no-op once the thread manager has
+    // been released instead of touching partially torn-down state.
+    if (!svc->m_pThreadMgr) return S_OK;
 
     // 获取当前聚焦的上下文 (标准 TSF 模式: 在 edit session 内通过 thread manager 获取)
     ITfDocumentMgr* pDocMgr = nullptr;

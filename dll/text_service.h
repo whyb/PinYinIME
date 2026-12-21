@@ -35,6 +35,9 @@
 // ==================== 前向声明 ====================
 class CPinyinTextService;
 
+// COM objects exported by this DLL must pin the module while they are alive.
+extern LONG g_cDllRef;
+
 // ==================== Display Attribute GUID ====================
 // {C3D4E5F6-A1B2-8901-CDEF-1234567890AB}
 static const GUID GUID_PinyinDisplayAttribute =
@@ -44,11 +47,13 @@ static const GUID GUID_PinyinDisplayAttribute =
 class CPinyinDisplayAttributeInfo : public ITfDisplayAttributeInfo {
 private:
     LONG m_cRef;
-    PinyinSettings* m_pSettings;  // 指向 text service 的设置
+    PinyinSettings m_settings;  // 独立快照，TSF 可继续持有本对象
 
 public:
-    CPinyinDisplayAttributeInfo(PinyinSettings* pSettings)
-        : m_cRef(1), m_pSettings(pSettings) {}
+    CPinyinDisplayAttributeInfo(const PinyinSettings& settings)
+        : m_cRef(1), m_settings(settings) {
+        InterlockedIncrement(&g_cDllRef);
+    }
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
@@ -64,7 +69,10 @@ public:
     STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&m_cRef); }
     STDMETHODIMP_(ULONG) Release() override {
         LONG c = InterlockedDecrement(&m_cRef);
-        if (c == 0) delete this;
+        if (c == 0) {
+            delete this;
+            InterlockedDecrement(&g_cDllRef);
+        }
         return c;
     }
 
@@ -81,9 +89,8 @@ public:
     }
     STDMETHODIMP GetAttributeInfo(TF_DISPLAYATTRIBUTE* pAttr) override {
         if (!pAttr) return E_POINTER;
-        const COLORREF inputC = m_pSettings
-            ? pinyin_theme::ResolveCandidatePalette(*m_pSettings).accent
-            : RGB(0x32, 0x64, 0x32);
+        const COLORREF inputC =
+            pinyin_theme::ResolveCandidatePalette(m_settings).accent;
         pAttr->crText.type = TF_CT_COLORREF;
         pAttr->crText.cr = inputC;
         pAttr->crBk.type = TF_CT_NONE;
@@ -109,6 +116,7 @@ private:
 public:
     CPinyinDisplayAttributeEnum(CPinyinDisplayAttributeInfo* pInfo)
         : m_cRef(1), m_index(0), m_pInfo(pInfo) {
+        InterlockedIncrement(&g_cDllRef);
         if (m_pInfo) m_pInfo->AddRef();
     }
     ~CPinyinDisplayAttributeEnum() {
@@ -128,7 +136,10 @@ public:
     STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&m_cRef); }
     STDMETHODIMP_(ULONG) Release() override {
         LONG c = InterlockedDecrement(&m_cRef);
-        if (c == 0) delete this;
+        if (c == 0) {
+            delete this;
+            InterlockedDecrement(&g_cDllRef);
+        }
         return c;
     }
 
@@ -169,12 +180,16 @@ private:
 
 public:
     CPinyinEditSession(CPinyinTextService* pService);
+    ~CPinyinEditSession();
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
     STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&m_cRef); }
     STDMETHODIMP_(ULONG) Release() override {
         LONG c = InterlockedDecrement(&m_cRef);
-        if (c == 0) delete this;
+        if (c == 0) {
+            delete this;
+            InterlockedDecrement(&g_cDllRef);
+        }
         return c;
     }
     STDMETHODIMP DoEditSession(TfEditCookie ec) override;

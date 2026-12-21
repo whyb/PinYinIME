@@ -131,6 +131,7 @@ set(DLL_HEADERS
     dll/learned_mixed_recall.h
     dll/mixed_pinyin_types.h
     dll/candidate_window.h
+    dll/window_class_utils.h
     dll/dictionary.h
     dll/trie_dict.h
     dll/shm_dict.h
@@ -1445,6 +1446,71 @@ set_target_properties(test_chinese_punctuation PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
+
+# TSF COM module-lifetime regression: a live text service must pin the DLL.
+add_executable(test_tsf_dll_lifetime
+    test/test_tsf_dll_lifetime.cpp
+    shared/tsf_guids.h
+)
+
+target_include_directories(test_tsf_dll_lifetime PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_tsf_dll_lifetime PRIVATE kernel32 ole32)
+
+add_dependencies(test_tsf_dll_lifetime PinyinIMETSF)
+add_custom_command(TARGET test_tsf_dll_lifetime POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:PinyinIMETSF>"
+        "$<TARGET_FILE_DIR:test_tsf_dll_lifetime>/PinyinIMETSF.dll"
+    COMMENT "Copying PinyinIMETSF.dll for COM lifetime test..."
+)
+
+set_target_properties(test_tsf_dll_lifetime PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Candidate window class registration must be undone with its window.
+add_executable(test_window_class_lifetime
+    test/test_window_class_lifetime.cpp
+    dll/window_class_utils.h
+    dll/candidate_window.h
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/incremental_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/trie_dict.cpp
+    dll/shm_dict.cpp
+    dll/smart_candidate_decorator.cpp
+    dll/symbols_v_repository.cpp
+    shared/candidate_renderer.cpp
+    shared/emoji_text_renderer.cpp
+)
+
+target_include_directories(test_window_class_lifetime PRIVATE
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_window_class_lifetime PRIVATE
+    user32 gdi32 kernel32 oleacc ole32 oleaut32 uiautomationcore
+    gdiplus advapi32 d2d1 dwrite windowscodecs shell32
+)
+
+set_target_properties(test_window_class_lifetime PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 
 # Exhaustive TSV-driven prefix candidate smoke test using real PinyinEngine services
 add_executable(test_prefix_tsv

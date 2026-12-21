@@ -20,6 +20,7 @@
 #include "../shared/utf_utils.h"
 #include "../shared/ime_ipc.h"
 #include "pinyin_engine.h"
+#include "window_class_utils.h"
 
 extern HINSTANCE g_hDllInst;
 extern PinyinEngine* g_pSharedEngine;  // 指向 CPinyinTextService::m_engine
@@ -31,8 +32,10 @@ inline UINT candidateSettingsChangedMessageId() {
 
 class CandidateWindow {
 public:
+    static constexpr wchar_t kWindowClassName[] = L"PinyinIMECandidateDLL";
     static constexpr UINT_PTR kThemeRefreshTimerId = 0x544D5246; // 'TMRF'
     HWND m_hwnd = nullptr;
+    HINSTANCE m_instance = nullptr;
     bool m_visible = false;
     RECT m_settingsBtnRect = {};
     bool m_trackingMouse = false;
@@ -79,41 +82,46 @@ public:
         return m_pEngine ? m_pEngine : g_pSharedEngine;
     }
 
+    ~CandidateWindow() { destroy(); }
+
     void create(HINSTANCE hInst) {
+        m_instance = hInst;
+
         // 获取主显示器 DPI 缩放比例
         HDC hdcScreen = GetDC(nullptr);
-        int dpi = GetDeviceCaps(hdcScreen, LOGPIXELSY);
-        ReleaseDC(nullptr, hdcScreen);
+        int dpi = hdcScreen ? GetDeviceCaps(hdcScreen, LOGPIXELSY) : 96;
+        if (hdcScreen) ReleaseDC(nullptr, hdcScreen);
         m_dpiScale = dpi / 96.0f;
 
-        WNDCLASSEXW wc = {};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = wndProc;
-        wc.hInstance = hInst;
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = L"PinyinIMECandidateDLL";
-        RegisterClassExW(&wc);
+        if (!RegisterModuleWindowClass(hInst, kWindowClassName, wndProc, 0,
+                                       LoadCursorW(nullptr, IDC_ARROW), nullptr)) {
+            m_instance = nullptr;
+            return;
+        }
 
         const DPI_AWARENESS_CONTEXT previousDpiContext =
             DpiHelper::SetThreadDpiAwarenessContextCompat(
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         m_hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-            L"PinyinIMECandidateDLL", L"", WS_POPUP,
+            kWindowClassName, L"", WS_POPUP,
             0, 0, 400, 30, nullptr, nullptr, hInst, nullptr);
         if (previousDpiContext) {
             DpiHelper::SetThreadDpiAwarenessContextCompat(previousDpiContext);
         }
-        if (m_hwnd) {
-            const UINT windowDpi = DpiHelper::GetDpiForWindowCompat(m_hwnd);
-            if (windowDpi) m_dpiScale = windowDpi / 96.0f;
-            SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
-            const UINT settingsChangedMsg = candidateSettingsChangedMessageId();
-            if (settingsChangedMsg) {
-                ChangeWindowMessageFilterEx(m_hwnd, settingsChangedMsg,
-                                            MSGFLT_ALLOW, nullptr);
-            }
+        if (!m_hwnd) {
+            UnregisterModuleWindowClass(m_instance, kWindowClassName);
+            m_instance = nullptr;
+            return;
+        }
+
+        const UINT windowDpi = DpiHelper::GetDpiForWindowCompat(m_hwnd);
+        if (windowDpi) m_dpiScale = windowDpi / 96.0f;
+        SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, (LONG_PTR)this);
+        const UINT settingsChangedMsg = candidateSettingsChangedMessageId();
+        if (settingsChangedMsg) {
+            ChangeWindowMessageFilterEx(m_hwnd, settingsChangedMsg,
+                                        MSGFLT_ALLOW, nullptr);
         }
     }
 
@@ -137,7 +145,14 @@ public:
         }
         m_themeRefreshDeadline = 0;
         releaseSurface();
-        if (m_hwnd) { DestroyWindow(m_hwnd); m_hwnd = nullptr; }
+        if (m_hwnd) {
+            if (IsWindow(m_hwnd)) DestroyWindow(m_hwnd);
+            m_hwnd = nullptr;
+        }
+        if (m_instance) {
+            UnregisterModuleWindowClass(m_instance, kWindowClassName);
+            m_instance = nullptr;
+        }
         m_onCandidateClick = nullptr;
         m_visible = false;
         m_settingsBtnRect = {};
@@ -719,7 +734,9 @@ public:
                 self->m_trackingMouse = false;
                 self->m_gearHovered = false;
                 self->m_hoverIndex = -1;
+                if (self->m_hwnd == hwnd) self->m_hwnd = nullptr;
             }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }

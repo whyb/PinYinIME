@@ -36,8 +36,8 @@ public:
     STDMETHODIMP_(ULONG) Release() override {
         LONG c = InterlockedDecrement(&m_cRef);
         if (c == 0) {
-            InterlockedDecrement(&g_cDllRef);
             delete this;
+            InterlockedDecrement(&g_cDllRef);
         }
         return c;
     }

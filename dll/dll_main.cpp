@@ -37,8 +37,9 @@ STDAPI DllRegisterServer() {
     LONG res = RegCreateKeyExW(HKEY_CLASSES_ROOT, basePath.c_str(),
         0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKeyClsid, nullptr);
     if (res != ERROR_SUCCESS) return E_FAIL;
+    static constexpr wchar_t kDescription[] = L"极简拼音输入法 TSF 文本服务";
     RegSetValueExW(hKeyClsid, nullptr, 0, REG_SZ,
-        (const BYTE*)L"极简拼音输入法 TSF 文本服务", 56);
+        reinterpret_cast<const BYTE*>(kDescription), sizeof(kDescription));
 
     // InprocServer32 子键
     HKEY hKeyInproc = nullptr;
@@ -70,7 +71,7 @@ STDAPI DllUnregisterServer() {
 
 // ── DllCanUnloadNow ──
 STDAPI DllCanUnloadNow() {
-    return (g_cDllRef == 0) ? S_OK : S_FALSE;
+    return (InterlockedCompareExchange(&g_cDllRef, 0, 0) == 0) ? S_OK : S_FALSE;
 }
 
 // ── DllGetClassObject: 创建类工厂 ──
