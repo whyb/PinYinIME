@@ -1446,6 +1446,51 @@ set_target_properties(test_chinese_punctuation PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
+# Exhaustive TSV-driven prefix candidate smoke test using real PinyinEngine services
+add_executable(test_prefix_tsv
+    test/test_prefix_tsv.cpp
+    dll/input_session.cpp
+    dll/syllable_graph.cpp
+    dll/lattice_decoder.cpp
+    dll/incremental_decoder.cpp
+    dll/candidate_assembler.cpp
+    dll/composition_controller.cpp
+    dll/context_model.cpp
+    dll/symbols_v_repository.cpp
+    dll/smart_candidate_decorator.cpp
+    dll/text_resource_io.h
+    dll/candidate_meta.h
+    dll/syllable_graph.h
+    dll/lattice_decoder.h
+    dll/incremental_decoder.h
+    dll/candidate_assembler.h
+    dll/composition_controller.h
+    dll/context_model.h
+    dll/dict_client.h
+    dll/ipc_client.h
+    shared/double_pinyin.h
+    shared/double_pinyin_tables_generated.h
+    shared/pinyin_syllables.h
+    shared/ipc_protocol.h
+    shared/ime_ipc.h
+    shared/pinyin_settings.h
+)
+
+target_include_directories(test_prefix_tsv PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/dll
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_prefix_tsv PRIVATE kernel32)
+add_dependencies(test_prefix_tsv test_real_dict_service)
+
+set_target_properties(test_prefix_tsv PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
 # ==================== 安装 ====================
 install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler PinyinIMEUninstaller
     RUNTIME DESTINATION .
