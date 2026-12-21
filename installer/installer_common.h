@@ -10,6 +10,7 @@
 #include <restartmanager.h>
 #include <sddl.h>
 #include <tlhelp32.h>
+#include <userenv.h>
 #include <string>
 #include <vector>
 #include <set>
@@ -21,11 +22,13 @@
 #include "../shared/runtime_paths.h"
 #include "../shared/pinyin_settings.h"
 #include "../shared/install_state.h"
+#include "../shared/unique_handle.h"
 #include "pinyin_version.h"
 
 #pragma comment(lib, "Rstrtmgr.lib")
 #pragma comment(lib, "Advapi32.lib")
 #pragma comment(lib, "Comctl32.lib")
+#pragma comment(lib, "Userenv.lib")
 
 namespace installer {
 
@@ -745,14 +748,15 @@ inline bool IsOwnImeProcessPath(const std::wstring& imagePath,
     return false;
 }
 
-inline void EnableDebugPrivilegeBestEffort() {
+inline void EnablePrivilegeBestEffort(LPCWSTR privilegeName) {
+    if (!privilegeName || !*privilegeName) return;
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(),
             TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
         return;
     }
     LUID luid = {};
-    if (LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &luid)) {
+    if (LookupPrivilegeValueW(nullptr, privilegeName, &luid)) {
         TOKEN_PRIVILEGES privileges = {};
         privileges.PrivilegeCount = 1;
         privileges.Privileges[0].Luid = luid;
@@ -760,6 +764,293 @@ inline void EnableDebugPrivilegeBestEffort() {
         AdjustTokenPrivileges(token, FALSE, &privileges, sizeof(privileges), nullptr, nullptr);
     }
     CloseHandle(token);
+}
+
+inline void EnableDebugPrivilegeBestEffort() {
+    EnablePrivilegeBestEffort(SE_DEBUG_NAME);
+}
+
+inline void EnableRestartExplorerPrivilegesBestEffort() {
+    // CreateProcessAsUser/CreateProcessWithToken run with the captured
+    // explorer token. Elevated administrators normally need SeImpersonate;
+    // other privileges are enabled when the account has them.
+    EnablePrivilegeBestEffort(SE_DEBUG_NAME);
+    EnablePrivilegeBestEffort(SE_IMPERSONATE_NAME);
+    EnablePrivilegeBestEffort(SE_ASSIGNPRIMARYTOKEN_NAME);
+    EnablePrivilegeBestEffort(SE_INCREASE_QUOTA_NAME);
+}
+
+inline bool IsExplorerProcessInfo(const RM_PROCESS_INFO& process) {
+    const std::wstring imagePath = ExecutablePathForProcess(process.Process.dwProcessId);
+    if (!imagePath.empty()) {
+        return _wcsicmp(FileName(imagePath).c_str(), L"explorer.exe") == 0;
+    }
+    const std::wstring appName = TrimProcessText(process.strAppName);
+    return _wcsicmp(FileName(appName).c_str(), L"explorer.exe") == 0;
+}
+
+inline bool ContainsExplorerProcess(const std::vector<RM_PROCESS_INFO>& processes) {
+    for (const auto& process : processes) {
+        if (IsExplorerProcessInfo(process)) return true;
+    }
+    return false;
+}
+
+inline std::wstring WindowsExplorerExecutablePath() {
+    std::vector<wchar_t> windowsDirectory(32768);
+    const UINT length = GetWindowsDirectoryW(
+        windowsDirectory.data(), static_cast<UINT>(windowsDirectory.size()));
+    if (length == 0 || length >= windowsDirectory.size()) return {};
+    const std::wstring path = pinyin_paths::JoinPath(
+        std::wstring(windowsDirectory.data(), length), L"explorer.exe");
+    return FileExists(path) ? path : std::wstring();
+}
+
+inline std::wstring FindExplorerExecutablePath(const RM_PROCESS_INFO& process) {
+    std::wstring imagePath = ExecutablePathForProcess(process.Process.dwProcessId);
+    if (!imagePath.empty() &&
+        _wcsicmp(FileName(imagePath).c_str(), L"explorer.exe") == 0 &&
+        FileExists(imagePath)) {
+        return imagePath;
+    }
+
+    imagePath = TrimProcessText(process.strAppName);
+    if (!imagePath.empty() &&
+        _wcsicmp(FileName(imagePath).c_str(), L"explorer.exe") == 0 &&
+        FileExists(imagePath)) {
+        return imagePath;
+    }
+
+    // Never assume the Windows drive is C:. Resolve the live executable path
+    // first and only use the Windows API result as a non-hardcoded fallback.
+    return WindowsExplorerExecutablePath();
+}
+
+struct ExplorerRestartTarget {
+    std::wstring executablePath;
+    unique_handle token;
+    DWORD sessionId = 0;
+    DWORD sourceProcessId = 0;
+    FILETIME sourceStartTime = {};
+
+    ExplorerRestartTarget() = default;
+    ExplorerRestartTarget(const ExplorerRestartTarget&) = delete;
+    ExplorerRestartTarget& operator=(const ExplorerRestartTarget&) = delete;
+    ExplorerRestartTarget(ExplorerRestartTarget&&) noexcept = default;
+    ExplorerRestartTarget& operator=(ExplorerRestartTarget&&) noexcept = default;
+};
+
+inline unique_handle CapturePrimaryTokenForProcess(DWORD processId) {
+    unique_handle process(OpenProcess(
+        PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE, processId));
+    if (!process.valid()) return unique_handle();
+
+    HANDLE rawToken = nullptr;
+    if (!OpenProcessToken(process.get(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+            &rawToken)) {
+        return unique_handle();
+    }
+    unique_handle processToken(rawToken);
+
+    HANDLE rawPrimaryToken = nullptr;
+    if (!DuplicateTokenEx(processToken.get(), MAXIMUM_ALLOWED, nullptr,
+            SecurityImpersonation, TokenPrimary, &rawPrimaryToken)) {
+        return unique_handle();
+    }
+    return unique_handle(rawPrimaryToken);
+}
+
+inline bool CaptureExplorerRestartTargets(
+        const std::vector<RM_PROCESS_INFO>& processes,
+        std::vector<RM_PROCESS_INFO>* explorerProcesses,
+        std::vector<ExplorerRestartTarget>* restartTargets,
+        std::wstring* error) {
+    explorerProcesses->clear();
+    restartTargets->clear();
+
+    std::set<DWORD> seenProcessIds;
+    std::set<DWORD> seenSessionIds;
+    for (const auto& process : processes) {
+        if (!IsExplorerProcessInfo(process)) continue;
+        const DWORD processId = process.Process.dwProcessId;
+        if (processId == 0 || !seenProcessIds.insert(processId).second) continue;
+
+        explorerProcesses->push_back(process);
+        ExplorerRestartTarget target;
+        target.sourceProcessId = processId;
+        target.sourceStartTime = process.Process.ProcessStartTime;
+        target.executablePath = FindExplorerExecutablePath(process);
+        if (target.executablePath.empty()) {
+            if (error) {
+                *error = L"无法获取 explorer.exe 的可执行文件路径，已取消强制结束。";
+            }
+            explorerProcesses->clear();
+            restartTargets->clear();
+            return false;
+        }
+
+        target.token = CapturePrimaryTokenForProcess(processId);
+        if (!target.token.valid()) {
+            if (error) {
+                *error = L"无法保存 explorer.exe 的原用户启动令牌，已取消强制结束。";
+            }
+            explorerProcesses->clear();
+            restartTargets->clear();
+            return false;
+        }
+
+        if (!ProcessIdToSessionId(processId, &target.sessionId)) {
+            DWORD bytes = 0;
+            if (!GetTokenInformation(target.token.get(), TokenSessionId,
+                    &target.sessionId, sizeof(target.sessionId), &bytes)) {
+                target.sessionId = 0;
+            }
+        }
+
+        // explorer.exe is normally one shell per session. Keep one captured
+        // identity per session while still terminating every matching shell.
+        if (target.sessionId != 0 &&
+            !seenSessionIds.insert(target.sessionId).second) {
+            continue;
+        }
+        restartTargets->push_back(std::move(target));
+    }
+    return true;
+}
+
+inline bool IsExplorerRunningInSession(DWORD sessionId) {
+    if (sessionId == 0) return false;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    bool found = false;
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, L"explorer.exe") != 0) continue;
+            DWORD processSessionId = 0;
+            if (ProcessIdToSessionId(entry.th32ProcessID, &processSessionId) &&
+                processSessionId == sessionId) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return found;
+}
+
+inline bool StopExplorerProcessesInSession(DWORD sessionId) {
+    if (sessionId == 0) return true;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        std::vector<DWORD> processIds;
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W entry = {};
+            entry.dwSize = sizeof(entry);
+            if (Process32FirstW(snapshot, &entry)) {
+                do {
+                    if (_wcsicmp(entry.szExeFile, L"explorer.exe") != 0 ||
+                        entry.th32ProcessID == GetCurrentProcessId()) {
+                        continue;
+                    }
+                    DWORD processSessionId = 0;
+                    if (ProcessIdToSessionId(entry.th32ProcessID, &processSessionId) &&
+                        processSessionId == sessionId) {
+                        processIds.push_back(entry.th32ProcessID);
+                    }
+                } while (Process32NextW(snapshot, &entry));
+            }
+            CloseHandle(snapshot);
+        }
+        if (processIds.empty()) return true;
+
+        bool requested = false;
+        for (DWORD processId : processIds) {
+            unique_handle process(OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                FALSE, processId));
+            if (!process.valid()) continue;
+            if (TerminateProcess(process.get(), 1)) {
+                requested = true;
+                WaitForSingleObject(process.get(), 3000);
+            }
+        }
+        if (!requested) return false;
+        Sleep(200);
+    }
+    return !IsExplorerRunningInSession(sessionId);
+}
+
+inline bool LaunchCapturedExplorer(const ExplorerRestartTarget& target,
+                                   std::wstring* error = nullptr) {
+    if (target.executablePath.empty() || !target.token.valid()) {
+        if (error) *error = L"缺少 explorer.exe 的路径或原用户令牌。";
+        return false;
+    }
+
+    EnableRestartExplorerPrivilegesBestEffort();
+
+    LPVOID environment = nullptr;
+    DWORD creationFlags = CREATE_NEW_PROCESS_GROUP;
+    if (CreateEnvironmentBlock(&environment, target.token.get(), FALSE)) {
+        creationFlags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+
+    const std::wstring commandLine = L"\"" + target.executablePath + L"\"";
+    auto makeCommandBuffer = [&commandLine]() {
+        std::vector<wchar_t> buffer(commandLine.begin(), commandLine.end());
+        buffer.push_back(L'\0');
+        return buffer;
+    };
+
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    startup.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+    PROCESS_INFORMATION processInfo = {};
+    const std::wstring workingDirectory = ParentDirectory(target.executablePath);
+    const wchar_t* workingDirectoryPtr =
+        workingDirectory.empty() ? nullptr : workingDirectory.c_str();
+
+    std::vector<wchar_t> commandBuffer = makeCommandBuffer();
+    BOOL launched = CreateProcessAsUserW(
+        target.token.get(), target.executablePath.c_str(), commandBuffer.data(),
+        nullptr, nullptr, FALSE, creationFlags, environment,
+        workingDirectoryPtr, &startup, &processInfo);
+    DWORD launchError = launched ? ERROR_SUCCESS : GetLastError();
+
+    DWORD currentSessionId = 0;
+    const bool haveCurrentSession =
+        ProcessIdToSessionId(GetCurrentProcessId(), &currentSessionId) != FALSE;
+    const bool canFallbackToWithToken =
+        target.sessionId == 0 || !haveCurrentSession ||
+        target.sessionId == currentSessionId;
+    if (!launched) {
+        if (!canFallbackToWithToken) {
+            if (environment) DestroyEnvironmentBlock(environment);
+            if (error) *error = FormatError(launchError);
+            return false;
+        }
+        commandBuffer = makeCommandBuffer();
+        ZeroMemory(&processInfo, sizeof(processInfo));
+        launched = CreateProcessWithTokenW(
+            target.token.get(), LOGON_WITH_PROFILE,
+            target.executablePath.c_str(), commandBuffer.data(),
+            creationFlags, environment, workingDirectoryPtr,
+            &startup, &processInfo);
+        if (!launched) launchError = GetLastError();
+    }
+
+    if (environment) DestroyEnvironmentBlock(environment);
+    if (!launched) {
+        if (error) *error = FormatError(launchError);
+        return false;
+    }
+    CloseHandle(processInfo.hThread);
+    CloseHandle(processInfo.hProcess);
+    return true;
 }
 
 // Pure formatting helper used by the occupancy dialog.
@@ -1138,6 +1429,14 @@ inline std::wstring BuildForceEndFailureNotice(
     return notice;
 }
 
+inline std::wstring BuildExplorerForceEndFailureNotice(
+        const ProcessTerminationResult& result) {
+    if (result.failed == 0) return {};
+    return L"部分 explorer.exe 进程未能强制结束（" +
+           std::to_wstring(result.failed) +
+           L" 个）。正在重新检查当前占用。\n\n";
+}
+
 inline bool OpenRestartManagerSession(const std::vector<std::wstring>& files,
                                       DWORD* session) {
     *session = 0;
@@ -1271,10 +1570,16 @@ public:
                 return Resolution::Proceed;
             }
 
+            const bool explorerPresent = ContainsExplorerProcess(relevant);
             const std::wstring list = BuildOccupiedProcessList(relevant);
             TASKDIALOG_BUTTON installButtons[] = {
                 { 1004, L"继续安装，重启后生效" },
                 { 1001, L"关闭程序并重试" }
+            };
+            TASKDIALOG_BUTTON installExplorerButtons[] = {
+                { 1004, L"继续安装，重启后生效" },
+                { 1001, L"关闭程序并重试" },
+                { 1002, L"强制结束资源管理器" }
             };
             TASKDIALOG_BUTTON uninstallButtons[] = {
                 { 1001, L"重试" },
@@ -1291,18 +1596,39 @@ public:
                 content +=
                     L"\n重试：不关闭进程、不删除任何文件，只重新检查占用。\n"
                     L"忽略：继续卸载，占用文件将在下次重启 Windows 时自动删除。\n"
-                    L"强制结束：立即强制终止这些程序，未保存的数据可能丢失。\n"
+                    L"强制结束：立即强制终止这些程序";
+                if (explorerPresent) {
+                    content +=
+                        L"；其中 explorer.exe 会在卸载文件删除完成后"
+                        L"按原用户重新启动";
+                }
+                content +=
+                    L"，未保存的数据可能丢失。\n"
                     L"取消：取消卸载，卸载不会完成。";
             } else {
                 content +=
                     L"\n继续安装，重启后生效：不会强制关闭正在运行的程序；"
                     L"相关组件将在重启 Windows 后完成更新。\n"
                     L"关闭程序并重试：由 Restart Manager 温和关闭上述程序，"
-                    L"安装完成后会自动重新打开它们。\n"
-                    L"取消：退出安装，不更改系统。";
+                    L"安装完成后会自动重新打开它们。\n";
+                if (explorerPresent) {
+                    content +=
+                        L"强制结束资源管理器：仅强制终止 explorer.exe，"
+                        L"安装替换完成后会按原用户重新启动它；"
+                        L"未保存的数据可能丢失。\n";
+                }
+                content += L"取消：退出安装，不更改系统。";
             }
             const std::wstring windowTitle =
                 std::wstring(L"极简拼音输入法") + actionName + L"程序";
+            const TASKDIALOG_BUTTON* buttons = uninstallMode
+                ? uninstallButtons
+                : (explorerPresent ? installExplorerButtons : installButtons);
+            const UINT buttonCount = uninstallMode
+                ? static_cast<UINT>(ARRAYSIZE(uninstallButtons))
+                : static_cast<UINT>(explorerPresent
+                      ? ARRAYSIZE(installExplorerButtons)
+                      : ARRAYSIZE(installButtons));
             TASKDIALOGCONFIG config = {};
             config.cbSize = sizeof(config);
             config.hwndParent = owner;
@@ -1311,9 +1637,8 @@ public:
             config.pszMainIcon = TD_WARNING_ICON;
             config.pszMainInstruction = L"部分文件正在被使用";
             config.pszContent = content.c_str();
-            config.pButtons = uninstallMode ? uninstallButtons : installButtons;
-            config.cButtons = uninstallMode ? ARRAYSIZE(uninstallButtons)
-                                            : ARRAYSIZE(installButtons);
+            config.pButtons = buttons;
+            config.cButtons = buttonCount;
             config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
             config.nDefaultButton = uninstallMode ? 1001 : 1004;
             int selected = IDCANCEL;
@@ -1352,13 +1677,67 @@ public:
                 continue;
             }
 
-            if (selected == 1002 && uninstallMode) {
+            if (selected == 1002) {
+                if (uninstallMode) {
+                    // Capture explorer before the uninstall-time force kill so
+                    // it can be restored with the same executable path and
+                    // original user after file deletion completes.
+                    std::vector<RM_PROCESS_INFO> explorerProcesses;
+                    std::vector<ExplorerRestartTarget> capturedTargets;
+                    std::wstring captureError;
+                    if (!CaptureExplorerRestartTargets(relevant,
+                            &explorerProcesses, &capturedTargets,
+                            &captureError)) {
+                        CloseRestartManagerSession(session);
+                        forceFailureNotice = captureError + L"\n\n";
+                        Sleep(200);
+                        continue;
+                    }
+
+                    CloseRestartManagerSession(session);
+                    const ProcessTerminationResult termination =
+                        ForceTerminateOccupiedProcesses(relevant);
+                    for (auto& target : capturedTargets) {
+                        if (QueryProcessIdentity(target.sourceProcessId,
+                                target.sourceStartTime) ==
+                            ProcessIdentityState::Gone) {
+                            RememberExplorerRestartTarget(std::move(target));
+                        }
+                    }
+                    forceFailureNotice = BuildForceEndFailureNotice(termination);
+                    // Do not report a failure from the old snapshot. The next
+                    // loop opens a fresh session and reports only locks that
+                    // still exist.
+                    Sleep(termination.terminated > 0 ? 500 : 200);
+                    continue;
+                }
+
+                // Capture explorer's live executable path and primary token
+                // before terminating it. The token preserves the original
+                // user (and integrity level), while the live path avoids any
+                // assumption that Windows is installed on C:.
+                std::vector<RM_PROCESS_INFO> explorerProcesses;
+                std::vector<ExplorerRestartTarget> capturedTargets;
+                std::wstring captureError;
+                if (!CaptureExplorerRestartTargets(relevant, &explorerProcesses,
+                        &capturedTargets, &captureError)) {
+                    CloseRestartManagerSession(session);
+                    forceFailureNotice = captureError + L"\n\n";
+                    Sleep(200);
+                    continue;
+                }
+
                 CloseRestartManagerSession(session);
                 const ProcessTerminationResult termination =
-                    ForceTerminateOccupiedProcesses(relevant);
-                forceFailureNotice = BuildForceEndFailureNotice(termination);
-                // Do not report a failure from the old snapshot. The next loop
-                // opens a fresh session and reports only locks that still exist.
+                    ForceTerminateOccupiedProcesses(explorerProcesses);
+                for (auto& target : capturedTargets) {
+                    if (QueryProcessIdentity(target.sourceProcessId,
+                            target.sourceStartTime) == ProcessIdentityState::Gone) {
+                        RememberExplorerRestartTarget(std::move(target));
+                    }
+                }
+                forceFailureNotice =
+                    BuildExplorerForceEndFailureNotice(termination);
                 Sleep(termination.terminated > 0 ? 500 : 200);
                 continue;
             }
@@ -1368,12 +1747,41 @@ public:
         }
     }
 
-    void RestartApplications() {
-        if (restarted_) return;
+    bool CloseRestartedExplorers() {
+        if (explorerRestarts_.empty()) return true;
+        bool closed = true;
+        for (const auto& target : explorerRestarts_) {
+            if (!StopExplorerProcessesInSession(target.sessionId)) closed = false;
+        }
+        return closed;
+    }
+
+    bool RestartExplorerApplications() {
+        if (explorerRestartDone_) return true;
+        bool explorerRestarted = true;
+        for (const auto& target : explorerRestarts_) {
+            if (IsExplorerRunningInSession(target.sessionId)) continue;
+            std::wstring launchError;
+            if (!LaunchCapturedExplorer(target, &launchError)) {
+                explorerRestarted = false;
+                const std::wstring message =
+                    L"[Installer] Failed to restart explorer.exe: " +
+                    launchError + L"\n";
+                OutputDebugStringW(message.c_str());
+            }
+        }
+        explorerRestartDone_ = explorerRestarted;
+        return explorerRestarted;
+    }
+
+    bool RestartApplications() {
+        if (restarted_) return true;
         for (DWORD session : restartSessions_) {
             RmRestart(session, 0, nullptr);
         }
+        const bool explorerRestarted = RestartExplorerApplications();
         restarted_ = true;
+        return explorerRestarted;
     }
 
     bool ScheduleRegisteredResourcesForReboot() {
@@ -1396,7 +1804,18 @@ public:
     }
 
 private:
+    void RememberExplorerRestartTarget(ExplorerRestartTarget target) {
+        if (target.sessionId != 0) {
+            for (const auto& existing : explorerRestarts_) {
+                if (existing.sessionId == target.sessionId) return;
+            }
+        }
+        explorerRestarts_.push_back(std::move(target));
+    }
+
     std::vector<DWORD> restartSessions_;
+    std::vector<ExplorerRestartTarget> explorerRestarts_;
+    bool explorerRestartDone_ = false;
     bool restarted_ = false;
     std::vector<std::wstring> registeredFiles_;
     std::set<std::wstring> autoCloseFailedPaths_;

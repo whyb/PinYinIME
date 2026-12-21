@@ -106,7 +106,7 @@ cmake --build build --config Release --target package_installer
 
 技术选型：安装器采用自研原生 Win32 bootstrapper，而不是 Inno Setup、WiX 或 NSIS。原因是项目需要精确产出 `installer.exe` / `uninstaller.exe`、复用现有 C++ 注册代码、保持单 EXE 自包含、自定义现代页面，并直接控制 Restart Manager 与 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`；同时该方案只依赖 Windows SDK/CMake，天然适合 GitHub Actions。
 
-覆盖安装检测到文件被占用时，默认提供“继续安装，重启后生效”，不会强制结束进程；“关闭程序并重试”使用 Restart Manager 温和关闭并重新打开应用。延迟安装会把 EXE/DLL/服务等核心组件作为一组暂存，将状态记录到 `%ProgramData%\PinyinIME\install-state.ini`，重启后由 SYSTEM 词库服务校验文件指纹、重建词库并清除待重启状态。
+覆盖安装检测到文件被占用时，默认提供“继续安装，重启后生效”，不会主动强制结束进程；“关闭程序并重试”使用 Restart Manager 温和关闭并重新打开应用。若占用者包含 `explorer.exe`，还会提供“强制结束资源管理器”：安装器会在终止前捕获其实际可执行路径和原用户进程令牌，完成文件替换后再以同一用户重新启动 `explorer.exe`，且不假定系统盘为 `C:`。延迟安装会把 EXE/DLL/服务等核心组件作为一组暂存，将状态记录到 `%ProgramData%\PinyinIME\install-state.ini`，重启后由 SYSTEM 词库服务校验文件指纹、重建词库并清除待重启状态。
 
 所有产物均静态链接 CRT (`/MT`)，无需安装任何运行时。
 
@@ -133,6 +133,7 @@ cmake --build build --config Release --target package_installer
 - 设置页底部的“卸载此输入法”会先二次确认，再启动安装目录中的 `uninstaller.exe`。
 - 也可以从 Windows“应用和功能”或开始菜单中的卸载快捷方式运行卸载程序。
 - 卸载确认页默认不勾选“保留用户设置和词库”；勾选后只删除程序文件，未勾选则同时删除 `%ProgramData%\PinyinIME`。
+- 卸载时若文件被占用且用户选择“强制结束”，其中被关闭的 `explorer.exe` 会在卸载文件删除完成后，按终止前捕获的实际路径和原用户令牌重新启动，不假定系统盘为 `C:`。
 
 ---
 

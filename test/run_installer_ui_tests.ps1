@@ -149,25 +149,41 @@ try {
 
     $source = [IO.File]::ReadAllText((Join-Path $repo 'installer\installer_common.h'), [Text.Encoding]::UTF8)
     $start = $source.IndexOf('TASKDIALOG_BUTTON installButtons[]')
+    $explorerStart = $source.IndexOf('TASKDIALOG_BUTTON installExplorerButtons[]')
     $end = $source.IndexOf('TASKDIALOG_BUTTON uninstallButtons[]')
-    $installButtons = $source.Substring($start, $end - $start)
+    $installButtons = $source.Substring($start, $explorerStart - $start)
+    $explorerButtons = $source.Substring($explorerStart, $end - $explorerStart)
     Assert-Test ($installButtons.Contains('继续安装，重启后生效')) 'Installer occupancy dialog has deferred install action'
     Assert-Test ($installButtons.Contains('关闭程序并重试')) 'Installer occupancy dialog has graceful close and retry action'
-    Assert-Test (-not $installButtons.Contains('强制结束')) 'Installer occupancy dialog has no force-end action'
+    Assert-Test (-not $installButtons.Contains('强制结束')) 'Default installer occupancy dialog has no force-end action'
+    Assert-Test ($explorerButtons.Contains('强制结束资源管理器')) 'Explorer occupancy dialog has force-restart action'
     Assert-Test (-not $installButtons.Contains('忽略')) 'Installer occupancy dialog does not expose ignore'
     Assert-Test ($source.Contains('config.nDefaultButton = uninstallMode ? 1001 : 1004')) 'Deferred install is the default occupancy action'
+    Assert-Test ($source.Contains('安装替换完成后会按原用户重新启动它')) 'Explorer force-restart prompt describes user-preserving restart'
+    Assert-Test ($source.Contains('CaptureExplorerRestartTargets') -and $source.Contains('DuplicateTokenEx')) 'Installer captures explorer user identity before termination'
+    Assert-Test ($source.Contains('CreateProcessAsUserW') -and $source.Contains('CreateProcessWithTokenW')) 'Installer relaunches explorer using captured identity'
+    Assert-Test ($source.Contains('GetWindowsDirectoryW') -and -not ($source -match '(?i)C:\\Windows\\explorer\.exe')) 'Explorer path is resolved without assuming C:'
+    Assert-Test ($source.Contains('其中 explorer.exe 会在卸载文件删除完成后') -and $source.Contains('按原用户重新启动')) 'Uninstaller occupancy prompt describes post-delete explorer restart'
 
     $installerSource = [IO.File]::ReadAllText((Join-Path $repo 'installer\installer.cpp'), [Text.Encoding]::UTF8)
     Assert-Test ($installerSource.Contains('立即重启计算机') -and $installerSource.Contains('稍后重启')) 'Installer exposes reboot-now and reboot-later actions'
     Assert-Test ($installerSource.Contains('ExitWindowsEx')) 'Installer implements immediate Windows restart'
     Assert-Test ($installerSource.Contains('CoreFilesReplaceableNow') -and $installerSource.Contains('StageCoreGroupForReboot')) 'Installer protects the complete core runtime group'
+    Assert-Test ($installerSource.Contains('CloseRestartedExplorers()')) 'Installer prevents auto-restarted explorer from re-locking old files'
+    Assert-Test ($installerSource.Contains('restartManager.RestartExplorerApplications()')) 'Installer restores explorer immediately after core replacement'
+    Assert-Test ($installerSource.Contains('restartManager.RestartApplications()')) 'Installer restores captured applications after replacement'
     Assert-Test ($installerSource.Contains('install_state::State::PendingReboot')) 'Installer persists pending-reboot state'
+    $uninstallerSource = [IO.File]::ReadAllText((Join-Path $repo 'installer\uninstaller.cpp'), [Text.Encoding]::UTF8)
+    $deleteStart = $uninstallerSource.IndexOf('DeleteTreeWithRebootFallback(installDir')
+    $uninstallerRestart = $uninstallerSource.IndexOf('restartManager.RestartApplications()')
+    Assert-Test ($uninstallerSource.Contains('restartManager.CloseRestartedExplorers()')) 'Uninstaller prevents auto-restarted explorer from re-locking files before deletion'
+    Assert-Test ($deleteStart -gt 0 -and $uninstallerRestart -gt $deleteStart) 'Uninstaller restores explorer only after file deletion completes'
     Assert-Test (Test-Path (Join-Path $repo 'shared\install_state.h')) 'Persistent install state header exists'
     $stateSource = [IO.File]::ReadAllText((Join-Path $repo 'shared\install_state.h'), [Text.Encoding]::UTF8)
     Assert-Test ($stateSource.Contains('PendingReboot') -and $stateSource.Contains('RepairRequired')) 'Persistent install state includes pending and repair states'
     Assert-Test ($stateSource.Contains('install-state.ini')) 'Persistent install state uses dedicated ProgramData file'
     $serviceSource = [IO.File]::ReadAllText((Join-Path $repo 'service\dict_service.cpp'), [Text.Encoding]::UTF8)
-    Assert-Test ($serviceSource.Contains('VerifyPendingInstallAfterServiceReady')) 'Dictionary service verifies pending install after reboot'
+    Assert-Test ($serviceSource.Contains('FinalizeInstallStateBeforePublish')) 'Dictionary service verifies pending install after reboot'
 
     Assert-Test (Test-Path $setup) 'Packaged setup exists'
     $bytes = [IO.File]::ReadAllBytes($setup)

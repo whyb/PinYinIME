@@ -340,7 +340,7 @@ target_include_directories(PinyinIMEInstaller PRIVATE
 )
 target_link_options(PinyinIMEInstaller PRIVATE /MANIFEST:NO)
 target_link_libraries(PinyinIMEInstaller PRIVATE
-    user32 gdi32 gdiplus kernel32 comctl32 shell32 comdlg32 ole32 oleaut32 advapi32 taskschd uuid rstrtmgr
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 comdlg32 ole32 oleaut32 advapi32 taskschd uuid rstrtmgr userenv
 )
 set_target_properties(PinyinIMEInstaller PROPERTIES
     OUTPUT_NAME "installer_base"
@@ -366,7 +366,7 @@ target_include_directories(PinyinIMEUninstaller PRIVATE
 )
 target_link_options(PinyinIMEUninstaller PRIVATE /MANIFEST:NO)
 target_link_libraries(PinyinIMEUninstaller PRIVATE
-    user32 gdi32 gdiplus kernel32 comctl32 shell32 ole32 advapi32 rstrtmgr
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 ole32 advapi32 rstrtmgr userenv
 )
 set_target_properties(PinyinIMEUninstaller PROPERTIES
     OUTPUT_NAME "uninstaller"
@@ -393,7 +393,7 @@ target_include_directories(PinyinIMEInstallerUiPreview PRIVATE
 )
 target_link_options(PinyinIMEInstallerUiPreview PRIVATE /MANIFEST:NO)
 target_link_libraries(PinyinIMEInstallerUiPreview PRIVATE
-    user32 gdi32 gdiplus kernel32 comctl32 shell32 comdlg32 ole32 oleaut32 advapi32 taskschd uuid rstrtmgr
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 comdlg32 ole32 oleaut32 advapi32 taskschd uuid rstrtmgr userenv
 )
 set_target_properties(PinyinIMEInstallerUiPreview PROPERTIES
     OUTPUT_NAME "installer_ui_preview"
@@ -421,7 +421,7 @@ target_include_directories(PinyinIMEUninstallerUiPreview PRIVATE
 )
 target_link_options(PinyinIMEUninstallerUiPreview PRIVATE /MANIFEST:NO)
 target_link_libraries(PinyinIMEUninstallerUiPreview PRIVATE
-    user32 gdi32 gdiplus kernel32 comctl32 shell32 ole32 advapi32 rstrtmgr
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 ole32 advapi32 rstrtmgr userenv
 )
 set_target_properties(PinyinIMEUninstallerUiPreview PROPERTIES
     OUTPUT_NAME "uninstaller_ui_preview"

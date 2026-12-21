@@ -226,6 +226,7 @@ struct UiState {
     bool success = false;
     bool rebootRequired = false;
     bool registrationWarning = false;
+    bool explorerRestartWarning = false;
     bool createStartMenu = true;
     bool createDesktop = true;
     bool previewFinishReboot = false;
@@ -472,7 +473,8 @@ bool SavePendingInstallState(const std::wstring& installDirectory,
 bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
                     bool createStartMenu, bool createDesktop,
                     const ProgressSink& sink, std::wstring& error,
-                    bool& rebootRequired, bool& registrationWarning) {
+                    bool& rebootRequired, bool& registrationWarning,
+                    bool& explorerRestartWarning) {
     const std::wstring installDir = NormalizeDir(requestedDirectory);
     if (installDir.empty()) { error = L"安装路径不能为空"; return false; }
     if (installDir.size() >= MAX_PATH) { error = L"安装路径过长"; return false; }
@@ -674,6 +676,11 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     // The dictionary service was stopped before the occupancy check. Do not
     // restart it until the new files are in place and registration runs.
     if (!deferCoreFiles) {
+        // explorer.exe can be relaunched automatically after a forced kill.
+        // Close any such replacement shell now so it cannot re-lock the old
+        // DLLs before the copy; the captured original identity is restored
+        // immediately after the replacement completes below.
+        restartManager.CloseRestartedExplorers();
         if (!CoreFilesReplaceableNow(installDir)) {
             // Restart Manager can miss a short-lived or custom host. Fall back to
             // the non-disruptive path rather than attempting a mixed copy.
@@ -739,6 +746,12 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
             return false;
         }
     }
+
+    // If the user chose to force-close explorer.exe, restore it as soon as the
+    // core files have been replaced (or staged for reboot). Do not leave the
+    // desktop without a shell while dictionary compilation and registration
+    // continue in the background.
+    restartManager.RestartExplorerApplications();
 
     const std::wstring appExe = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
     auto failInstall = [&](const std::wstring& detail) {
@@ -844,8 +857,11 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     }
 
     serviceRestart.Release();
-    restartManager.RestartApplications();
-    sink(100, L"安装完成", rebootRequired ? L"部分文件将在重启后替换" : L"安装成功");
+    explorerRestartWarning = !restartManager.RestartApplications();
+    sink(100, L"安装完成",
+         explorerRestartWarning
+             ? L"部分程序未能自动恢复"
+             : (rebootRequired ? L"部分文件将在重启后替换" : L"安装成功"));
     return true;
 }
 
@@ -899,18 +915,20 @@ DWORD WINAPI InstallThread(LPVOID parameter) {
     UiState* state = (UiState*)parameter;
     bool reboot = false;
     bool registrationWarning = false;
+    bool explorerRestartWarning = false;
     std::wstring error;
     bool success = PerformInstall(state->installDir, state->hwnd,
         state->createStartMenu, state->createDesktop,
         [state](int percent, const std::wstring& status, const std::wstring& logLine) {
             SetUiProgress(state, percent, status, logLine);
-        }, error, reboot, registrationWarning);
+        }, error, reboot, registrationWarning, explorerRestartWarning);
 
     EnterCriticalSection(&state->lock);
     state->running = false;
     state->success = success;
     state->rebootRequired = reboot;
     state->registrationWarning = registrationWarning;
+    state->explorerRestartWarning = explorerRestartWarning;
     state->error = error;
     if (success) {
         if (reboot) {
@@ -918,10 +936,26 @@ DWORD WINAPI InstallThread(LPVOID parameter) {
                 L"极简拼音输入法已完成安装，但部分正在使用的组件尚未更新。\r\n\r\n"
                 L"需要重启 Windows。重启后，新版本输入法才能完整生效。\r\n\r\n"
                 L"如果选择稍后重启，请在方便时保存工作并重启计算机。";
+            if (explorerRestartWarning) {
+                state->finishMessage +=
+                    L"\r\n\r\n注意：explorer.exe 未能自动重新启动，"
+                    L"请在重启并登录 Windows 后确认桌面已恢复。";
+            }
+        } else if (registrationWarning && explorerRestartWarning) {
+            state->finishMessage =
+                L"文件安装与卸载信息已写入，但组件注册和 explorer.exe "
+                L"自动重新启动均未完全成功。\r\n\r\n"
+                L"请按 Ctrl+Shift+Esc 打开任务管理器，选择“运行新任务”并输入 "
+                L"explorer.exe，然后重启 Windows 完成组件注册。";
         } else if (registrationWarning) {
             state->finishMessage =
                 L"文件安装与卸载信息已写入，但组件注册未完全成功。\r\n"
                 L"请重启 Windows 后再次运行安装程序完成注册。";
+        } else if (explorerRestartWarning) {
+            state->finishMessage =
+                L"极简拼音输入法已安装到本机，但 explorer.exe 未能自动重新启动。\r\n\r\n"
+                L"请按 Ctrl+Shift+Esc 打开任务管理器，选择“运行新任务”并输入 "
+                L"explorer.exe。";
         } else {
             state->finishMessage =
                 L"极简拼音输入法已安装到本机。\r\n\r\n"
@@ -1292,7 +1326,7 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
         EnterCriticalSection(&state->lock);
         success = state->success;
         reboot = state->rebootRequired;
-        warning = state->registrationWarning;
+        warning = state->registrationWarning || state->explorerRestartWarning;
         error = state->error;
         finish = state->finishMessage;
         LeaveCriticalSection(&state->lock);

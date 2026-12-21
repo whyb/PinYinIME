@@ -96,7 +96,7 @@ std::wstring UnregisterInputMethodComponents(const std::wstring& installDir) {
 
 bool PerformUninstall(const std::wstring& requestedDirectory, bool preserveData,
                       HWND owner, const ProgressSink& sink, std::wstring& error,
-                      bool& rebootRequired) {
+                      bool& rebootRequired, bool& explorerRestartWarning) {
     const std::wstring installDir = NormalizeDir(requestedDirectory);
     if (installDir.empty() || installDir.size() <= 3) {
         error = L"卸载路径无效";
@@ -162,6 +162,12 @@ bool PerformUninstall(const std::wstring& requestedDirectory, bool preserveData,
         sink(42, L"输入法组件注销完成", L"COM / TSF / 开机启动任务已清理");
     }
 
+    // If explorer.exe was force-closed and Windows relaunched it before the
+    // delete phase, close that replacement shell again so it cannot re-lock
+    // PinyinIMETSF.dll. The captured original identity is restored below only
+    // after all deletion and cleanup steps have completed.
+    restartManager.CloseRestartedExplorers();
+
     sink(46, L"正在删除安装文件...", installDir);
     size_t cleanupFailures = 0;
     size_t pending = DeleteTreeWithRebootFallback(installDir, rebootRequired,
@@ -191,7 +197,13 @@ bool PerformUninstall(const std::wstring& requestedDirectory, bool preserveData,
     sink(96, L"正在删除卸载信息...", L"HKLM\\...\\Uninstall\\PinyinIME");
     DeleteUninstallEntry();
 
-    sink(100, L"卸载完成", rebootRequired ? L"部分文件将在下次重启时删除" : L"清理成功");
+    // The occupied-file check happens before deletion. Restore any
+    // force-closed explorer.exe only now that uninstall cleanup is complete.
+    explorerRestartWarning = !restartManager.RestartApplications();
+    sink(100, L"卸载完成",
+         explorerRestartWarning
+             ? L"部分程序未能自动恢复"
+             : (rebootRequired ? L"部分文件将在下次重启时删除" : L"清理成功"));
     return true;
 }
 
@@ -211,11 +223,12 @@ void SetUiProgress(UiState* state, int percent, const std::wstring& status,
 DWORD WINAPI UninstallThread(LPVOID parameter) {
     UiState* state = (UiState*)parameter;
     bool reboot = false;
+    bool explorerRestartWarning = false;
     std::wstring error;
     bool success = PerformUninstall(state->installDir, state->preserveData, state->hwnd,
         [state](int percent, const std::wstring& status, const std::wstring& line) {
             SetUiProgress(state, percent, status, line);
-        }, error, reboot);
+        }, error, reboot, explorerRestartWarning);
 
     EnterCriticalSection(&state->lock);
     state->running = false;
@@ -223,11 +236,17 @@ DWORD WINAPI UninstallThread(LPVOID parameter) {
     state->rebootRequired = reboot;
     state->error = error;
     if (success) {
-        state->finishMessage = reboot
+        std::wstring finishMessage = reboot
             ? L"部分文件当前被系统占用。\r\n\r\n这些文件将在下次重启 Windows 时自动删除。"
             : (state->preserveData
                 ? L"安装文件已全部删除，用户设置和词库已保留。"
                 : L"安装文件、用户设置和词库已全部删除。");
+        if (explorerRestartWarning) {
+            finishMessage +=
+                L"\r\n\r\n注意：explorer.exe 未能自动重新启动。"
+                L"请按 Ctrl+Shift+Esc 打开任务管理器，选择“运行新任务”并输入 explorer.exe。";
+        }
+        state->finishMessage = std::move(finishMessage);
     }
     LeaveCriticalSection(&state->lock);
     PostMessageW(state->hwnd, WM_APP_DONE, 0, 0);
@@ -750,9 +769,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
             UninstallKeyPath(), L"InstallLocation");
         if (location.empty()) location = pinyin_paths::ModuleDirectoryW();
         bool reboot = false;
+        bool explorerRestartWarning = false;
         std::wstring error;
         bool ok = PerformUninstall(NormalizeDir(location), false, nullptr,
-            [](int, const std::wstring&, const std::wstring&) {}, error, reboot);
+            [](int, const std::wstring&, const std::wstring&) {}, error, reboot,
+            explorerRestartWarning);
         CoUninitialize();
         return ok ? 0 : 1;
     }
