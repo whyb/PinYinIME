@@ -94,12 +94,6 @@ inline bool WriteTextAtomic(const std::wstring& path, const std::string& text) {
     return true;
 }
 
-inline bool DictionaryVersionMatches() {
-    return pinyin_dict::VerifyDictionarySet(
-        pinyin_paths::GetPinyinDataDirectoryW(),
-        PinyinDictionaryVersionStamp(VersionString()));
-}
-
 inline bool EnsureRuntimeDefaults(std::wstring* detail = nullptr) {
     if (!pinyin_paths::EnsurePinyinDataDirectoriesW()) {
         if (detail) *detail = L"无法创建 ProgramData\\PinyinIME 目录";

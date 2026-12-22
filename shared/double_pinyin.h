@@ -199,122 +199,6 @@ inline std::string CommonSyllablePrefix(
     return prefix;
 }
 
-inline std::string PartialPrefix(
-    const double_pinyin_generated::SchemeTable& table,
-    const std::string& input) {
-    std::string decoded = CommonSyllablePrefix(table, input);
-    return decoded.empty() ? input : decoded;
-}
-
-struct SegmentPath {
-    std::string pinyin;
-    int fallbackCount = 0;
-    int fallbackPenalty = 0;
-    int syllableCount = 0;
-};
-
-inline bool PathLess(const SegmentPath& left, const SegmentPath& right) {
-    if (left.fallbackCount != right.fallbackCount) {
-        return left.fallbackCount < right.fallbackCount;
-    }
-    if (left.fallbackPenalty != right.fallbackPenalty) {
-        return left.fallbackPenalty < right.fallbackPenalty;
-    }
-    if (left.syllableCount != right.syllableCount) {
-        return left.syllableCount < right.syllableCount;
-    }
-    return left.pinyin < right.pinyin;
-}
-
-inline void NormalizePaths(std::vector<SegmentPath>& paths, size_t limit) {
-    std::sort(paths.begin(), paths.end(), PathLess);
-    std::vector<SegmentPath> unique;
-    unique.reserve(std::min(paths.size(), limit));
-    for (const SegmentPath& path : paths) {
-        if (!unique.empty() && unique.back().pinyin == path.pinyin) {
-            continue;
-        }
-        unique.push_back(path);
-        if (unique.size() == limit) {
-            break;
-        }
-    }
-    paths.swap(unique);
-}
-
-inline std::vector<std::string> DecodeSegment(
-    const std::string& input,
-    DoublePinyinScheme scheme,
-    size_t maxResults) {
-    if (input.empty()) {
-        return {std::string()};
-    }
-
-    const auto& table = TableFor(scheme);
-    if (table.entries == nullptr || table.count == 0) {
-        return {input};
-    }
-
-    const size_t inputLength = input.size();
-    const size_t codeLength = MaxCodeLength(table);
-    const size_t pathLimit = std::max<size_t>(64, maxResults * 8);
-    std::vector<std::vector<SegmentPath>> states(inputLength + 1);
-    states[0].push_back(SegmentPath{});
-
-    for (size_t position = 0; position < inputLength; ++position) {
-        NormalizePaths(states[position], pathLimit);
-        if (states[position].empty()) {
-            continue;
-        }
-
-        const size_t remaining = inputLength - position;
-        const size_t maxLength = std::min(codeLength, remaining);
-        for (const SegmentPath& path : states[position]) {
-            for (size_t length = maxLength; length > 0; --length) {
-                const std::string code = input.substr(position, length);
-                const auto range = ExactRange(table, code);
-                for (const auto* entry = range.first; entry != range.second; ++entry) {
-                    SegmentPath next = path;
-                    next.pinyin += entry->syllable;
-                    ++next.syllableCount;
-                    states[position + length].push_back(std::move(next));
-                }
-            }
-
-            SegmentPath fallback = path;
-            if (remaining == 1) {
-                fallback.pinyin += PartialPrefix(table, input.substr(position));
-            } else {
-                fallback.pinyin.push_back(input[position]);
-            }
-            ++fallback.fallbackCount;
-            fallback.fallbackPenalty += static_cast<int>(inputLength - position);
-            states[position + 1].push_back(std::move(fallback));
-        }
-    }
-
-    NormalizePaths(states[inputLength], pathLimit);
-    if (states[inputLength].empty()) {
-        return {input};
-    }
-
-    const int bestFallback = states[inputLength].front().fallbackCount;
-    std::vector<std::string> results;
-    results.reserve(std::min(maxResults, states[inputLength].size()));
-    for (const SegmentPath& path : states[inputLength]) {
-        if (path.fallbackCount != bestFallback) {
-            break;
-        }
-        if (std::find(results.begin(), results.end(), path.pinyin) == results.end()) {
-            results.push_back(path.pinyin);
-            if (results.size() == maxResults) {
-                break;
-            }
-        }
-    }
-    return results;
-}
-
 inline std::vector<std::string> SplitSegments(const std::string& raw) {
     std::vector<std::string> segments;
     std::string current;
@@ -448,52 +332,6 @@ inline std::string NormalizeFullPinyin(const std::string& raw) {
     return result;
 }
 
-inline std::vector<std::string> DecodeVariants(
-    const std::string& raw,
-    DoublePinyinScheme scheme,
-    size_t maxResults) {
-    if (maxResults == 0) {
-        return {};
-    }
-
-    const size_t index = static_cast<size_t>(scheme);
-    if (index >= kDoublePinyinSchemeCount || raw.empty()) {
-        return {NormalizeFullPinyin(raw)};
-    }
-
-    std::vector<std::string> combined{std::string()};
-    for (const std::string& segment : detail::SplitSegments(raw)) {
-        if (segment.empty()) {
-            continue;
-        }
-        const auto variants = detail::DecodeSegment(segment, scheme, maxResults);
-        std::vector<std::string> next;
-        for (const std::string& prefix : combined) {
-            for (const std::string& variant : variants) {
-                std::string value = prefix + variant;
-                if (std::find(next.begin(), next.end(), value) == next.end()) {
-                    next.push_back(std::move(value));
-                    if (next.size() == maxResults) {
-                        break;
-                    }
-                }
-            }
-            if (next.size() == maxResults) {
-                break;
-            }
-        }
-        combined.swap(next);
-        if (combined.empty()) {
-            break;
-        }
-    }
-
-    if (combined.empty()) {
-        combined.push_back(NormalizeFullPinyin(raw));
-    }
-    return combined;
-}
-
 inline bool TryDecodeBest(
     const std::string& raw,
     DoublePinyinScheme scheme,
@@ -525,11 +363,6 @@ inline bool TryDecodeBest(
     }
     out = std::move(result);
     return true;
-}
-
-inline std::string DecodeBest(const std::string& raw, DoublePinyinScheme scheme) {
-    const auto variants = DecodeVariants(raw, scheme, 1);
-    return variants.empty() ? NormalizeFullPinyin(raw) : variants.front();
 }
 
 inline bool CanContinueWithSemicolon(const std::string& raw, DoublePinyinScheme scheme) {

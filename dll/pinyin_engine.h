@@ -1264,7 +1264,6 @@ public:
     }
 
     std::vector<std::pair<std::string,int>> getTopCandidates(const std::string& syl, int n) {
-        m_dict.trySwapBackground();
         std::vector<std::pair<std::string,int>> result;
         std::unordered_set<std::string> seen;
 
@@ -1568,7 +1567,6 @@ public:
         const bool previousCandidateWasPredictive =
             m_lastCandidateWasPredictive;
 
-        m_dict.trySwapBackground();  // 检查后台词库是否加载完成
         m_candidates.clear();
         m_legacyQueryBlockedByMixed = false;
         m_lastMixedSnapshot = MixedPinyinSnapshot{};

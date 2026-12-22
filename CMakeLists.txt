@@ -126,8 +126,6 @@ set(DLL_SOURCES
     dll/candidate_assembler.cpp
     dll/composition_controller.cpp
     dll/context_model.cpp
-    dll/trie_dict.cpp
-    dll/shm_dict.cpp
     dll/opencc_converter.cpp
     dll/smart_candidate_decorator.cpp
     dll/symbols_v_repository.cpp
@@ -154,9 +152,6 @@ set(DLL_HEADERS
     dll/candidate_position.h
     dll/candidate_window.h
     dll/window_class_utils.h
-    dll/dictionary.h
-    dll/trie_dict.h
-    dll/shm_dict.h
     dll/opencc_converter.h
     dll/smart_candidate_decorator.h
     dll/symbols_v_repository.h
@@ -1563,8 +1558,6 @@ add_executable(test_window_class_lifetime
     dll/candidate_assembler.cpp
     dll/composition_controller.cpp
     dll/context_model.cpp
-    dll/trie_dict.cpp
-    dll/shm_dict.cpp
     dll/smart_candidate_decorator.cpp
     dll/symbols_v_repository.cpp
     shared/candidate_renderer.cpp

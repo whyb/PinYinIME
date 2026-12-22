@@ -21,16 +21,6 @@
 #define PinyinIME_MSG_OPEN_FEEDBACK      L"PinyinIME_OpenFeedback"
 #define PinyinIME_MSG_SETTINGS_CHANGED   L"PinyinIME_SettingsChanged"
 
-// ── Shared dictionary file mapping ─────────────────────────────────────
-// Session-local file mapping containing the serialized FlatTrie dictionary.
-// Created by the first process to finish full background loading.
-#define PinyinIME_DICT_MAPPING           L"Local\\PinyinIME_DictData"
-
-// ── Dictionary initialization mutex ─────────────────────────────────────
-// Guards the creation of the shared dictionary file mapping.
-// The first process to acquire this becomes the designated creator.
-#define PinyinIME_DICT_MUTEX             L"Local\\PinyinIME_DictMutex"
-
 // ── Dict service process management ─────────────────────────────────────
 // The EXE (PinyinIME.exe) uses these to manage the background dict service.
 #define PinyinIME_DICT_SERVICE_EXE       L"PinyinIMEDictService.exe"

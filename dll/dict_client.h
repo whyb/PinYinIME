@@ -1,14 +1,12 @@
-// dll/dict_client.h — IPC-based dictionary client (drop-in replacement for PinyinDict)
+// dll/dict_client.h — IPC-based dictionary client
 //
-// This class provides the same `find()` / `prefixSearch()` interface as the
-// old in-process dictionary, but routes both legacy lookup modes and the new
-// structured mixed-pinyin mode through the background dictionary service.
+// Routes both legacy lookup modes and the structured mixed-pinyin mode through
+// the background dictionary service.
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -68,10 +66,6 @@ public:
         m_observedIdentityKnown = false;
     }
 
-    void trySwapBackground() {
-        // No-op in IPC mode: the Service owns dictionary lifecycle.
-    }
-
     // Legacy exact + prefix lookup (modes 0/1/2 unchanged).
     std::vector<Entry> find(const std::string& key) {
         return find(key, MixedQuery{});
@@ -125,29 +119,6 @@ public:
             result.emplace_back(std::move(c.first), c.second);
         }
         return result;
-    }
-
-    // Prefix search (mode 0). Kept for compatibility with older callers.
-    void prefixSearch(const std::string& prefix,
-                      std::unordered_map<std::string, int>& out,
-                      int maxPerKey = 3,
-                      int maxDepth = 0) {
-        (void)maxPerKey;
-        (void)maxDepth;
-        if (prefix.empty()) return;
-        ensureConnected();
-        if (!m_ipc.isConnected()) return;
-
-        auto candidates = m_ipc.query(prefix, IPC_QUERY_MODE_LOOKUP, false,
-                                      IPC_SCHEME_FULL_PINYIN, {},
-                                      m_professionalDictionaryMask);
-        NoteLegacyQueryOutcome();
-        for (auto& c : candidates) {
-            auto it = out.find(c.first);
-            if (it == out.end() || c.second > it->second) {
-                out[c.first] = c.second;
-            }
-        }
     }
 
     // Mode-3 mixed-pinyin query. This method never sends mode 3 to a Service

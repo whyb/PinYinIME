@@ -5,41 +5,9 @@
 #include <commctrl.h>
 #include <msctf.h>
 #include <combaseapi.h>
-#include <tlhelp32.h>
-#include <string>
-#include <vector>
-#include <set>
 #include "../shared/tsf_guids.h"
 
 // ==================== 工具函数 ====================
-inline bool IsRunningAsAdmin() {
-    // CheckTokenMembership can report the Administrators group for a filtered
-    // UAC token. Registration must require an actually elevated token.
-    HANDLE token = nullptr;
-    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
-        TOKEN_ELEVATION elevation = {};
-        DWORD bytes = 0;
-        BOOL elevated = FALSE;
-        if (GetTokenInformation(token, TokenElevation, &elevation,
-                sizeof(elevation), &bytes)) {
-            elevated = elevation.TokenIsElevated;
-            CloseHandle(token);
-            return elevated != FALSE;
-        }
-        CloseHandle(token);
-    }
-
-    BOOL isAdmin = FALSE;
-    PSID adminSid = nullptr;
-    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
-    if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
-            DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminSid)) {
-        CheckTokenMembership(nullptr, adminSid, &isAdmin);
-        FreeSid(adminSid);
-    }
-    return isAdmin != FALSE;
-}
-
 // ==================== TSF Profile 注册 (Windows 8+ 现代 API) ====================
 inline HRESULT RegisterTSFProfile(const wchar_t* dllPath) {
     // 方案1: 使用 ITfInputProcessorProfileMgr (Windows 8+, 推荐的现代 API)
@@ -199,102 +167,4 @@ inline HRESULT UnregisterTSFProfile() {
     }
     if (coInit) CoUninitialize();
     return hr;
-}
-
-// ==================== 占用 DLL 的进程信息 ====================
-struct LockedProcess {
-    std::wstring name;
-    DWORD pid;
-};
-
-// 解析逗号分隔的 PID 列表并强制终止 (供 UAC 提权后的进程使用)
-inline void forceKillByPidString(const std::wstring& pidList) {
-    if (pidList.empty()) return;
-    std::wstring remaining = pidList;
-    size_t comma = 0;
-    while ((comma = remaining.find(L',')) != std::wstring::npos || !remaining.empty()) {
-        std::wstring token;
-        if (comma != std::wstring::npos) {
-            token = remaining.substr(0, comma);
-            remaining = remaining.substr(comma + 1);
-        } else {
-            token = remaining;
-            remaining.clear();
-        }
-        if (token.empty()) continue;
-        DWORD pid = (DWORD)_wtoi(token.c_str());
-        if (pid == 0) continue;
-        HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-        if (hProc) {
-            TerminateProcess(hProc, 0);
-            CloseHandle(hProc);
-        }
-    }
-}
-
-// ==================== 查找并释放占用 DLL 的进程 ====================
-// 返回仍占用 DLL 的进程列表 (含 PID, 供后续强制终止)
-inline std::vector<LockedProcess> findAndReleaseDllLocks(const wchar_t* dllPath) {
-    std::vector<LockedProcess> remaining;
-    std::wstring dllName = dllPath;
-    size_t pos = dllName.find_last_of(L"\\/");
-    if (pos != std::wstring::npos) dllName = dllName.substr(pos + 1);
-
-    // 安全可杀进程列表 (这些进程会自动重启, 杀掉不影响系统)
-    const std::set<std::wstring> safeToKill = {
-        L"widgets.exe",       // Windows 11 小组件
-        L"searchhost.exe",    // Windows 搜索
-        L"searchapp.exe",     // Windows 搜索应用
-        L"textinputhost.exe", // Windows 触摸键盘/输入宿主
-    };
-
-    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (hSnapshot == INVALID_HANDLE_VALUE) return remaining;
-
-    PROCESSENTRY32W pe = {};
-    pe.dwSize = sizeof(pe);
-
-    if (Process32FirstW(hSnapshot, &pe)) {
-        do {
-            // 枚举每个进程的模块
-            HANDLE hModSnap = CreateToolhelp32Snapshot(
-                TH32CS_SNAPMODULE | TH32CS_SNAPALL, pe.th32ProcessID);
-            if (hModSnap == INVALID_HANDLE_VALUE) continue;
-
-            MODULEENTRY32W me = {};
-            me.dwSize = sizeof(me);
-            bool found = false;
-
-            if (Module32FirstW(hModSnap, &me)) {
-                do {
-                    if (_wcsicmp(me.szModule, dllName.c_str()) == 0) {
-                        found = true;
-                        break;
-                    }
-                } while (Module32NextW(hModSnap, &me));
-            }
-            CloseHandle(hModSnap);
-
-            if (found) {
-                std::wstring procName(pe.szExeFile);
-                std::wstring lowerName = procName;
-                for (auto& c : lowerName) c = towlower(c);
-
-                if (safeToKill.count(lowerName)) {
-                    // 安全进程: 直接终止 (它们会自动重启且不加载我们的 DLL)
-                    HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
-                    if (hProc) {
-                        TerminateProcess(hProc, 0);
-                        CloseHandle(hProc);
-                    }
-                } else {
-                    // 其他进程: 记录下来 (含 PID, 供强制终止功能使用)
-                    remaining.push_back({procName, pe.th32ProcessID});
-                }
-            }
-        } while (Process32NextW(hSnapshot, &pe));
-    }
-
-    CloseHandle(hSnapshot);
-    return remaining;
 }

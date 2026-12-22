@@ -53,10 +53,6 @@ public:
     // timeoutMs: 最长等待毫秒数 (默认 30 秒, 足够加载 dict.bin)
     // 返回 true 表示服务已就绪
 
-    static bool waitForServiceReady(DWORD timeoutMs = 30000) {
-        return waitForServiceReadyForProcess(nullptr, timeoutMs);
-    }
-
     static bool waitForServiceReadyForProcess(HANDLE processHandle,
                                               DWORD timeoutMs = 30000) {
         // Prefer the machine-wide event used by the SYSTEM boot task. Keep a

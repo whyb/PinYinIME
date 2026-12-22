@@ -34,7 +34,9 @@ void ExpectScheme(
     const std::string& raw,
     const std::string& expected,
     const std::string& message) {
-    ExpectEqual(DoublePinyin::DecodeBest(raw, scheme), expected, message);
+    std::string decoded;
+    Expect(DoublePinyin::TryDecodeBest(raw, scheme, decoded), message + " succeeds");
+    ExpectEqual(decoded, expected, message);
 }
 
 void ExpectStrictScheme(
@@ -120,10 +122,6 @@ void TestAllSyllableRoundTrips() {
             const std::string code = table.entries[j].code;
             const std::string syllable = table.entries[j].syllable;
             syllables.insert(syllable);
-            ExpectEqual(
-                DoublePinyin::DecodeBest(code, scheme),
-                syllable,
-                std::string(kDoublePinyinSchemes[i].id) + " mapping " + code + " -> " + syllable);
             std::string strictDecoded;
             Expect(
                 DoublePinyin::TryDecodeBest(code, scheme, strictDecoded),
@@ -175,12 +173,6 @@ void TestZeroInitialAndAliases() {
 
     ExpectScheme(DoublePinyinScheme::Mspy, "jt", "jue", "mspy jue alias jt");
     ExpectScheme(DoublePinyinScheme::Mspy, "jv", "jue", "mspy jue alias jv");
-    const auto variants = DoublePinyin::DecodeVariants("jv", DoublePinyinScheme::Mspy, 4);
-    Expect(
-        std::find(variants.begin(), variants.end(), "jue") != variants.end(),
-        "DecodeVariants includes jue alias");
-    const auto limited = DoublePinyin::DecodeVariants("jv", DoublePinyinScheme::Mspy, 1);
-    Expect(limited.size() <= 1, "DecodeVariants respects maxResults");
 }
 
 void TestApostropheAndIncompleteInput() {
@@ -191,13 +183,6 @@ void TestApostropheAndIncompleteInput() {
     ExpectScheme(DoublePinyinScheme::Natural, "n", "n", "single initial remains a prefix");
     ExpectScheme(DoublePinyinScheme::Natural, "nih", "nih", "incomplete tail remains a prefix");
     ExpectScheme(DoublePinyinScheme::Natural, "v", "zh", "incomplete zh initial expands to full prefix");
-
-    const auto variants = DoublePinyin::DecodeVariants("nihk", DoublePinyinScheme::Natural, 2);
-    Expect(!variants.empty(), "DecodeVariants returns a result");
-    ExpectEqual(variants.front(), "nihao", "DecodeVariants best result first");
-    Expect(
-        std::unordered_set<std::string>(variants.begin(), variants.end()).size() == variants.size(),
-        "DecodeVariants deduplicates results");
 }
 
 void TestStrictDecoding() {
@@ -213,12 +198,6 @@ void TestStrictDecoding() {
         "nihao",
         "strict apostrophe boundary");
 
-    // DecodeBest historically falls back to the raw spelling for this
-    // invalid Natural code. The strict entry point must reject it instead.
-    ExpectEqual(
-        DoublePinyin::DecodeBest("ax", DoublePinyinScheme::Natural),
-        "ax",
-        "legacy decoder still demonstrates raw fallback");
     ExpectStrictRejected(
         DoublePinyinScheme::Natural,
         "ax",

@@ -74,8 +74,9 @@ int main() {
 
     int failures = 0;
     for (const Case& test : cases) {
-        const std::string decoded = DoublePinyin::DecodeBest(test.raw, test.scheme);
-        if (decoded != test.fullPinyin) {
+        std::string decoded;
+        if (!DoublePinyin::TryDecodeBest(test.raw, test.scheme, decoded) ||
+            decoded != test.fullPinyin) {
             std::fprintf(stderr, "FAIL: %s '%s' expected '%s', got '%s'\n",
                          test.name, test.raw, test.fullPinyin, decoded.c_str());
             ++failures;

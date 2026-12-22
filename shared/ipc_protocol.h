@@ -431,16 +431,6 @@ public:
     SECURITY_ATTRIBUTES* operator&() { return &m_sa; }
     bool hasDacl() const { return m_sa.lpSecurityDescriptor != nullptr; }
 
-    // Transfer ownership of the security descriptor to the caller.
-    // After this call, the SandboxSecurityAttributes no longer owns the SD.
-    // Caller must free with LocalFree(). Returns nullptr if no SD was created.
-    PSECURITY_DESCRIPTOR releaseSD() {
-        PSECURITY_DESCRIPTOR sd = m_pSD;
-        m_pSD = nullptr;
-        m_sa.lpSecurityDescriptor = nullptr;
-        return sd;
-    }
-
 private:
     SECURITY_ATTRIBUTES  m_sa = {};
     PSECURITY_DESCRIPTOR m_pSD = nullptr;
@@ -465,26 +455,4 @@ enum class IpcNamespace {
 inline bool isGlobalNamespaceError(DWORD err) {
     return err == ERROR_ACCESS_DENIED     // Missing SeCreateGlobalPrivilege
         || err == ERROR_PRIVILEGE_NOT_HELD;
-}
-
-// Diagnostic: log when fallback mode is active
-inline void LogIpcNamespaceWarning(IpcNamespace ns) {
-    if (ns == IpcNamespace::Local) {
-        OutputDebugStringW(
-            L"[PinyinIME] WARNING: Using Local\\ namespace (sandboxed apps may not type).\n"
-            L"[PinyinIME] The service process lacks SeCreateGlobalPrivilege.\n"
-            L"[PinyinIME] Chrome/Edge/UWP apps will NOT work with this IME.\n");
-    }
-}
-
-// Legacy helper — kept for backward compatibility in simple callers.
-// Prefer SandboxSecurityAttributes for new code.
-// Caller must free sa.lpSecurityDescriptor with LocalFree().
-inline SECURITY_ATTRIBUTES BuildLowIntegritySecurityDescriptor() {
-    SandboxSecurityAttributes sd;
-    SECURITY_ATTRIBUTES sa = {};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = FALSE;
-    sa.lpSecurityDescriptor = sd.releaseSD();  // transfer ownership
-    return sa;
 }
