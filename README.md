@@ -1,174 +1,297 @@
-# 极简拼音输入法 (PinyinIME)
+# 极简拼音输入法（PinyinIME）
+<p align="center">
+    <img src="assets/PinyinIME.svg" width="256" />
+</p>
+<p align="center">
+   <a href="https://www.microsoft.com/windows">
+        <img src="https://img.shields.io/badge/Windows-10%2F11-0078D6?style=flat-square&logo=windows&logoColor=white" />
+   </a>
+   <a href="https://github.com/whyb/PinYinIME/actions/workflows/build.yml">
+      <img src="https://github.com/whyb/PinYinIME/actions/workflows/build.yml/badge.svg" />
+   </a>
+   <a href="https://github.com/whyb/PinYinIME/blob/main/LICENSE">
+      <img src="https://img.shields.io/github/license/whyb/PinyinIME?style=flat-square" />
+   </a>
+   <a href="https://github.com/whyb/PinyinIME/releases/latest">
+      <img src="https://img.shields.io/github/v/release/whyb/PinyinIME?style=flat-square" />
+   </a>
+   <a href="https://deepwiki.com/whyb/PinYinIME"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"></a>
+</p>
+
+一个面向 Windows 10/11 x64 的离线 TSF 极简拼音输入法，使用 C++17 和原生 Win32 / GDI+ 实现，不依赖任何UI框架（Qt、MFC等）。不联网、不弹广告、不捆绑别的软件，输入内容只在本机处理。
+
+## 使用演示
+
+输入与候选窗：
+
+![输入演示](imgs/video.webp)
+
+设置窗口：
+
+![设置窗口](imgs/settings.webp)
 
 ## 为什么会有这个项目
 
-受够了某狗输入法。
+最开始做这个项目，原因很简单：我想找一个安静、可信、能长期用的拼音输入法。
 
-弹窗广告铺天盖地，关都关不掉——关闭按钮小得跟蚂蚁似的，点歪了直接弹出一整个浏览器窗口。这还不算完，用着用着发现电脑上莫名其妙多了一堆根本没装过的软件：某狗桌面壁纸、某狗浏览器、某某垃圾清理工具……我**保证**不是我装的，我**绝对**没有点过任何"安装"按钮。某狗在后台一声不吭就给你塞进来，跟小偷没什么两样。
+受够了弹窗广告、关不掉的推广，以及“只是装了个输入法，怎么又多了浏览器和清理工具”的经历。输入法权限高，每天都要用，输入内容也不该变成生意。
 
-这种流氓行径必须谴责。一个输入法而已，凭什么监听你的键盘、统计你的词频、扫描你的硬盘、把你的输入习惯上传到它们服务器？凭什么弹广告、装全家桶？
+所以这里的取舍很直接：不联网、不上传、不统计，不塞广告，不做捆绑安装；核心逻辑和词库都放在本机，代码开源。功能可以少一点，但不能在背后搞小动作。
 
-于是就有了这个项目——**一个极简的拼音输入法，开源，不需要联网，隐私完全可控**。没有广告，没有后台，没有全家桶，更没有藏在角落里的"推荐安装"。代码干净透明，每一行都看得见。
+## 功能说明
 
-功能上也没含糊：支持全拼/双拼/简拼、模糊音（z/zh、c/ch、s/sh、n/l、f/h、en/eng、in/ing）、繁简转换（OpenCC 简→繁，支持标准繁体、台灣正體、香港繁體及台灣常用詞彙）、用户自定义词库、词频自动学习、DP 拼音分割（输入 `haiyoumeiyou` 自动拆成「还有没有」）、多皮肤配色、候选词数量可调……该有的都有。
+### 输入方式与组句
 
-一句话：**我的输入法，我做主。**
+- **全拼和双拼**：全拼模式支持完整拼音；双拼支持自然码、小鹤、微软、搜狗、智能 ABC、拼音加加、紫光七套方案。
+- **首字母缩写（简拼）**：全拼模式下可以直接输入词库里已经编译好的首字母键，例如 `nh` 出“你好”。
+- **模糊音**：支持 `z ↔ zh`、`c ↔ ch`、`s ↔ sh`、`n ↔ l`、`f ↔ h`、`r ↔ l`、`an ↔ ang`、`en ↔ eng`、`in ↔ ing`、`huang ↔ wang` 十组双向模糊音。
+- **音节切分和组合串编辑**：全拼输入时，显示串会按合法音节自动加分隔符，例如 `nijintian` 显示成 `ni'jin'tian`；真实缓冲里不保存这些自动分隔符。输入过程中按 `'` 可以手动切换音节边界，左右键可以在组合串内部移动光标，Backspace 和 Delete 分别删除光标前后的字符。
+- **长串切分和组句**：基于词库和词格做动态规划、beam 搜索和多词拼接，不需要把整句话提前存成一个词条。`haiyoumeiyou` 可以拆成“还有没有”，`beijingnihao` 可以拼成“北京你好”。
+- **局部提交和上下文续选**：如果选中的候选只消费了前面几个音节，就先上屏这一段，剩下的输入继续留在组合串里；已经确认的文字会作为上下文，影响后面一轮候选的排序。
+- **候选排序**：精确全拼词排在前面；完整候选词优先于只覆盖一部分输入的片段；前缀补全按可见字数从短到长，再结合词频、用户权重和上下文排序。排序只使用本地词典、词图和用户学习记录，没有在线模型。
 
-## 使用实录
+### V 模式
 
-![webp](https://raw.githubusercontent.com/whyb/PinYinIME/main/imgs/video.webp)
-![settings](https://raw.githubusercontent.com/whyb/PinYinIME/main/imgs/settings.webp)
+V 模式是一个查表式符号输入模式，用来打特殊符号，不是普通拼音词库的一部分，也不是 U 模式。它只读取安装目录里的 `cn_dicts\symbols_v.yaml`（全拼）或 `cn_dicts\symbols_caps_v.yaml`（双拼），表里的顺序就是候选顺序。
 
+- **开关**：设置 → 常规输入 → 开启 V 模式，默认开启。
+- **进入方式**：全拼模式下输入首字母 `v` 进入；双拼模式下必须先在空组合串时按 `Shift+V` 进入。双拼里的普通小写 `v` 仍然是正常编码。
+- **帮助表**：只按 `v`（双拼是 `V`）就会直接显示帮助索引；`vhelp` / `vlist`（双拼是 `Vhelp` / `Vlist`）也可以手动打开。帮助表里列出了每组符号的查询键。
+- **可以查什么**：字母变体、数字变体、常用符号、电脑键盘符号、标点、象棋、麻将、骰子、扑克、表情、天气、音乐、两性符号、八卦、星座、几何、箭头、数学符号、带圈数字、分数、罗马数字、上下标、希腊字母、俄语字母、月份、日期、时间、天干地支、节气、单位、货币、汉字结构、偏旁、部首、笔画、拼音、注音、假名、韩文等。比如 `va` 是带声调字母，`vszq` 是带圈数字，`vxq` 是象棋棋子，`vbh` 是笔画符号。
+- **按键规则**：V 模式里的字母区分大小写，按住 Shift 输入字母会保留大写。`0` 始终作为查询字符追加；`1–9` 在已有候选时用来选词，没有候选或刚输入触发键时作为查询字符追加，所以 `v0`、`v10` 这类键也能正常输入。
+- **上屏行为**：选中 V 模式候选会直接提交表里的符号，不经过 OpenCC 简繁转换，不参与用户词典学习，也不会插入智能 emoji / others 候选；候选按表的顺序翻页显示，不受普通候选 48 条池子的限制。
 
-## 特性
+### 智能候选
 
-### 🚫 反流氓
-- **零联网**: 不联网、不上传、不收集隐私
-- **零广告**: 没有弹窗，没有推广，永远不会有
-- **零捆绑**: 不安装任何第三方软件
-- **代码可审计**: 开源，每个人都能看
+设置里有“智能候选 emoji 符号”和“智能候选 月份/偏旁/叠字等”两个开关，默认开启。它们只处理当前第一页里精确命中的候选：
 
-### 🎯 核心输入
-- **全拼 / 双拼 / 简拼**: 全拼模式支持完整拼音和首字母缩写（`nh` → 你好）；双拼模式支持 7 种双拼键位方案
-- **7 种双拼**: 自然码、小鹤、微软、搜狗、智能 ABC、拼音加加、紫光；全部复用同一份 rime-ice 全拼词库，在查询前转换为全拼
-- **DP 拼音分割**: 输入长串拼音自动拆成词组（`haiyoumeiyou` → 还有没有）
-- **连续词汇组句**: 基于词/短语格做通用 beam 搜索，支持多个词条连续拼接（如 `beijingnihao` → 北京你好、`chuangqianmingyueguangysdss` → 床前明月光疑是地上霜）
-- **内置词库**: 基于 [rime-ice](https://github.com/iDvel/rime-ice) 词典，约 64.8 万拼音 key、142 万词条，含 46,000+ 单字和大量词组
-- **专业词库**: 集成 [WhybPinyinDict](https://github.com/whyb/WhybPinyinDict) 的 49 个专业领域 TSV，可在“设置 → 词库 → 专业词库”中勾选；默认启用“游戏”和“计算机科学”，切换后立即生效
-- **增量查询**: 长词通过引擎自动分割为短音节逐轮查询，无需在词库中存储长词条（`nihao` → 你好 作为一轮，`shijie` → 世界 作为下一轮）
-- **用户词库**: 按拼音与词语去重学习，近期选择会提高排序权重
-- **延迟保存**: 输入过程中只更新内存，退出或切换输入法时再合并保存
-- **Shift 切换中英文**: 中文输入过程中按 Shift 直接切换纯英文模式（当前拼音以英文字母形式上屏），再按 Shift 切回中文
+- 原来的候选会保留，然后在它后面插入对应的 emoji 或 others 替换项；例如候选中出现“你好”，后面会多出一个“👋”。
+- 选中这种替换项时会直接上屏替换后的文本，不会记入用户词典学习。
+- 数据来自 `cn_dicts\emoji.txt` 和 `cn_dicts\others.txt`；V 模式下不会插入这些候选。
 
-### 🎨 外观
-- **预设皮肤**: 9 款配色（5 款暗色：墨黑、炭灰、暖咖、墨绿、藏蓝；4 款亮色：浅灰、纯白、暖米、墨绿）
-- **自定义配色**: 通过取色器自由选择主色调，自动生成整套配色
-- **候选词数量**: 3-9 个可调
-- **字体大小**: 12-36px 可调
-- **横排 / 竖排**: 候选框自由切换
-- **圆角 / 直角**: 候选框圆角可开关，即时生效
-- **候选翻页**: 支持 `-/=`、`,/.`、`[/]`、`Tab` 以及 `PageUp/PageDown` 多组翻页热键
+### 中英文混合输入
 
-### 🔧 高级功能
-- **模糊音**: 支持 7 组模糊音（z/zh、c/ch、s/sh、n/l、f/h、en/eng、in/ing）
-- **繁简转换**: 基于 OpenCC 的单向简→繁转换，提供标准繁体、台灣正體、香港繁體、台灣正體(轉常用詞彙)四种配置
-  - 标准、台湾、香港等地区化字形按所选 OpenCC 配置处理
-  - 设置页可选择不转换；候选词显示与最终上屏应用同一转换设置
-- **中文标点**: 自动转换 `，。！？——「」`（可在设置中开关）
-- **设置窗口**: 纯 Win32 自绘 UI，三大类设置 + 关于页，圆角窗口 + 自绘标题栏
-- **用户词典管理**: 可视化增删改查
-- **系统注册**: 可注册为 Windows 系统输入法，集成到语言栏，支持开机自启
-- **统一应用图标**: 同一套多尺寸 ICO 用于 EXE、设置窗口和系统托盘
+设置 → 词库 → 中英文混合输入默认关闭。开启后，服务会额外加载英文词库和中英混输词库（`en_dict.bin`、`cn_en.bin` 以及各双拼方案对应的 `cn_en_*.bin`）：
 
-### 🖥️ 技术亮点
-- **TSF 文本服务框架**: 基于 Windows Text Services Framework (TSF) 实现，告别全局键盘钩子
-- **排序数组词库**: dict.bin 采用排序数组 + 二分查找（O(log n)），编译秒级完成，文件约 31MB
-- **内存映射加载**: dict.bin 通过 MapViewOfFile 零解析加载，OS 按需调页，物理内存仅占用访问过的页面
-- **沙盒穿透**: 命名对象使用 WD + AC 双重 DACL，兼容 Chrome/Edge/UWP 等沙盒应用
-- **UIAutomation + TSF GetTextExt 双模光标检测**: 精准定位文本输入光标，候选框绝不挡字
-- **自绘候选窗口**: GDI+ 纯手工绘制，圆角 + 渐变边框 + 选中反色，无 Qt/Electron 依赖
-- **DisplayAttributeProvider**: TSF 标准组合文本下划线样式，内联拼音显示带虚线标识
-- **CompartmentEventSink**: 监听系统 IME 开关状态，系统关闭输入法时自动提交残留文本
+- 可以直接查英文单词的精确候选和前缀补全，例如 `hello`、`windows`。
+- 也能查到 `X光`、`T恤`、`AD钙奶` 这类中英文混排词条。
+- 它只是在本地词库里增加候选，不是机器翻译，也不做整段中英文的自动分词或翻译。
 
----
+### 中文标点与全角英文
 
-## 编译
+- **中文标点**：默认开启，仅在中文模式、Caps Lock 未开启且设置里启用“中文标点”时生效。常用映射包括 `, . ; : ? !` → `，。；：？！`，`[ ]` → `【】`，`\` → `、`，Shift 加数字键输出全角符号；单引号和双引号会按开闭状态交替。组合串里按普通 `'` 是音节边界，Shift+`'` 才是引号。有候选时按标点会先提交当前选中的候选，再接上标点；有原始拼音但没有候选时会提交原始拼音再接标点；没有输入时直接输出标点。
+- **全角英文**：`Shift+Space` 切换 TSF 的全角/半角状态。全角字符转换只在英文模式下生效：空格输出 `U+3000`，ASCII 可见字符转成对应的全角字符。中文模式下的标点由“中文标点”单独控制。
+
+### 简繁转换
+
+基于 OpenCC 做**单向简体 → 繁体**转换，不支持繁体转简体。设置里提供五档：
+
+| 设置项 | OpenCC 配置 | 说明 |
+| --- | --- | --- |
+| 不转换 | 无 | 保持原样 |
+| OpenCC 标准繁体 | `s2t` | 标准繁体字形 |
+| 台灣正體 | `s2tw` | 台湾正体字形 |
+| 香港繁體 | `s2hk` | 香港繁体字形 |
+| 台灣正體（轉常用詞彙） | `s2twp` | 台湾正体，并应用常用词汇转换 |
+
+转换会同时作用于候选窗显示和最终上屏，包括普通选词、局部提交、标点辅助上屏和鼠标点击选词。用户词典始终保存未转换的原词；V 模式、Enter 提交原始拼音、切换中英文时的原始缓冲提交以及切换模式时的原始上屏不经过 OpenCC。
+
+### 外观与候选窗
+
+设置窗口是带圆角和自绘标题栏的纯 Win32 / GDI+ 界面，分为常规输入、外观、词库、快捷键、关于五页。修改后立即保存到 `settings.json` 并广播给输入法 DLL，当前组合串和候选窗会跟着刷新，没有“确定 / 取消”这一套。
+
+常规输入页管输入方式、简繁转换、中文标点、智能候选和 V 模式；词库页管 10 组模糊音、用户词典、中英文混合和 49 个专业词库；快捷键页管模式切换和五组翻页开关；关于页放作者和项目链接。
+
+- **皮肤和配色**：内置 9 套预设（暗色墨黑、炭灰、暖咖、墨绿、藏蓝；亮色浅灰、纯白、暖米、墨绿）。也可以选一个自定义主色调，程序会按明暗关系推导出整套配色；开启“跟随系统深浅色”后会跟随 Windows 当前深浅色模式。首次安装会按系统深浅色选一套初始外观，“恢复默认”则回到固定的默认设置。
+- **字体和布局**：字体列表读取系统已安装的 TrueType 字体，默认微软雅黑 18 px，字号 12–36 px；候选词数量 3–9 个（默认 5）；紧凑程度分低、中、高三档（默认中）；可切换横排 / 竖排（默认横排）、圆角 / 直角（默认圆角），以及是否显示设置齿轮（默认显示）。
+- **实时预览**：外观页带有候选窗实时预览，改皮肤、字体、字号、候选数量、紧凑程度和布局时会及时反映出来。预览里的简繁样例是内置示范文本，重点是展示布局和配色，真实转换效果以候选显示和上屏结果为准。
+- **候选窗行为**：候选窗跟随输入光标，自动避开屏幕边缘并限制在工作区内，按显示器 DPI 缩放；放不下的候选会显示成 `+N`。鼠标移到候选上有轻微高亮，左键点击直接上屏，设置齿轮可以打开设置窗口。
+- **Emoji 渲染**：彩色 emoji 使用随包携带的 Twemoji Mozilla 字体，通过 DirectWrite 的彩色字体能力渲染，缺失时回退到 Segoe UI Emoji 和系统字体。
+- **统一图标**：程序、设置窗口、安装器和卸载器共用同一套多尺寸应用图标。
+
+### 词库、专业词库和用户学习
+
+- **基础词库**：中文、英文和中英混输词库来自 `rime-ice` 子模块。安装时由 `dict_compiler.exe` 编译成不可变的词库 generation，放到 `%ProgramData%\PinyinIME\dicts\<generation>\`，同时把高频多字词编译成 `dict_hotwords.bin`，用于前缀查询；以后升级如果编译策略变化，服务会自动重建旧词库。
+- **49 个专业词库**：来自 `WhybPinyinDict` 子模块，在安装时一起编译。设置 → 词库 → 专业词库里可以勾选 49 个领域的词库，默认开启“游戏”和“计算机科学”；每个复选框修改后立即生效，不需要重新启动服务或重新编译。
+- **用户学习**：选择普通候选时按“拼音 + 词语”更新内存权重，当前词加权重，同一拼音下的其它候选衰减；新词初始权重 1000，重复选择每次加 1000，最高 100000，同拼音其它候选每次按 `/4` 衰减。输入过程中不写磁盘，离开输入状态或切换输入法时再合并保存到 `%ProgramData%\PinyinIME\user.dict`。
+- **多进程合并**：每个宿主进程各自维护内存中的学习结果，保存时用 `user.dict.lock` 串行化，先读取磁盘上的最新 `user.dict`，合并本进程的净变化和衰减，再用临时文件原子替换，避免多个应用互相覆盖学习结果。V 模式候选、智能替换候选和明确标记为不学习的候选不会写入用户词典。
+- **用户词典编辑**：设置里的“用户词典”按钮只是用记事本打开 `user.dict`，没有内置的可视化增删改查表格，也没有运行时热重载。文件格式是每行 `拼音<TAB>词语<TAB>权重`，文件头会注明 v2 格式。手工修改前最好先退出正在使用输入法的应用，避免旧进程退出时把改动覆盖掉。
+
+### 语言栏和状态
+
+输入状态由 `PinyinIMETSF.dll` 的 TSF 语言栏按钮提供，不另起一个重复的托盘图标：
+
+- 指示器图标显示“中”或“英”，Caps Lock 开启时显示“A”。左键点击可以在中英文之间切换（会先提交当前原始缓冲）；Caps Lock 开启时禁止通过图标切换，字母直接交给应用。
+- 右键菜单中有“输入方案”子菜单（全拼和七种双拼）、“中文模式”、“英文模式”、“设置”和“反馈”；“反馈”会用默认浏览器打开 GitHub Issues。
+- Caps Lock 开启时，“中文模式 / 英文模式”会变灰，Shift / Ctrl 轻按切换也不会触发；`Ctrl+Space` 始终可用，但同样受 Caps Lock 状态影响实际输入。
+- `PinyinIME.exe` 是隐藏的设置/反馈助手，首次运行后会写入当前用户的启动项，之后随登录在后台接收语言栏发来的设置/反馈消息；它不负责输入逻辑，也不是第二个输入法指示器。
+
+## 安装与使用
+
+### 安装和升级
+
+正式安装包从 [Releases](https://github.com/whyb/PinYinIME/releases) 下载，文件名形如 `PinyinIME-Setup-vX.Y.Z.exe`。
+
+1. 运行安装包，按 UAC 提示允许管理员权限。
+2. 选择安装目录，默认是 `%ProgramFiles%\PinyinIME`。安装器会为所有用户安装并注册 COM / TSF；同时创建 `PinyinIME Dict Service` 的 SYSTEM 计划任务、快捷方式，并启动后台词库服务。
+3. 安装器会把程序复制到安装目录，把用户设置和运行数据放到 `%ProgramData%\PinyinIME`，并调用 `dict_compiler.exe` 编译基础词库、中英混输词库和 49 个专业词库。
+4. 如果核心文件被正在运行的程序占用，安装器默认提供“延后生效(需要重启)”：它不会主动关闭你的应用，而是把整组核心文件暂存起来，等重启后由 SYSTEM 词库服务校验文件指纹、重建词库并完成替换；也可以在选择“关闭应用并强行替换(无需重启)”前先保存工作，由 Restart Manager 关闭占用程序并替换文件。选择“稍后重启”时状态会保存在 `install-state.ini`，下次启动服务或重新运行安装器时会继续处理。
+5. 安装完成后用 `Win+Space` 切换到“极简拼音输入法”。覆盖升级会保留 `settings.json` 和 `user.dict`。
+
+`PinyinIME.exe` 只负责设置和维护，不是安装或卸载程序；正式安装、覆盖升级和卸载请运行安装包或卸载程序。
+
+### 常用按键
+
+以下按键都在中文输入模式下工作；V 模式的数字规则见上面的 V 模式说明。
+
+| 按键 | 行为 |
+| --- | --- |
+| `Ctrl+Space` | 中 / 英文切换，始终启用 |
+| 轻按 `Shift` | 中 / 英文切换，默认启用，可在设置里关闭 |
+| 轻按 `Ctrl` | 中 / 英文切换，默认关闭，可在设置里开启 |
+| `Shift+Space` | 全角 / 半角切换，默认启用；只在英文模式产生全角字符 |
+| `Ctrl+Shift+字母` | 在“不转换”和上一次使用的繁体档位之间切换，默认字母是 `H`，可在设置里改成 A–Z 或关闭 |
+| `1`–`9` | 选择当前页对应位置的候选；没有候选时按普通数字键处理 |
+| `Space` | 上屏当前选中的候选；缓冲为空时交给应用 |
+| `←` / `→` | 在组合串里移动光标；光标已经在末尾时再按 `→` 进入候选导航，候选导航里左右键移动选择，最左端再按 `←` 回到组合串编辑 |
+| `PgUp` / `PgDn` | 上一页 / 下一页，不换行 |
+| `-` / `=` | 上一页 / 下一页，不换行；可在设置里关闭 |
+| `,` / `.` | 上一页 / 下一页，不换行；可在设置里关闭 |
+| `Tab` / `Shift+Tab` | 下一页 / 上一页，不换行；可在设置里关闭 |
+| `[` / `]` | 上一页 / 下一页，不换行；可在设置里关闭 |
+| `Enter` | 有输入时提交去掉分词符后的原始字母，不走候选，也不做 OpenCC 转换 |
+| `Esc` | 取消当前组合并隐藏候选窗 |
+| `Backspace` / `Delete` | 删除组合串光标前 / 后的字符；缓冲为空时把按键交给应用 |
+| `'` | 在组合串里切换显式音节边界；不在开头或末尾生效 |
+| `;` | 微软、搜狗、紫光双拼里在能合法补成 `ing` 时作为韵母输入 |
+| 鼠标 | 移到候选上高亮，左键上屏；点击设置齿轮打开设置窗口 |
+
+`Shift` 和 `Ctrl` 必须是单独轻按，和其他键组合时不算切换；中英文切换热键会先提交当前原始缓冲，不做候选选择或 OpenCC 转换。Caps Lock 开启时中英文切换热键会被屏蔽。页码到达边界后不会循环，所有翻页键都以当前确实有候选为前提；其中 `- / =`、`, / .`、`[ / ]` 在 Caps Lock 开启时不会翻页，`PgUp/PgDn` 和 `Tab` 不受此限制。候选窗不支持用上下键选词、鼠标滚轮翻页或右键菜单。
+
+### 卸载
+
+可以从 Windows 设置里的“应用和功能 / 安装的应用”中卸载，也可以使用开始菜单里的“卸载极简拼音输入法”快捷方式（安装目录里也有 `uninstaller.exe`）。
+
+卸载程序会停止后台服务、注销 COM / TSF、删除计划任务和快捷方式，然后删除程序文件。“保留用户设置和词库”默认不勾选：不勾选会同时删除 `%ProgramData%\PinyinIME`，勾选则只删除程序文件并保留 `settings.json`、`user.dict` 和词典数据。如果文件正被占用，卸载器会提供“延后生效(需要重启)”和“关闭应用并强行卸载(无需重启)”两个选项，选择强行卸载前请先保存所有未保存的工作；如果占用列表里包含 `explorer.exe`，程序会先记录它的路径和原用户令牌，完成删除后再按原用户重新启动资源管理器。`uninstaller.exe /S` 支持静默卸载，会按不保留用户数据执行。
+
+## 实现概览
+
+```text
+宿主应用进程（Chrome、Edge、记事本、UWP 应用等）
+└─ PinyinIMETSF.dll
+   ├─ TSF 文本服务 / 组合串与按键处理
+   ├─ InputSession / 解码器 / 候选排序 / 局部提交
+   ├─ OpenCC / 中文标点 / V 模式 / 智能候选
+   └─ CandidateWindow + IPC Client
+                         │ 共享内存查询，50 ms 超时
+                         ▼
+SYSTEM：计划任务 "PinyinIME Dict Service"
+└─ PinyinIMEDictService.exe
+   ├─ 单实例互斥 + IPC 查询循环
+   ├─ BinaryDictReader / HotWordCache / 混合词典
+   └─ %ProgramData%\PinyinIME\dicts\<generation>\ 下的只读词典
+```
+
+- `PinyinIMETSF.dll` 跑在宿主应用进程里，负责 TSF 交互、候选生成、候选窗、学习、简繁转换和 V 模式。热路径上不访问网络，也不在每次按键时写磁盘；共享内存 IPC 最多等 50 ms，服务没响应时回退为空候选，不把宿主应用卡死。
+- `PinyinIMEDictService.exe` 由 SYSTEM 计划任务在开机时启动，建立全局共享内存查询服务，加载当前 generation 的词库；服务启动时会校验词典清单、清理旧 generation，并在延迟安装待确认时先验证文件指纹和词典版本，验证不过不会带着半套文件启动。
+- `PinyinIME.exe` 是设置与维护助手，设置窗口、恢复默认、关于页面和反馈入口都在这里；正式安装器、卸载器和后台服务由安装流程分别部署。
+- `dict_compiler.exe` 把 `rime-ice` 和 `WhybPinyinDict` 的源数据离线编译成 v3 词典、热词缓存、英文/中英混输词典和专业词库。服务通过 `.dict-manifest` 原子指向新 generation，不会原地覆盖已经被映射的 `dict.bin`。
+- 安装器、卸载器和设置窗口都是原生 Win32 程序；安装器自己携带压缩 payload，不依赖 Inno Setup、NSIS、Electron 或 Qt 运行时。被占用的核心组件会整组暂存到待重启状态，避免出现新旧文件混用。
+
+## 从源码构建
 
 ### 环境要求
-- Windows 10+
-- Visual Studio 2022 (带 C++ 桌面开发工作负载)
-- CMake 3.16+
 
-### 构建
+- Windows 10 / 11 x64
+- Visual Studio 2022+，安装“使用 C++ 的桌面开发”工作负载和 Windows 10/11 SDK
+- CMake 3.16 或更高版本
+- Python 3.11+（构建时运行资源拷贝和打包脚本）
+- Git
+
+三个第三方目录都以 Git submodule 固定版本引入：`rime-ice`、`opencc`、`WhybPinyinDict`。不要只下载源码 ZIP 而漏掉 submodule。
+
+### 获取源码
+
+```cmd
+git clone --recursive https://github.com/whyb/PinYinIME.git
+cd PinYinIME
+```
+
+已有仓库的话先补全子模块：
+
+```cmd
+git submodule update --init --recursive
+```
+
+### 构建和打包
+
+在 VS2022 Developer Command Prompt 里执行：
 
 ```cmd
 cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
 
-输出：
-- `build/Release/PinyinIMETSF.dll` — TSF 文本服务 DLL
-- `build/Release/PinyinIMEDictService.exe` — 后台词库服务
-- `build/Release/PinyinIME.exe` — 设置/维护程序
-- `build/Release/dict_compiler.exe` — 离线词库编译器
-- `build/Release/uninstaller.exe` — 正式卸载程序
-- `build/Release/professional_dicts/` — WhybPinyinDict 的 49 个 TSV 源文件与许可证（会随安装包部署）
-- `build/Release/installer.exe` — 单文件安装器（内部已附加 DLL/EXE/cn_dicts/professional_dicts/卸载器等全部 payload）
-
-`dict.bin` / `dict_hotwords.bin` 不再由普通构建生成，而是由安装器在首次安装或升级时编译到 `%ProgramData%\PinyinIME\dicts\<generation>\` 这样的不可变 generation 目录。
-安装器同时会把 49 个专业词库编译为独立的 v3 `professional/<Name>.bin` 文件并纳入同一 generation；服务启动时一次映射全部 49 个词库，设置切换只改变 49 位启用掩码，无需重新编译或重启服务。
-词库编译会保留 1–16 个汉字的词条，并在 `%ProgramData%\PinyinIME\.dict-manifest` 写入带文件大小/FNV 指纹的提交清单；服务只读当前 generation，覆盖升级不会在旧文件上混写，也不会因词库被映射而无法替换。沿用旧策略的词库会在服务启动时自动重建。
-
-生成带完整 payload 的安装包：
+也可以直接运行仓库根目录的 `build.bat`，它等价于配置 CMake 并构建 `package_installer`。要在普通构建后另外打正式安装包：
 
 ```cmd
 cmake --build build --config Release --target package_installer
 ```
 
-输出：`build/Release/installer.exe`，并同步复制为 `build/package/PinyinIME-Setup-v0.0.8.exe`。两者是同一个自包含单文件安装器，内部包含程序文件、`dict_compiler.exe`、`cn_dicts/`、`uninstaller.exe` 等全部 payload，不依赖相邻文件或 Inno/NSIS/Electron/Qt 运行时。
+常见产物：
 
-技术选型：安装器采用自研原生 Win32 bootstrapper，而不是 Inno Setup、WiX 或 NSIS。原因是项目需要精确产出 `installer.exe` / `uninstaller.exe`、复用现有 C++ 注册代码、保持单 EXE 自包含、自定义现代页面，并直接控制 Restart Manager 与 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`；同时该方案只依赖 Windows SDK/CMake，天然适合 GitHub Actions。
+| 产物 | 说明 |
+| --- | --- |
+| `build\Release\PinyinIMETSF.dll` | TSF 文本服务 DLL |
+| `build\Release\PinyinIMEDictService.exe` | SYSTEM 后台词库服务 |
+| `build\Release\PinyinIME.exe` | 设置和维护程序 |
+| `build\Release\dict_compiler.exe` | 离线词典编译器 |
+| `build\Release\uninstaller.exe` | 卸载程序 |
+| `build\Release\installer.exe` | 单文件安装器，内部带完整 payload |
+| `build\package\PinyinIME-Setup-v<version>.exe` | 发布用安装包，版本号取自根目录 `VERSION` |
 
-覆盖安装检测到文件被占用时，默认提供“延后生效(需要重启)”，不会主动关闭正在运行的应用；选择“关闭应用并强行替换(无需重启)”前，界面会明确提醒先保存并处理好尚未保存的内容，确认后才会关闭占用应用并直接替换文件。占用列表不包含 `explorer.exe` 时使用 Restart Manager 关闭并重新打开应用。只要关闭列表中包含 `explorer.exe`，选择“关闭应用并强行替换(无需重启)”就会自动按强制关闭资源管理器处理：安装器会在终止前捕获其实际可执行路径和原用户进程令牌，强制结束其中的 `explorer.exe`（其他程序仍由 Restart Manager 关闭），完成文件替换后再以同一用户重新启动 `explorer.exe`，且不假定系统盘为 `C:`。延迟安装会把 EXE/DLL/服务等核心组件作为一组暂存，将状态记录到 `%ProgramData%\PinyinIME\install-state.ini`，重启后由 SYSTEM 词库服务校验文件指纹、重建词库并清除待重启状态。
+开发或测试时需要单独编译一份中文词典，可以直接调用编译器：
 
-所有产物均静态链接 CRT (`/MT`)，无需安装任何运行时。WhybPinyinDict 数据通过 Git submodule 固定版本引入，遵循 GPL-3.0 许可；原始 `README.md` 与 `LICENSE` 会随 `professional_dicts/` 一并分发。
+```cmd
+build\Release\dict_compiler.exe build\Release\cn_dicts build\Release\dict.bin --max-chars 16 --phrase-min-freq 500 --hotwords 150000
+```
 
-### 数据目录
+正式安装时不需要手工跑这条命令，安装器会让服务把词典编译到 `%ProgramData%\PinyinIME\dicts\<generation>\`，并写入 `.dict-manifest`。
 
-正式安装模式仅支持 All Users：
+### 测试
 
-- 程序：`%ProgramFiles%\PinyinIME`
-- 运行时数据：`%ProgramData%\PinyinIME`
+先完成一次 Release 构建，然后在仓库根目录运行：
 
----
+```cmd
+test\run_test.bat
+```
 
-## 使用方法
+脚本会构建并启动隔离的测试服务和测试客户端，跑 IPC、双拼、候选策略、设置、主题、词库编译、混合输入等回归测试。GitHub Actions 的 Windows x64 工作流还会检查 OpenCC / rime-ice / WhybPinyinDict 资源、运行 OpenCC、V 模式、用户词典、专业词库等测试，并校验安装包 payload。涉及真实 TSF 注册、Windows 重启后的延迟安装和候选窗实际显示的部分，仍需要在 Windows 桌面环境中手动确认。
 
-### 安装
-1. 运行 `PinyinIME-Setup-vX.Y.Z.exe`，安装器会自动请求 UAC 管理员权限
-2. 检查或自定义安装目录；已有安装会自动进入覆盖升级流程
-3. 安装器会显示真实复制进度，并自动编译词库、注册 COM/TSF、创建全用户启动任务、启动后台服务；若核心组件被占用，可选择“延后生效(需要重启)”或“关闭应用并强行替换(无需重启)”
-4. 若提示需要重启，可选择“立即重启计算机”或“稍后重启”；稍后重启时安装状态会被保留，并在下次运行安装器或 SYSTEM 服务启动后继续校验
-5. 完成后可勾选“启动设置程序”
-6. 使用 **Win+Space** 切换到 PinyinIME
+## 目前不包含
 
-### 卸载
-- 设置页底部的“卸载此输入法”会先二次确认，再启动安装目录中的 `uninstaller.exe`。
-- 也可以从 Windows“应用和功能”或开始菜单中的卸载快捷方式运行卸载程序。
-- 卸载确认页默认不勾选“保留用户设置和词库”；勾选后只删除程序文件，未勾选则同时删除 `%ProgramData%\PinyinIME`。
-- 卸载时若文件被占用，可选择“延后生效(需要重启)”或“关闭应用并强行卸载(无需重启)”；选择强行卸载前界面会提醒先保存并处理好尚未保存的内容，其中被关闭的 `explorer.exe` 会在卸载文件删除完成后，按终止前捕获的实际路径和原用户令牌重新启动，不假定系统盘为 `C:`。
+把边界写清楚，省得下载之后才发现不是自己想要的：
 
----
+- 没有联网、遥测、自动更新、云同步、广告或捆绑安装；“反馈”和项目链接只会在你主动点击时打开默认浏览器。
+- 没有通用机器翻译，也不做繁体转简体。简繁转换只支持简体 → 繁体；中英文混合输入只是本地词典候选，不是中英文翻译器。
+- 没有 U 模式，也没有通用编辑距离、键盘邻键或英文拼写纠错。V 模式里的 `vbh` 是笔画符号表；模糊音也只按设置里的十组规则工作。
+- 设置里的“用户词典”不是内置的增删改查表格，而是用记事本打开 `user.dict`；手工改动没有运行时热重载。
+- 候选窗不支持上下键选词、鼠标滚轮翻页或右键菜单；候选翻页使用前面列出的键盘按键，鼠标只负责悬停、点击选择和点击设置齿轮。
 
-## 简繁转换
+## 致谢
 
-基于 [OpenCC](https://github.com/BYVoid/OpenCC) 实现**简体字 → 繁体字**的单向转换（不提供繁体转简体），设置中提供以下模式：
+这个项目能跑起来，主要靠下面这些开源项目和数据。其中 `rime-ice`、`OpenCC`、`WhybPinyinDict` 是仓库里的 Git submodule，许可证原文分别在 `rime-ice/LICENSE`、`opencc/LICENSE`、`WhybPinyinDict/LICENSE`；OpenCC 自带的 marisa-trie、darts-clone 等许可见 `opencc/deps/*`，Twemoji 的声明在 `assets/TWEMOJI_LICENSE.md`。各自许可证仍归原作者所有：
 
-- **不转换**：保持简体字形
-- **OpenCC 标准繁体**：使用 `s2t` 转换为标准繁体
-- **台灣正體**：使用 `s2tw` 转换为台湾正体
-- **香港繁體**：使用 `s2hk` 转换为香港繁体
-- **台灣正體（含台灣常用詞彙）**：使用 `s2twp`，在台湾正体基础上应用台湾常用词汇
+- [rime-ice（雾凇拼音）](https://github.com/iDvel/rime-ice)（GPL-3.0-only）：提供中英文基础词库、中英混输词表、V 模式符号表以及 `emoji.txt` / `others.txt`。
+- [OpenCC](https://github.com/BYVoid/OpenCC)（Apache-2.0）：提供简体到繁体的转换能力和 `s2t` / `s2tw` / `s2hk` / `s2twp` 四套配置；本项目将它静态链接进 `PinyinIMETSF.dll`。
+  - [marisa-trie](https://github.com/s-yata/marisa-trie)（BSD-2-Clause OR LGPL-2.1-or-later）：OpenCC 的 OCD2 词典后端。
+  - [darts-clone](https://github.com/s-yata/darts-clone)（BSD-2-Clause）：OpenCC 保留的旧版 Darts 词典兼容实现。
+  - [RapidJSON](https://github.com/Tencent/rapidjson)（MIT）：OpenCC 解析配置和 Schema 使用的 JSON 库。
+- [Twemoji Mozilla](https://github.com/mozilla/twemoji-colr)（字体工程代码 Apache-2.0；内嵌的 Twemoji 图形 CC-BY-4.0）：候选窗彩色 emoji 字体，版
+- [WhybPinyinDict](https://github.com/whyb/WhybPinyinDict)（GPL-3.0）：提供 49 个专业领域 TSV 词库。本为 v0.7.0；声明文件在 `assets/TWEMOJI_LICENSE.md`。
 
----
-
-## 自学习机制
-
-每次选择候选时：
-
-1. 按“拼音 + 候选词”去重更新内存中的学习权重，不会重复追加记录
-2. 当前选择的权重提高，同一拼音下的其他候选按比例衰减
-3. 下次输入相同拼音时，学习过的候选优先显示
-4. 输入过程中不写磁盘；关闭或切换输入法时再合并、去重并原子保存到 `user.dict`
-5. 多个应用进程保存时会先合并磁盘上的最新记录，避免互相覆盖
-
-
----
+构建期还会用到 [CMake](https://cmake.org/)（BSD-3-Clause）、[Python](https://www.python.org/)（PSF-2.0）、Visual Studio / MSVC 和 Windows SDK（Microsoft 许可条款）；它们只用于开发、构建和打包，不会作为安装后的运行时依赖分发。
 
 ## 许可证
 
-本项目采用 **GNU General Public License v3.0 (GPL-3.0)** 授权，完整条款见 [LICENSE](LICENSE)。
-
-你可以自由使用、研究、修改和再分发本项目。分发修改后的版本时，需要继续以 GPL-3.0 授权，并按许可证要求提供对应的源代码。
-
-彩色 emoji 渲染使用 [Twemoji Mozilla](https://github.com/mozilla/twemoji-colr) 字体，Emoji 图形来自 [Twemoji](https://github.com/jdecked/twemoji)，按 CC-BY 4.0 授权；完整条款见 [assets/TWEMOJI_LICENSE.md](assets/TWEMOJI_LICENSE.md)。
+本项目本身按 [GNU General Public License v3.0](LICENSE)（GPL-3.0）发布。你可以使用、修改和再分发，分发修改后的版本时需要继续按 GPL-3.0 提供对应源代码。第三方组件继续保持各自许可证，具体见上面的致谢。

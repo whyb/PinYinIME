@@ -435,7 +435,6 @@ INT_PTR CALLBACK UninstallerDialogProc(HWND dialog, UINT message, WPARAM wParam,
         installer_theme::MakeFrameless(dialog);
         installer_theme::Apply(dialog);
         LayoutDialog(dialog);
-        CenterDialog(dialog);
         InvalidateRect(dialog, nullptr, FALSE);
         return TRUE;
     }

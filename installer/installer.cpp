@@ -1232,7 +1232,6 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
         installer_theme::MakeFrameless(dialog);
         installer_theme::Apply(dialog);
         LayoutDialog(dialog);
-        CenterDialog(dialog);
         InvalidateRect(dialog, nullptr, FALSE);
         return TRUE;
     }

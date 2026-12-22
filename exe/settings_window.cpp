@@ -177,7 +177,7 @@ struct WindowMetrics {
     int y = 0;
 };
 
-WindowMetrics ComputeWindowMetrics(const RECT& work, UINT actualDpi) {
+WindowMetrics ComputeWindowMetrics(const RECT& work, UINT actualDpi, bool centerOnWorkArea) {
     WindowMetrics metrics;
     metrics.actualDpi = actualDpi ? actualDpi : 96;
     const int margin = 8;
@@ -195,8 +195,13 @@ WindowMetrics ComputeWindowMetrics(const RECT& work, UINT actualDpi) {
         static_cast<long long>(kBaseWindowHeight) * metrics.uiDpi / 96));
     metrics.width = (std::min)(metrics.width, (std::max)(1, static_cast<int>(work.right - work.left)));
     metrics.height = (std::min)(metrics.height, (std::max)(1, static_cast<int>(work.bottom - work.top)));
-    metrics.x = work.left + (static_cast<int>(work.right - work.left) - metrics.width) / 2;
-    metrics.y = work.top + (static_cast<int>(work.bottom - work.top) - metrics.height) / 2;
+    if (centerOnWorkArea) {
+        metrics.x = work.left + (static_cast<int>(work.right - work.left) - metrics.width) / 2;
+        metrics.y = work.top + (static_cast<int>(work.bottom - work.top) - metrics.height) / 2;
+    } else {
+        metrics.x = static_cast<int>(work.left);
+        metrics.y = static_cast<int>(work.top);
+    }
     return metrics;
 }
 
@@ -568,14 +573,25 @@ struct SettingsWindow::Impl {
         }
     }
 
-    void RefitWindow(UINT actualDpiHint = 0) {
+    void RefitWindow(UINT actualDpiHint = 0, const RECT* placementHint = nullptr) {
         if (!hwnd) return;
-        const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        RECT current{};
+        if (!GetWindowRect(hwnd, &current)) return;
+        const RECT placement = placementHint ? *placementHint : current;
+        const HMONITOR monitor = MonitorFromRect(&placement, MONITOR_DEFAULTTONEAREST);
         MONITORINFO monitorInfo{sizeof(monitorInfo)};
         if (!GetMonitorInfoW(monitor, &monitorInfo)) return;
         const UINT actual = actualDpiHint ? actualDpiHint
                                           : DpiHelper::GetDpiForWindowCompat(hwnd);
-        const WindowMetrics metrics = ComputeWindowMetrics(monitorInfo.rcWork, actual);
+        WindowMetrics metrics = ComputeWindowMetrics(monitorInfo.rcWork, actual, false);
+        const int desiredX = placementHint ? placementHint->left : current.left;
+        const int desiredY = placementHint ? placementHint->top : current.top;
+        const int minX = static_cast<int>(monitorInfo.rcWork.left);
+        const int minY = static_cast<int>(monitorInfo.rcWork.top);
+        const int maxX = static_cast<int>(monitorInfo.rcWork.right) - metrics.width;
+        const int maxY = static_cast<int>(monitorInfo.rcWork.bottom) - metrics.height;
+        metrics.x = std::clamp(desiredX, minX, (std::max)(minX, maxX));
+        metrics.y = std::clamp(desiredY, minY, (std::max)(minY, maxY));
         actualDpi = metrics.actualDpi;
         dpi = metrics.uiDpi;
         SetWindowPos(hwnd, nullptr, metrics.x, metrics.y, metrics.width, metrics.height,
@@ -2337,11 +2353,10 @@ struct SettingsWindow::Impl {
             return 0;
 
         case WM_DPICHANGED:
-            self->RefitWindow(HIWORD(wParam));
+            self->RefitWindow(HIWORD(wParam), reinterpret_cast<const RECT*>(lParam));
             return 0;
 
         case WM_DISPLAYCHANGE:
-        case WM_EXITSIZEMOVE:
             self->RefitWindow();
             return 0;
 
@@ -2514,7 +2529,7 @@ void SettingsWindow::show(HINSTANCE instance, HWND parent, SettingsWindowCallbac
     RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
     if (GetMonitorInfoW(monitor, &monitorInfo)) work = monitorInfo.rcWork;
     const UINT actualDpi = DpiHelper::GetDpiForPoint(anchor);
-    const WindowMetrics metrics = ComputeWindowMetrics(work, actualDpi);
+    const WindowMetrics metrics = ComputeWindowMetrics(work, actualDpi, true);
     self->actualDpi = metrics.actualDpi;
     self->dpi = metrics.uiDpi;
 
