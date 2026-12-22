@@ -61,6 +61,25 @@ set(USE_SYSTEM_RAPIDJSON OFF CACHE BOOL "" FORCE)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_subdirectory(opencc EXCLUDE_FROM_ALL)
 
+# WhybPinyinDict is vendored as a submodule. Exactly 49 TSV dictionaries are
+# compiled at install time into immutable ProgramData generations.
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/WhybPinyinDict/README.md")
+    message(FATAL_ERROR "WhybPinyinDict submodule is missing. Run: git submodule update --init --recursive")
+endif()
+file(GLOB PINYINIME_PROFESSIONAL_DICT_TSV_FILES CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/WhybPinyinDict/*.tsv"
+)
+list(SORT PINYINIME_PROFESSIONAL_DICT_TSV_FILES)
+list(LENGTH PINYINIME_PROFESSIONAL_DICT_TSV_FILES PINYINIME_PROFESSIONAL_DICT_COUNT)
+if(NOT PINYINIME_PROFESSIONAL_DICT_COUNT EQUAL 49)
+    message(FATAL_ERROR "WhybPinyinDict must contain exactly 49 TSV dictionaries (found ${PINYINIME_PROFESSIONAL_DICT_COUNT})")
+endif()
+set(PINYINIME_PROFESSIONAL_DICT_RESOURCE_FILES
+    ${PINYINIME_PROFESSIONAL_DICT_TSV_FILES}
+    "${CMAKE_SOURCE_DIR}/WhybPinyinDict/README.md"
+    "${CMAKE_SOURCE_DIR}/WhybPinyinDict/LICENSE"
+)
+
 # ==================== Shared Headers ====================
 set(SHARED_HEADERS
     shared/install_state.h
@@ -68,6 +87,8 @@ set(SHARED_HEADERS
     shared/mixed_index.h
     shared/mixed_input.h
     shared/pinyin_settings.h
+    shared/professional_dictionaries.h
+    shared/professional_dictionary_store.h
     shared/tsf_guids.h
     shared/utf_utils.h
     shared/double_pinyin.h
@@ -245,6 +266,10 @@ add_custom_command(TARGET PinyinIME POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${PINYINIME_CN_DICT_RESOURCE_FILES}
         "$<TARGET_FILE_DIR:PinyinIME>/cn_dicts"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:PinyinIME>/professional_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${PINYINIME_PROFESSIONAL_DICT_RESOURCE_FILES}
+        "$<TARGET_FILE_DIR:PinyinIME>/professional_dicts"
     ${PINYINIME_BATCH_COPY_COMMANDS}
     COMMENT "Copying rime-ice dictionaries and optional batch files to EXE output..."
 )
@@ -318,6 +343,15 @@ target_link_libraries(dict_compiler PRIVATE
 
 set_target_properties(dict_compiler PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+
+add_custom_command(TARGET dict_compiler POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:dict_compiler>/professional_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${PINYINIME_PROFESSIONAL_DICT_RESOURCE_FILES}
+        "$<TARGET_FILE_DIR:dict_compiler>/professional_dicts"
+    COMMENT "Copying WhybPinyinDict sources next to dict_compiler..."
 )
 
 # ==================== Installer / Uninstaller ====================
@@ -488,6 +522,21 @@ add_custom_target(cn_dict_runtime_resources
     VERBATIM
 )
 
+set(PINYINIME_PROFESSIONAL_DICT_RUNTIME "${CMAKE_BINARY_DIR}/professional_dicts_runtime")
+add_custom_target(professional_dict_runtime_resources
+    SOURCES ${PINYINIME_PROFESSIONAL_DICT_RESOURCE_FILES}
+    COMMAND ${CMAKE_COMMAND} -E rm -rf "${PINYINIME_PROFESSIONAL_DICT_RUNTIME}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${PINYINIME_PROFESSIONAL_DICT_RUNTIME}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${PINYINIME_PROFESSIONAL_DICT_RESOURCE_FILES}
+        "${PINYINIME_PROFESSIONAL_DICT_RUNTIME}"
+    COMMENT "Staging WhybPinyinDict professional dictionary sources..."
+    VERBATIM
+)
+add_dependencies(PinyinIMETSF professional_dict_runtime_resources)
+add_dependencies(PinyinIME professional_dict_runtime_resources)
+add_dependencies(dict_compiler professional_dict_runtime_resources)
+
 # Local convenience target: stage the exact machine-wide payload, then append it
 # to the installer executable. CI invokes the same script with the tag version.
 set(PINYINIME_LOCAL_STAGE "${CMAKE_BINARY_DIR}/package/PinyinIME")
@@ -504,10 +553,11 @@ add_custom_target(installer_payload
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts" "${PINYINIME_LOCAL_STAGE}/cn_dicts"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PINYINIME_CN_DICT_RESOURCE_FILES} "${PINYINIME_LOCAL_STAGE}/cn_dicts"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/rime-ice/en_dicts" "${PINYINIME_LOCAL_STAGE}/en_dicts"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${PINYINIME_PROFESSIONAL_DICT_RUNTIME}" "${PINYINIME_LOCAL_STAGE}/professional_dicts"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${PINYINIME_OPENCC_RUNTIME}" "${PINYINIME_LOCAL_STAGE}/opencc"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${PINYINIME_LOCAL_STAGE}/LICENSE"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/assets/TWEMOJI_LICENSE.md" "${PINYINIME_LOCAL_STAGE}/TWEMOJI_LICENSE.md"
-    DEPENDS PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler PinyinIMEUninstaller opencc_runtime_resources
+    DEPENDS PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler PinyinIMEUninstaller opencc_runtime_resources professional_dict_runtime_resources
     COMMENT "Staging PinyinIME installer payload..."
     VERBATIM
 )
@@ -598,6 +648,8 @@ add_executable(test_service
     shared/dict_binary.h
     shared/ipc_protocol.h
     shared/unique_handle.h
+    shared/runtime_paths.h
+    shared/professional_dictionary_store.h
     service/mixed_matcher.h
     service/mixed_service.h
     service/mixed_ipc.h
@@ -1346,6 +1398,30 @@ add_custom_command(TARGET test_mixed_t6 POST_BUILD
     COMMENT "Copying tools for T6 mixed-pinyin benchmark..."
 )
 
+# WhybPinyinDict compiler + runtime mask test
+add_executable(test_professional_dictionaries
+    test/test_professional_dictionaries.cpp
+    shared/professional_dictionaries.h
+    shared/professional_dictionary_store.h
+    shared/dict_binary.h
+    shared/unique_handle.h
+    shared/runtime_paths.h
+    shared/ipc_protocol.h
+    shared/ime_ipc.h
+)
+target_include_directories(test_professional_dictionaries PRIVATE
+    ${CMAKE_SOURCE_DIR}/test
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+target_link_libraries(test_professional_dictionaries PRIVATE kernel32)
+add_dependencies(test_professional_dictionaries dict_compiler professional_dict_runtime_resources)
+set_target_properties(test_professional_dictionaries PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 # Settings compatibility and persistence test
 add_executable(test_pinyin_settings
     test/test_pinyin_settings.cpp
@@ -1590,6 +1666,7 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts/
 )
 
 install(FILES ${PINYINIME_CN_DICT_RESOURCE_FILES} DESTINATION cn_dicts)
+install(FILES ${PINYINIME_PROFESSIONAL_DICT_RESOURCE_FILES} DESTINATION professional_dicts)
 
 install(FILES ${CMAKE_SOURCE_DIR}/assets/TWEMOJI_LICENSE.md DESTINATION .)
 

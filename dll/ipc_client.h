@@ -151,7 +151,8 @@ public:
         IpcQueryMode mode = IPC_QUERY_MODE_LOOKUP,
         bool mixedChineseEnglish = false,
         uint32_t scheme = IPC_SCHEME_FULL_PINYIN,
-        const std::string& rawSchemeKey = {}) {
+        const std::string& rawSchemeKey = {},
+        uint64_t professionalMask = 0) {
         std::vector<std::pair<std::string, int>> results;
         m_lastQuerySucceeded = false;
         m_lastQueryBusy = false;
@@ -197,6 +198,7 @@ public:
         if (mixedChineseEnglish) hdr->reserved[1] |= IPC_QUERY_FLAG_MIXED_CN_EN;
         hdr->reserved[2] = scheme;
         hdr->reserved[3] = IPC_PROTOCOL_ABI_VERSION;
+        ipcSetRequestProfessionalMask(hdr, professionalMask);
 
         if (!CommitChannelRequest(base, newId)) {
             m_lastQueryBusy = true;

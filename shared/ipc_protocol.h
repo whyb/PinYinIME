@@ -182,7 +182,7 @@ constexpr uint32_t IPC_SCHEME_FULL_PINYIN = 0xFFFFFFFFu;
 // reserved[3] carries the ABI/layout version. It must be incremented whenever
 // any fixed offset in this structure changes. Clients and services reject a
 // mismatched peer instead of silently reading candidates at the wrong offset.
-constexpr uint32_t IPC_PROTOCOL_ABI_VERSION = 2;
+constexpr uint32_t IPC_PROTOCOL_ABI_VERSION = 3;
 // The service writes this cookie only in its reply. A new client checks it so
 // an old service cannot pass simply by leaving the client's request value
 // untouched in shared memory.
@@ -212,11 +212,26 @@ struct IpcHeader {
     uint32_t output_total;       // Total matches (may exceed output_count)
     volatile uint32_t status;    // IpcStatus — atomic read/write across processes
     uint32_t error_code;         // IpcError — valid when status==IPC_STATUS_ERROR
-    uint32_t reserved[10];       // [0]=mode [1]=flags [2]=scheme [3]=ABI [4]=reply magic
-                                 // [5]=reply capability [6..7]=generation fingerprint
+    uint32_t reserved[10];       // request: [0]=mode [1]=flags [2]=scheme [3]=ABI
+                                 // request: [8..9]=64-bit professional dictionary mask
+                                 // reply: [4]=magic [5]=capability [6..7]=generation
                                  // [8]=mixed index version [9]=mode-3 search status
 };
 static_assert(sizeof(IpcHeader) == 64, "IpcHeader must be 64 bytes");
+
+// The legacy query modes carry the 49-bit professional-dictionary selection in
+// reserved[8..9]. Those words are zero in requests today and are overwritten
+// only when the service builds its reply, after it has copied the mask locally.
+inline uint64_t ipcRequestProfessionalMask(const IpcHeader& header) {
+    return static_cast<uint64_t>(header.reserved[8]) |
+           (static_cast<uint64_t>(header.reserved[9]) << 32);
+}
+
+inline void ipcSetRequestProfessionalMask(IpcHeader* header, uint64_t mask) {
+    if (!header) return;
+    header->reserved[8] = static_cast<uint32_t>(mask & 0xFFFFFFFFull);
+    header->reserved[9] = static_cast<uint32_t>(mask >> 32);
+}
 
 struct IpcCandidate {
     uint32_t word_offset;        // Byte offset from mapping base to UTF-8 word text

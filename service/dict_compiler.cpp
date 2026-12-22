@@ -22,6 +22,7 @@
 #include "../shared/dict_binary.h"
 #include "../shared/dictionary_build.h"
 #include "../shared/pinyin_syllables.h"
+#include "../shared/professional_dictionaries.h"
 #include "mixed_index_builder.h"
 
 inline int utf8CharCount(const std::string& s) {
@@ -155,6 +156,137 @@ static int loadReverseTableFile(const std::string& fp, bool yamlHeader,
     return count;
 }
 
+static std::string wideToUtf8(const wchar_t* value) {
+    if (!value || !value[0]) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, value, -1,
+                                          nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) return {};
+    std::string out(static_cast<size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, out.data(), bytes,
+                        nullptr, nullptr);
+    return out;
+}
+
+static std::string joinPathUtf8(const std::string& left, const std::string& right) {
+    if (left.empty()) return right;
+    if (right.empty()) return left;
+    std::string out = left;
+    if (out.back() != '\\' && out.back() != '/') out.push_back('\\');
+    size_t first = right.find_first_not_of("\\/");
+    if (first != std::string::npos) out.append(right.substr(first));
+    return out;
+}
+
+static bool ParseProfessionalPinyin(const std::string& raw,
+                                    std::string* canonicalKey,
+                                    std::string* originalKey) {
+    if (!canonicalKey || !originalKey) return false;
+    canonicalKey->clear();
+    originalKey->clear();
+    std::string token;
+    auto flush = [&]() -> bool {
+        if (token.empty()) return true;
+        std::string original = asciiLower(token);
+        token.clear();
+        std::string canonical = original;
+        // WhybPinyinDict uses the common ASCII transliteration lue/nue;
+        // PinyinIME's canonical syllable table uses lve/nve.
+        if (canonical == "lue") canonical = "lve";
+        else if (canonical == "nue") canonical = "nve";
+        if (!pinyin_syllables::IsSyllable(canonical)) return false;
+        originalKey->append(original);
+        canonicalKey->append(canonical);
+        return true;
+    };
+    for (char ch : raw) {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (std::isspace(uch)) {
+            if (!flush()) return false;
+        } else if (ch >= 'A' && ch <= 'Z') {
+            token.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else if (ch >= 'a' && ch <= 'z') {
+            token.push_back(ch);
+        } else {
+            return false;
+        }
+    }
+    return flush() && !canonicalKey->empty() && !originalKey->empty();
+}
+
+// WhybPinyinDict schema: header word<TAB>pinyin, then one phrase per line.
+// The second column is space-separated untoned pinyin with no frequency field.
+static int loadProfessionalTsvFile(const std::string& path,
+                                   std::vector<RawEntry>& out) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) {
+        fprintf(stderr, "ERROR: cannot open professional dictionary %s\n", path.c_str());
+        return 0;
+    }
+    std::string line;
+    if (!std::getline(file, line)) {
+        fprintf(stderr, "ERROR: empty professional dictionary %s\n", path.c_str());
+        return 0;
+    }
+    if (line.size() >= 3 &&
+        static_cast<unsigned char>(line[0]) == 0xEF &&
+        static_cast<unsigned char>(line[1]) == 0xBB &&
+        static_cast<unsigned char>(line[2]) == 0xBF) {
+        line.erase(0, 3);
+    }
+    line = trimAscii(std::move(line));
+    if (asciiLower(line) != "word\tpinyin") {
+        fprintf(stderr, "ERROR: invalid header in %s (expected word<TAB>pinyin)\n",
+                path.c_str());
+        return 0;
+    }
+
+    int count = 0;
+    int lineNumber = 1;
+    while (std::getline(file, line)) {
+        ++lineNumber;
+        line = trimAscii(std::move(line));
+        if (line.empty()) continue;
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos || line.find('\t', tab + 1) != std::string::npos) {
+            fprintf(stderr, "ERROR: %s:%d expected exactly two TSV fields\n",
+                    path.c_str(), lineNumber);
+            return 0;
+        }
+        const std::string word = trimAscii(line.substr(0, tab));
+        const std::string pinyin = trimAscii(line.substr(tab + 1));
+        if (word.empty() || pinyin.empty()) {
+            fprintf(stderr, "ERROR: %s:%d empty word or pinyin\n", path.c_str(), lineNumber);
+            return 0;
+        }
+        if (utf8CharCount(word) > g_maxChars) {
+            fprintf(stderr, "ERROR: %s:%d word exceeds max-chars=%d\n",
+                    path.c_str(), lineNumber, g_maxChars);
+            return 0;
+        }
+        std::string canonicalKey;
+        std::string originalKey;
+        if (!ParseProfessionalPinyin(pinyin, &canonicalKey, &originalKey)) {
+            fprintf(stderr, "ERROR: %s:%d invalid pinyin '%s'\n",
+                    path.c_str(), lineNumber, pinyin.c_str());
+            return 0;
+        }
+        constexpr int32_t kProfessionalBaseFrequency = 500;
+        out.push_back({canonicalKey, word, kProfessionalBaseFrequency});
+        // Keep the source spelling as an additional exact key so a user who
+        // types lue/nue still sees the entry even though IME segmentation uses
+        // lve/nve.
+        if (originalKey != canonicalKey) {
+            out.push_back({originalKey, word, kProfessionalBaseFrequency});
+        }
+        ++count;
+    }
+    if (count == 0) {
+        fprintf(stderr, "ERROR: professional dictionary contains no rows: %s\n",
+                path.c_str());
+    }
+    return count;
+}
+
 static bool writeDictionary(const std::string& output,
                             std::vector<RawEntry>& all,
                             const char* label) {
@@ -257,6 +389,36 @@ static bool writeDictionary(const std::string& output,
         return false;
     }
     printf("%s: keys=%zu entries=%zu size=%u bytes\n", label, keys.size(), entries.size(), total);
+    return true;
+}
+
+static bool compileProfessionalDictionarySet(const std::string& inputDir,
+                                             const std::string& outputDir) {
+    if (outputDir.empty()) {
+        fprintf(stderr, "ERROR: professional output directory is empty\n");
+        return false;
+    }
+    if (!CreateDirectoryA(outputDir.c_str(), nullptr) &&
+        GetLastError() != ERROR_ALREADY_EXISTS) {
+        fprintf(stderr, "ERROR: cannot create professional output directory %s\n",
+                outputDir.c_str());
+        return false;
+    }
+    for (size_t i = 0; i < kProfessionalDictionaryCount; ++i) {
+        const ProfessionalDictionaryInfo& info = kProfessionalDictionaries[i];
+        const std::string source = joinPathUtf8(inputDir, wideToUtf8(info.sourceFileName));
+        const std::string target = joinPathUtf8(outputDir, wideToUtf8(info.compiledFileName));
+        std::vector<RawEntry> entries;
+        const int rows = loadProfessionalTsvFile(source, entries);
+        if (rows <= 0) return false;
+        if (!writeDictionary(target, entries, wideToUtf8(info.compiledFileName).c_str())) {
+            return false;
+        }
+        printf("  [%02zu/%02zu] %s: %d rows\n", i + 1,
+               kProfessionalDictionaryCount, source.c_str(), rows);
+    }
+    printf("Compiled %zu professional dictionaries -> %s\n",
+           kProfessionalDictionaryCount, outputDir.c_str());
     return true;
 }
 
@@ -453,6 +615,10 @@ int main(int argc, char* argv[]) {
         }
     }
     if (!id.empty() && id.back() != '\\' && id.back() != '/') id += '\\';
+    if (schema == "professional") {
+        const std::string outputDir = outDir.empty() ? op : outDir;
+        return compileProfessionalDictionarySet(id, outputDir) ? 0 : 1;
+    }
     if (schema == "en" || schema == "mixed" || schema == "mixed-csv") {
         if (schema == "mixed-csv") {
             const char* names[] = {
@@ -598,7 +764,10 @@ int main(int argc, char* argv[]) {
             if (it == best.end() || p.second > it->second) best[p.first] = p.second;
         }
         v.clear(); for (auto& p : best) v.push_back(p);
-        std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+        std::sort(v.begin(), v.end(), [](auto& a, auto& b) {
+            if (a.second != b.second) return a.second > b.second;
+            return a.first < b.first;
+        });
     }
 
     // Keep pointers to the full-pinyin entries that carry real syllable boundaries.

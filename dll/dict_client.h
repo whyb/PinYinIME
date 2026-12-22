@@ -15,6 +15,7 @@
 #include "ipc_client.h"
 #include "../shared/ime_ipc.h"
 #include "../shared/mixed_input.h"
+#include "../shared/professional_dictionaries.h"
 
 class DictClient {
 public:
@@ -32,6 +33,14 @@ public:
         uint32_t scheme = IPC_SCHEME_FULL_PINYIN;
         std::string rawSchemeKey;
     };
+
+    void setProfessionalDictionaryMask(std::uint64_t mask) {
+        m_professionalDictionaryMask = NormalizeProfessionalDictionaryMask(mask);
+    }
+
+    std::uint64_t professionalDictionaryMask() const {
+        return m_professionalDictionaryMask;
+    }
 
     DictClient() = default;
     explicit DictClient(const IpcEndpoint& endpoint)
@@ -75,7 +84,8 @@ public:
         if (!m_ipc.isConnected()) return result;
 
         auto candidates = m_ipc.query(key, IPC_QUERY_MODE_LOOKUP, mixed.enabled,
-                                      mixed.scheme, mixed.rawSchemeKey);
+                                      mixed.scheme, mixed.rawSchemeKey,
+                                      m_professionalDictionaryMask);
         NoteLegacyQueryOutcome();
         result.reserve(candidates.size());
         for (auto& c : candidates) {
@@ -90,7 +100,9 @@ public:
         ensureConnected();
         if (!m_ipc.isConnected()) return result;
 
-        auto candidates = m_ipc.query(key, IPC_QUERY_MODE_EXACT);
+        auto candidates = m_ipc.query(key, IPC_QUERY_MODE_EXACT, false,
+                                      IPC_SCHEME_FULL_PINYIN, {},
+                                      m_professionalDictionaryMask);
         NoteLegacyQueryOutcome();
         result.reserve(candidates.size());
         for (auto& c : candidates) {
@@ -126,7 +138,9 @@ public:
         ensureConnected();
         if (!m_ipc.isConnected()) return;
 
-        auto candidates = m_ipc.query(prefix);
+        auto candidates = m_ipc.query(prefix, IPC_QUERY_MODE_LOOKUP, false,
+                                      IPC_SCHEME_FULL_PINYIN, {},
+                                      m_professionalDictionaryMask);
         NoteLegacyQueryOutcome();
         for (auto& c : candidates) {
             auto it = out.find(c.first);
@@ -267,6 +281,7 @@ private:
     IpcEndpoint m_endpoint;
     IpcClient m_ipc;
     std::uint64_t m_dataEpoch = 1;
+    std::uint64_t m_professionalDictionaryMask = kDefaultProfessionalDictionaryMask;
     ULONGLONG m_lastConnectAttempt = 0;
 
     bool m_observedIdentityKnown = false;

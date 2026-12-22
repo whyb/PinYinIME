@@ -181,14 +181,17 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
     const std::wstring compiler = pinyin_paths::JoinPath(installDir, L"dict_compiler.exe");
     const std::wstring cnDicts = pinyin_paths::JoinPath(installDir, L"cn_dicts");
     const std::wstring enDicts = pinyin_paths::JoinPath(installDir, L"en_dicts");
+    const std::wstring professionalDicts =
+        pinyin_paths::JoinPath(installDir, L"professional_dicts");
     const std::wstring dataDir = pinyin_paths::GetPinyinDataDirectoryW();
 
     if (!pinyin_paths::EnsurePinyinDataDirectoriesW()) {
         if (detail) *detail = L"无法创建 ProgramData\\PinyinIME";
         return false;
     }
-    if (!FileExists(compiler) || !DirectoryExists(cnDicts) || !DirectoryExists(enDicts)) {
-        if (detail) *detail = L"安装目录缺少 dict_compiler.exe、cn_dicts 或 en_dicts";
+    if (!FileExists(compiler) || !DirectoryExists(cnDicts) ||
+        !DirectoryExists(enDicts) || !DirectoryExists(professionalDicts)) {
+        if (detail) *detail = L"安装目录缺少 dict_compiler.exe、cn_dicts、en_dicts 或 professional_dicts";
         return false;
     }
 
@@ -264,6 +267,27 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
         !runOptional(L"mixed-csv", L"双拼混合词库") ||
         !runOptional(L"mixed", L"中英文混合词库")) {
         return fail(lastOptionalLabel + L"编译失败", lastOptionalOutput);
+    }
+
+    const std::wstring stagedProfessional = pinyin_paths::JoinPath(
+        staging, L"professional");
+    if (!pinyin_paths::EnsureDirectoryW(stagedProfessional)) {
+        return fail(L"无法创建专业词库临时目录");
+    }
+    const std::wstring professionalCommand = L"\"" + compiler + L"\" \"" +
+        professionalDicts + L"\" \"" + stagedProfessional +
+        L"\" --schema professional";
+    AppendLog(L"Compiling professional dictionaries: " + professionalCommand);
+    ProcessResult professional = RunProcessCapture(
+        professionalCommand, installDir, 10 * 60 * 1000);
+    if (!professional.started) {
+        return fail(L"无法启动专业词库编译", professional.output);
+    }
+    if (professional.timedOut) {
+        return fail(L"专业词库编译超时", professional.output);
+    }
+    if (professional.exitCode != 0) {
+        return fail(L"专业词库编译失败", professional.output);
     }
 
     const std::wstring stamp = PinyinDictionaryVersionStamp(VersionString());

@@ -26,6 +26,7 @@
 #include "../shared/unique_handle.h"
 #include "test_common.h"
 #include "../shared/double_pinyin.h"
+#include "../shared/professional_dictionary_store.h"
 
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -164,6 +165,8 @@ public:
             attach(m_schemeMixedDict[i], m_schemeMixedMapping[i],
                    m_schemeMixedView[i], mixedNames[i]);
         }
+
+        m_professionalDictionaries.loadDirectory(m_dataDir);
 
         // Load hot word cache
         {
@@ -333,6 +336,8 @@ private:
             return;
         }
 
+        const uint64_t professionalDictionaryMask =
+            ipcRequestProfessionalMask(*hdr);
         const uint32_t rawMode = hdr->reserved[0];
         if (rawMode > static_cast<uint32_t>(IPC_QUERY_MODE_MIXED)) {
             pinyin_mixed::FillIpcReplyCapability(
@@ -407,23 +412,28 @@ private:
         if (queryMode == IPC_QUERY_MODE_COMPOSE) {
             results = m_dictReader.compose(query, IPC_MAX_CANDIDATES);
         } else if (queryMode == IPC_QUERY_MODE_EXACT) {
+            std::unordered_map<std::string, int> exactMap;
             uint32_t exactCount = 0;
             const DictFileEntry* exact = m_dictReader.find(query, exactCount);
-            if (exact && exactCount > 0) {
-                std::unordered_map<std::string, int> exactMap;
+            if (exact) {
                 for (uint32_t i = 0; i < exactCount; ++i) {
                     const char* word = m_dictReader.getWord(exact[i].word_offset);
                     if (!word || word[0] == '\0') continue;
                     auto& frequency = exactMap[std::string(word)];
                     frequency = (std::max)(frequency, exact[i].frequency);
                 }
-                results.assign(exactMap.begin(), exactMap.end());
-                std::sort(results.begin(), results.end(),
-                    [](const auto& left, const auto& right) {
-                        if (left.second != right.second) return left.second > right.second;
-                        return left.first < right.first;
-                    });
             }
+            for (const auto& item : m_professionalDictionaries.queryExact(
+                     query, professionalDictionaryMask, IPC_MAX_CANDIDATES)) {
+                int& frequency = exactMap[item.first];
+                frequency = (std::max)(frequency, item.second);
+            }
+            results.assign(exactMap.begin(), exactMap.end());
+            std::sort(results.begin(), results.end(),
+                [](const auto& left, const auto& right) {
+                    if (left.second != right.second) return left.second > right.second;
+                    return left.first < right.first;
+                });
         } else {
             results = m_dictReader.query(query, IPC_MAX_CANDIDATES);
 
@@ -434,6 +444,23 @@ private:
                 for (auto& r : results) seen.insert(r.first);
                 for (auto& h : hotResults) {
                     if (seen.insert(h.first).second) results.push_back(h);
+                }
+            }
+            if (professionalDictionaryMask != 0) {
+                auto professional = m_professionalDictionaries.queryLookup(
+                    query, professionalDictionaryMask, 16, IPC_MAX_CANDIDATES);
+                std::unordered_set<std::string> seen;
+                for (const auto& r : results) seen.insert(r.first);
+                for (const auto& item : professional.exact) {
+                    if (seen.insert(item.first).second) {
+                        results.insert(results.begin(), item);
+                    }
+                }
+                for (const auto& item : professional.prefix) {
+                    if (seen.insert(item.first).second) results.push_back(item);
+                }
+                if (results.size() > IPC_MAX_CANDIDATES) {
+                    results.resize(IPC_MAX_CANDIDATES);
                 }
             }
             if (mixedEnabled) {
@@ -489,6 +516,7 @@ private:
     unique_handle    m_dictMapping;
     scoped_unmap     m_dictView;
     BinaryDictReader m_dictReader;
+    ProfessionalDictionarySet m_professionalDictionaries;
     BinaryDictReader m_enDict;
     BinaryDictReader m_fullMixedDict;
     BinaryDictReader m_schemeMixedDict[kDoublePinyinSchemeCount];

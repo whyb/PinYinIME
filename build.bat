@@ -21,6 +21,13 @@ if not exist "opencc\CMakeLists.txt" (
     exit /b 1
 )
 
+if not exist "WhybPinyinDict\Game.tsv" (
+    echo [ERROR] WhybPinyinDict submodule is missing.
+    echo Run: git submodule update --init --recursive
+    pause
+    exit /b 1
+)
+
 echo [1/2] Configuring CMake...
 cmake -B build -G "Visual Studio 17 2022" -A x64
 if %ERRORLEVEL% NEQ 0 (
@@ -49,6 +56,10 @@ for %%F in (
     "build\package\PinyinIME\cn_dicts\emoji.txt"
     "build\package\PinyinIME\cn_dicts\others.txt"
     "build\package\PinyinIME\cn_dicts\Twemoji.Mozilla.ttf"
+    "build\Release\professional_dicts\Game.tsv"
+    "build\Release\professional_dicts\ComputerScience.tsv"
+    "build\package\PinyinIME\professional_dicts\Game.tsv"
+    "build\package\PinyinIME\professional_dicts\ComputerScience.tsv"
     "build\package\PinyinIME\TWEMOJI_LICENSE.md"
 ) do (
     if not exist %%F (

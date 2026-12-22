@@ -20,7 +20,8 @@ class SettingsWindow {
 public:
     static void show(HINSTANCE instance,
                      HWND parent,
-                     SettingsWindowCallbacks callbacks = {});
+                     SettingsWindowCallbacks callbacks = {},
+                     bool isolatedPreview = false);
     static bool activateExisting();
     static void refreshExisting();
 

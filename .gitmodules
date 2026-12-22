@@ -4,3 +4,6 @@
 [submodule "opencc"]
 	path = opencc
 	url = https://github.com/BYVoid/OpenCC.git
+[submodule "WhybPinyinDict"]
+	path = WhybPinyinDict
+	url = https://github.com/whyb/WhybPinyinDict.git

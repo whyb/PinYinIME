@@ -16,6 +16,7 @@
 #include "../shared/pinyin_settings.h"
 #include "../shared/theme_utils.h"
 #include "../shared/runtime_paths.h"
+#include "../shared/professional_dictionaries.h"
 
 using namespace installer;
 
@@ -165,6 +166,19 @@ private:
         };
         for (const wchar_t* name : required) {
             if (!FileExists(pinyin_paths::JoinPath(directory, name))) return false;
+        }
+        for (const ProfessionalDictionaryInfo& info : kProfessionalDictionaries) {
+            if (!FileExists(pinyin_paths::JoinPath(
+                    pinyin_paths::JoinPath(directory, L"professional_dicts"),
+                    info.sourceFileName))) {
+                return false;
+            }
+        }
+        if (!FileExists(pinyin_paths::JoinPath(
+                pinyin_paths::JoinPath(directory, L"professional_dicts"), L"README.md")) ||
+            !FileExists(pinyin_paths::JoinPath(
+                pinyin_paths::JoinPath(directory, L"professional_dicts"), L"LICENSE"))) {
+            return false;
         }
         return true;
     }

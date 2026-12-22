@@ -20,6 +20,10 @@ REQUIRED = {
     "cn_dicts/emoji.txt",
     "cn_dicts/others.txt",
     "cn_dicts/Twemoji.Mozilla.ttf",
+    "professional_dicts/README.md",
+    "professional_dicts/LICENSE",
+    "professional_dicts/Game.tsv",
+    "professional_dicts/ComputerScience.tsv",
     "TWEMOJI_LICENSE.md",
 }
 
@@ -33,6 +37,14 @@ def collect_files(stage: Path) -> list[tuple[str, Path]]:
     missing = sorted(name for name in REQUIRED if name.lower() not in names)
     if missing:
         raise SystemExit(f"payload is missing required files: {', '.join(missing)}")
+    professional_tsv = [
+        name for name, _ in files
+        if name.startswith("professional_dicts/") and name.lower().endswith(".tsv")
+    ]
+    if len(professional_tsv) != 49:
+        raise SystemExit(
+            f"payload must contain 49 professional dictionary TSVs (found {len(professional_tsv)})"
+        )
     return files
 
 

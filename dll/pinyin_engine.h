@@ -72,6 +72,7 @@ public:
     static constexpr int USER_WEIGHT_DECAY_DIVISOR = 4;
     PinyinSettings* m_pSettings = nullptr;
     std::uint32_t m_appliedPolicyBits = 0;
+    std::uint64_t m_appliedProfessionalDictionaryMask = 0;
     int m_appliedCandidateCount = 5;
     struct SyllableCacheStats {
         std::uint64_t hits = 0;
@@ -185,20 +186,32 @@ public:
             m_session.inputMode() != p->inputMode ||
             m_session.doublePinyinScheme() != p->doublePinyinScheme;
         const std::uint32_t policyBits = candidatePolicyBits(p);
+        const std::uint64_t professionalDictionaryMask = p
+            ? NormalizeProfessionalDictionaryMask(p->professionalDictionaryMask)
+            : 0;
         const int candidateCount = normalizedCandidateCount(p);
         const bool policyChanged = m_appliedPolicyBits != policyBits;
+        const bool professionalChanged =
+            m_appliedProfessionalDictionaryMask != professionalDictionaryMask;
         const bool candidateCountChanged = m_appliedCandidateCount != candidateCount;
         m_pSettings = p;
+        m_dict.setProfessionalDictionaryMask(professionalDictionaryMask);
         if (!m_pSettings) {
             m_appliedPolicyBits = 0;
+            m_appliedProfessionalDictionaryMask = 0;
             m_appliedCandidateCount = 5;
             return;
         }
         m_appliedPolicyBits = policyBits;
+        m_appliedProfessionalDictionaryMask = professionalDictionaryMask;
         m_appliedCandidateCount = candidateCount;
         m_session.setInputMode(m_pSettings->inputMode, m_pSettings->doublePinyinScheme);
         const bool recomputeCandidates =
-            modeChanged || policyChanged || candidateCountChanged;
+            modeChanged || policyChanged || professionalChanged ||
+            candidateCountChanged;
+        if (modeChanged || policyChanged || professionalChanged) {
+            clearSyllableCache();
+        }
         if (recomputeCandidates) {
             m_incrementalDecoder.reset();
             clearCandidateCache();
@@ -312,6 +325,9 @@ public:
     }
 
     void init() {
+        m_dict.setProfessionalDictionaryMask(m_pSettings
+            ? NormalizeProfessionalDictionaryMask(m_pSettings->professionalDictionaryMask)
+            : 0);
         m_dict.init();
         loadUserDict();
     }
@@ -591,7 +607,9 @@ public:
                std::to_string(m_userDictEpoch) + "|" +
                std::to_string(m_dict.dataEpoch()) + "|" +
                std::to_string(m_session.commitGeneration()) + "|" +
-               std::to_string(policy) + "|" + context.confirmed_text + "|" +
+               std::to_string(policy) + "|" +
+               std::to_string(m_appliedProfessionalDictionaryMask) + "|" +
+               context.confirmed_text + "|" +
                context.continuation_raw_key + "|" + contextHints;
     }
 
@@ -614,7 +632,9 @@ public:
                std::to_string(m_dict.mixedIndexVersion()) + "|" +
                std::to_string(MIXED_SEARCH_RULES_VERSION) + "|" +
                std::to_string(m_session.commitGeneration()) + "|" +
-               std::to_string(policy) + "|" + context.confirmed_text + "|" +
+               std::to_string(policy) + "|" +
+               std::to_string(m_appliedProfessionalDictionaryMask) + "|" +
+               context.confirmed_text + "|" +
                context.continuation_raw_key + "|" + contextHints;
     }
 

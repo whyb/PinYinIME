@@ -31,6 +31,7 @@
 #include "../shared/runtime_paths.h"
 #include "../shared/dictionary_build.h"
 #include "../shared/dictionary_manifest.h"
+#include "../shared/professional_dictionary_store.h"
 #include "../shared/double_pinyin.h"
 #include "mixed_service.h"
 #include "mixed_ipc.h"
@@ -157,10 +158,13 @@ bool CompileAndPublishDictionaries(const std::wstring& installDir,
     const std::wstring compiler = pinyin_paths::JoinPath(installDir, L"dict_compiler.exe");
     const std::wstring cnDicts = pinyin_paths::JoinPath(installDir, L"cn_dicts");
     const std::wstring enDicts = pinyin_paths::JoinPath(installDir, L"en_dicts");
+    const std::wstring professionalDicts =
+        pinyin_paths::JoinPath(installDir, L"professional_dicts");
     if (GetFileAttributesW(compiler.c_str()) == INVALID_FILE_ATTRIBUTES ||
         GetFileAttributesW(cnDicts.c_str()) == INVALID_FILE_ATTRIBUTES ||
-        GetFileAttributesW(enDicts.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        pinyin_dict::SetError(error, L"dict_compiler.exe、cn_dicts 或 en_dicts 缺失");
+        GetFileAttributesW(enDicts.c_str()) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(professionalDicts.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        pinyin_dict::SetError(error, L"dict_compiler.exe、cn_dicts、en_dicts 或 professional_dicts 缺失");
         return false;
     }
 
@@ -206,6 +210,20 @@ bool CompileAndPublishDictionaries(const std::wstring& installDir,
         if (!RunDictionaryCompilerCommand(command, installDir, 10 * 60 * 1000, "optional")) {
             return fail(L"可选词典编译失败");
         }
+    }
+
+    const std::wstring stagedProfessional = pinyin_paths::JoinPath(
+        staging, L"professional");
+    if (!pinyin_paths::EnsureDirectoryW(stagedProfessional)) {
+        return fail(L"无法创建专业词库临时目录");
+    }
+    const std::wstring professionalCommand = quote(compiler) + L" " +
+        quote(professionalDicts) + L" " + quote(stagedProfessional) +
+        L" --schema professional";
+    LOG("Running professional dictionary compiler: %ls", professionalCommand.c_str());
+    if (!RunDictionaryCompilerCommand(professionalCommand, installDir,
+                                      10 * 60 * 1000, "professional")) {
+        return fail(L"专业词库编译失败");
     }
 
     const std::wstring stamp = PinyinDictionaryVersionStamp(PINYINIME_VERSION);
@@ -530,6 +548,7 @@ public:
         m_running.store(false);
         if (m_hEvtQuery.valid()) SetEvent(m_hEvtQuery.get());
         m_mixed.reset();
+        m_professionalDictionaries.reset();
         m_dictView.reset();
         m_dictMapping.reset();
         for (auto& mixedView : m_schemeMixedView) mixedView.reset();
@@ -797,6 +816,8 @@ private:
             return;
         }
 
+        const uint64_t professionalDictionaryMask =
+            ipcRequestProfessionalMask(*hdr);
         const uint32_t rawMode = hdr->reserved[0];
         if (rawMode > static_cast<uint32_t>(IPC_QUERY_MODE_MIXED)) {
             pinyin_mixed::FillIpcReplyCapability(
@@ -883,25 +904,30 @@ private:
         } else if (queryMode == IPC_QUERY_MODE_EXACT) {
             // Exact key lookup only. Lattice decoding must not treat prefix
             // completions as words that consume the current syllable span.
+            std::unordered_map<std::string, int> exactMap;
             uint32_t exactCount = 0;
             const DictFileEntry* exact = m_dictReader.find(query, exactCount);
-            if (exact && exactCount > 0) {
-                std::unordered_map<std::string, int> exactMap;
+            if (exact) {
                 for (uint32_t i = 0; i < exactCount; ++i) {
                     const char* word = m_dictReader.getWord(exact[i].word_offset);
                     if (!word || word[0] == '\0') continue;
                     auto& frequency = exactMap[std::string(word)];
                     frequency = (std::max)(frequency, exact[i].frequency);
                 }
-                sorted.assign(exactMap.begin(), exactMap.end());
-                std::sort(sorted.begin(), sorted.end(),
-                    [](const auto& left, const auto& right) {
-                        if (left.second != right.second) {
-                            return left.second > right.second;
-                        }
-                        return left.first < right.first;
-                    });
             }
+            for (const auto& item : m_professionalDictionaries.queryExact(
+                     query, professionalDictionaryMask, IPC_MAX_CANDIDATES)) {
+                int& frequency = exactMap[item.first];
+                frequency = (std::max)(frequency, item.second);
+            }
+            sorted.assign(exactMap.begin(), exactMap.end());
+            std::sort(sorted.begin(), sorted.end(),
+                [](const auto& left, const auto& right) {
+                    if (left.second != right.second) {
+                        return left.second > right.second;
+                    }
+                    return left.first < right.first;
+                });
         } else {
             // Combined exact + prefix lookup (shared logic in BinaryDictReader::query)
             std::unordered_map<std::string, int> exactMap;
@@ -966,6 +992,49 @@ private:
                     SortPrefixCompletions(ordinaryPrefix);
                     if (ordinaryPrefix.size() > kReplyCandidateLimit) {
                         ordinaryPrefix.resize(kReplyCandidateLimit);
+                    }
+                }
+            }
+
+            if (professionalDictionaryMask != 0) {
+                auto professional = m_professionalDictionaries.queryLookup(
+                    query, professionalDictionaryMask, 16, kReplyCandidateLimit);
+                if (!professional.exact.empty()) {
+                    for (const auto& item : professional.exact) {
+                        int& frequency = exactMap[item.first];
+                        frequency = (std::max)(frequency, item.second);
+                    }
+                    ordinaryExact.assign(exactMap.begin(), exactMap.end());
+                    std::sort(ordinaryExact.begin(), ordinaryExact.end(),
+                        [](const auto& a, const auto& b) {
+                            if (a.second != b.second) return a.second > b.second;
+                            return a.first < b.first;
+                        });
+                    exactWords.clear();
+                    for (const auto& item : ordinaryExact) exactWords.insert(item.first);
+                    ordinaryPrefix.erase(
+                        std::remove_if(ordinaryPrefix.begin(), ordinaryPrefix.end(),
+                            [&](const auto& item) {
+                                return exactWords.count(item.first) != 0;
+                            }),
+                        ordinaryPrefix.end());
+                }
+                if (!professional.prefix.empty()) {
+                    std::unordered_set<std::string> seen;
+                    for (const auto& item : ordinaryExact) seen.insert(item.first);
+                    for (const auto& item : ordinaryPrefix) seen.insert(item.first);
+                    bool addedProfessional = false;
+                    for (const auto& item : professional.prefix) {
+                        if (seen.insert(item.first).second) {
+                            ordinaryPrefix.push_back(item);
+                            addedProfessional = true;
+                        }
+                    }
+                    if (addedProfessional) {
+                        SortPrefixCompletions(ordinaryPrefix);
+                        if (ordinaryPrefix.size() > kReplyCandidateLimit) {
+                            ordinaryPrefix.resize(kReplyCandidateLimit);
+                        }
                     }
                 }
             }
@@ -1052,6 +1121,10 @@ private:
 
     void loadOptionalDictionarys() {
         if (m_dataDir.empty()) return;
+        const std::size_t professionalLoaded =
+            m_professionalDictionaries.loadDirectory(m_dataDir);
+        LOG("Professional dictionaries loaded: %zu/%zu", professionalLoaded,
+            kProfessionalDictionaryCount);
         attachDictionary(pinyin_paths::JoinPath(m_dataDir, L"en_dict.bin"),
                          m_enMapping, m_enView, m_enDict, "en_dict.bin");
         attachDictionary(pinyin_paths::JoinPath(m_dataDir, L"cn_en.bin"),
@@ -1121,6 +1194,7 @@ private:
     unique_handle    m_dictMapping;
     scoped_unmap     m_dictView;
     BinaryDictReader m_dictReader;
+    ProfessionalDictionarySet m_professionalDictionaries;
     BinaryDictReader m_enDict;
     BinaryDictReader m_fullMixedDict;
     BinaryDictReader m_schemeMixedDict[kDoublePinyinSchemeCount];

@@ -24,6 +24,7 @@
 #include "hot_dict.h"
 #include "mixed_index.h"
 #include "runtime_paths.h"
+#include "professional_dictionaries.h"
 
 namespace pinyin_dict {
 
@@ -31,9 +32,9 @@ inline constexpr wchar_t kVersionFileName[] = L".dict-version";
 inline constexpr wchar_t kManifestFileName[] = L".dict-manifest";
 inline constexpr wchar_t kGenerationsDirectoryName[] = L"dicts";
 inline constexpr char kManifestSignature[] = "PinyinIME-dict-manifest";
-inline constexpr uint32_t kManifestFormat = 3;
+inline constexpr uint32_t kManifestFormat = 4;
 
-inline constexpr const wchar_t* kGeneratedFiles[] = {
+inline constexpr const wchar_t* kCoreGeneratedFiles[] = {
     L"dict.bin",
     L"dict_hotwords.bin",
     L"dict_mixed.bin",
@@ -47,8 +48,18 @@ inline constexpr const wchar_t* kGeneratedFiles[] = {
     L"cn_en_jiajia.bin",
     L"cn_en_ziguang.bin"
 };
+inline constexpr size_t kCoreGeneratedFileCount =
+    sizeof(kCoreGeneratedFiles) / sizeof(kCoreGeneratedFiles[0]);
 inline constexpr size_t kGeneratedFileCount =
-    sizeof(kGeneratedFiles) / sizeof(kGeneratedFiles[0]);
+    kCoreGeneratedFileCount + kProfessionalDictionaryCount;
+
+inline std::wstring GeneratedFileName(size_t index) {
+    if (index < kCoreGeneratedFileCount) return kCoreGeneratedFiles[index];
+    const size_t professionalIndex = index - kCoreGeneratedFileCount;
+    if (professionalIndex >= kProfessionalDictionaryCount) return {};
+    return std::wstring(L"professional/") +
+           kProfessionalDictionaries[professionalIndex].compiledFileName;
+}
 
 inline void SetError(std::wstring* error, const std::wstring& message) {
     if (error) *error = message;
@@ -436,7 +447,7 @@ inline bool ValidateStagedDictionary(const std::wstring& path,
 inline bool ValidateStagedDictionarySet(const std::wstring& stagingDir,
                                         std::wstring* error = nullptr) {
     for (size_t i = 0; i < kGeneratedFileCount; ++i) {
-        const std::wstring name = kGeneratedFiles[i];
+        const std::wstring name = GeneratedFileName(i);
         const std::wstring path = pinyin_paths::JoinPath(stagingDir, name);
         if (!ValidateStagedDictionary(path, name, error)) return false;
     }
@@ -462,7 +473,7 @@ inline bool BuildManifestText(const std::wstring& directory,
     output += "stamp=" + pinyin_paths::Utf8FromWide(stamp) + "\n";
     output += "generation=" + generationUtf8 + "\n";
     for (size_t i = 0; i < kGeneratedFileCount; ++i) {
-        const std::wstring name = kGeneratedFiles[i];
+        const std::wstring name = GeneratedFileName(i);
         const std::wstring path = pinyin_paths::JoinPath(directory, name);
         uint64_t size = 0;
         std::string hash;
@@ -566,7 +577,7 @@ inline bool ParseManifest(const std::string& text,
         }
         size_t index = kGeneratedFileCount;
         for (size_t i = 0; i < kGeneratedFileCount; ++i) {
-            if (name == pinyin_paths::Utf8FromWide(kGeneratedFiles[i])) {
+            if (name == pinyin_paths::Utf8FromWide(GeneratedFileName(i))) {
                 index = i;
                 break;
             }
@@ -615,7 +626,7 @@ inline bool VerifyManifest(const std::wstring& dataDir,
     }
     const std::wstring generationDir = GenerationPath(dataDir, generation);
     for (size_t i = 0; i < kGeneratedFileCount; ++i) {
-        const std::wstring name = kGeneratedFiles[i];
+        const std::wstring name = GeneratedFileName(i);
         const std::wstring path = pinyin_paths::JoinPath(generationDir, name);
         uint64_t actualSize = 0;
         std::string actualHash;
@@ -654,7 +665,7 @@ inline bool VerifyManifestCore(const std::wstring& dataDir,
     const std::wstring generationDir = GenerationPath(dataDir, generation);
     bool mixedOk = true;
     for (size_t i = 0; i < kGeneratedFileCount; ++i) {
-        const std::wstring name = kGeneratedFiles[i];
+        const std::wstring name = GeneratedFileName(i);
         const std::wstring path = pinyin_paths::JoinPath(generationDir, name);
         uint64_t actualSize = 0;
         std::string actualHash;

@@ -23,6 +23,7 @@
 #include "../shared/theme_utils.h"
 #include "../shared/utf_utils.h"
 #include "../shared/runtime_paths.h"
+#include "../shared/professional_dictionaries.h"
 #include "pinyin_version.h"
 #include "resource.h"
 #include "registration.h"
@@ -39,6 +40,18 @@ using namespace Gdiplus;
 
 constexpr wchar_t kSettingsClass[] = L"PinyinIMESettingsRedesign";
 constexpr wchar_t kSettingsTitle[] = L"极简拼音输入法";
+
+constexpr int kBaseWindowWidth = 720;
+constexpr int kBaseWindowHeight = 520;
+constexpr int kContentViewportLeft = 188;
+constexpr int kContentViewportTop = 108;
+constexpr int kContentViewportRight = 704;
+constexpr int kContentViewportBottom = 472;
+constexpr int kProfessionalCardTop = 436;
+constexpr int kProfessionalRowsStart = 492;
+constexpr int kProfessionalRowHeight = 29;
+constexpr int kProfessionalControlHeight = 27;
+constexpr int kProfessionalColumns = 2;
 
 enum UiId : int {
     NavGeneral = 100,
@@ -95,8 +108,9 @@ enum UiId : int {
 
     AboutAuthorControl = 600,
     AboutProjectControl,
+    RestoreDefaultsControl,
 
-    RestoreDefaultsControl
+    ProfessionalDictionaryControlBase = 800
 };
 
 enum class UiKind {
@@ -106,7 +120,8 @@ enum class UiKind {
     Switch,
     Button,
     ColorButton,
-    Link
+    Link,
+    CheckBox
 };
 
 struct UiControl {
@@ -132,6 +147,57 @@ RECT MakeRect(int left, int top, int right, int bottom, UINT dpi) {
 
 bool PointInRect(const RECT& rect, POINT pt) {
     return pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom;
+}
+
+int ProfessionalDictionaryIndexFromId(int id) {
+    const int index = id - static_cast<int>(ProfessionalDictionaryControlBase);
+    return index >= 0 && index < static_cast<int>(kProfessionalDictionaryCount)
+        ? index : -1;
+}
+
+int ProfessionalDictionaryRows() {
+    return static_cast<int>((kProfessionalDictionaryCount + kProfessionalColumns - 1) /
+                            kProfessionalColumns);
+}
+
+int ProfessionalCardBottomLogical() {
+    return kProfessionalRowsStart + ProfessionalDictionaryRows() * kProfessionalRowHeight + 10;
+}
+
+int FuzzyContentHeightLogical() {
+    return ProfessionalCardBottomLogical() + 14;
+}
+
+struct WindowMetrics {
+    UINT actualDpi = 96;
+    UINT uiDpi = 96;
+    int width = kBaseWindowWidth;
+    int height = kBaseWindowHeight;
+    int x = 0;
+    int y = 0;
+};
+
+WindowMetrics ComputeWindowMetrics(const RECT& work, UINT actualDpi) {
+    WindowMetrics metrics;
+    metrics.actualDpi = actualDpi ? actualDpi : 96;
+    const int margin = 8;
+    const int workWidth = (std::max)(1, static_cast<int>(work.right - work.left) - margin * 2);
+    const int workHeight = (std::max)(1, static_cast<int>(work.bottom - work.top) - margin * 2);
+    const UINT fitWidthDpi = static_cast<UINT>(
+        (std::max)(1, workWidth) * 96 / kBaseWindowWidth);
+    const UINT fitHeightDpi = static_cast<UINT>(
+        (std::max)(1, workHeight) * 96 / kBaseWindowHeight);
+    const UINT fitDpi = (std::min)(fitWidthDpi, fitHeightDpi);
+    metrics.uiDpi = (std::max)(24u, (std::min)(metrics.actualDpi, fitDpi));
+    metrics.width = (std::max)(1, static_cast<int>(
+        static_cast<long long>(kBaseWindowWidth) * metrics.uiDpi / 96));
+    metrics.height = (std::max)(1, static_cast<int>(
+        static_cast<long long>(kBaseWindowHeight) * metrics.uiDpi / 96));
+    metrics.width = (std::min)(metrics.width, (std::max)(1, static_cast<int>(work.right - work.left)));
+    metrics.height = (std::min)(metrics.height, (std::max)(1, static_cast<int>(work.bottom - work.top)));
+    metrics.x = work.left + (static_cast<int>(work.right - work.left) - metrics.width) / 2;
+    metrics.y = work.top + (static_cast<int>(work.bottom - work.top) - metrics.height) / 2;
+    return metrics;
 }
 
 void AddRoundRect(GraphicsPath& path, const RECT& rect, int radius) {
@@ -243,6 +309,7 @@ struct SettingsWindow::Impl {
     ImeSettings settings;
     ImeSettings original;
     ThemePalette theme;
+    UINT actualDpi = 96;
     UINT dpi = 96;
 
     HFONT fontBody = nullptr;
@@ -271,6 +338,10 @@ struct SettingsWindow::Impl {
     int pressedId = 0;
     int focusId = NavGeneral;
     int openDropdownId = 0;
+    int pageScrollY = 0;
+    int pageScrollMax = 0;
+    bool scrollbarDragging = false;
+    int scrollbarDragOffset = 0;
     int dropdownOffset = 0;
     int dropdownCursor = 0;
     int pressedDropdownIndex = -1;
@@ -281,6 +352,9 @@ struct SettingsWindow::Impl {
     bool dirty = false;
 
     RECT closeRect{};
+    RECT contentViewport{};
+    RECT scrollbarTrack{};
+    RECT scrollbarThumb{};
     RECT popupRect{};
     RECT previewBoardRect{};
     CandidateRenderLayout previewLayout{};
@@ -441,6 +515,76 @@ struct SettingsWindow::Impl {
         controls.push_back(UiControl{id, kind, rect, ownerPanel, disabled});
     }
 
+    bool ContentSupportsScroll() const { return panel == FuzzyPanel; }
+
+    RECT ContentRect(int left, int top, int right, int bottom) const {
+        return MakeRect(left, top - pageScrollY, right, bottom - pageScrollY, dpi);
+    }
+
+    void UpdateScrollMetrics() {
+        contentViewport = MakeRect(kContentViewportLeft, kContentViewportTop,
+                                   kContentViewportRight, kContentViewportBottom, dpi);
+        scrollbarTrack = MakeRect(697, 112, 703, 468, dpi);
+        const int viewportHeight = kContentViewportBottom - kContentViewportTop;
+        const int contentHeight = ContentSupportsScroll() ? FuzzyContentHeightLogical() : 0;
+        pageScrollMax = ContentSupportsScroll()
+            ? (std::max)(0, contentHeight - kContentViewportBottom) : 0;
+        pageScrollY = std::clamp(pageScrollY, 0, pageScrollMax);
+        scrollbarThumb = {};
+        if (pageScrollMax > 0) {
+            const int trackHeight = scrollbarTrack.bottom - scrollbarTrack.top;
+            const int totalHeight = (std::max)(1, contentHeight - kContentViewportTop);
+            const int thumbHeight = (std::min)(trackHeight,
+                (std::max)(S(24, dpi), MulDiv(trackHeight, S(viewportHeight, dpi),
+                                              S(totalHeight, dpi))));
+            const int travel = (std::max)(0, trackHeight - thumbHeight);
+            const int thumbTop = scrollbarTrack.top +
+                MulDiv(travel, pageScrollY, pageScrollMax);
+            scrollbarThumb = RECT{scrollbarTrack.left, thumbTop,
+                                  scrollbarTrack.right, thumbTop + thumbHeight};
+        }
+    }
+
+    void SetPageScroll(int logicalOffset) {
+        const int next = std::clamp(logicalOffset, 0, pageScrollMax);
+        if (next == pageScrollY) return;
+        pageScrollY = next;
+        BuildLayout();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void EnsureFocusVisible() {
+        if (!ContentSupportsScroll()) return;
+        const UiControl* control = FindControl(static_cast<UiId>(focusId));
+        if (!control) return;
+        if (control->rect.top < contentViewport.top) {
+            const int pixels = contentViewport.top - control->rect.top;
+            const int logical = (pixels * 96 + static_cast<int>(dpi) - 1) / static_cast<int>(dpi);
+            SetPageScroll(pageScrollY - logical);
+        } else if (control->rect.bottom > contentViewport.bottom) {
+            const int pixels = control->rect.bottom - contentViewport.bottom;
+            const int logical = (pixels * 96 + static_cast<int>(dpi) - 1) / static_cast<int>(dpi);
+            SetPageScroll(pageScrollY + logical);
+        }
+    }
+
+    void RefitWindow(UINT actualDpiHint = 0) {
+        if (!hwnd) return;
+        const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO monitorInfo{sizeof(monitorInfo)};
+        if (!GetMonitorInfoW(monitor, &monitorInfo)) return;
+        const UINT actual = actualDpiHint ? actualDpiHint
+                                          : DpiHelper::GetDpiForWindowCompat(hwnd);
+        const WindowMetrics metrics = ComputeWindowMetrics(monitorInfo.rcWork, actual);
+        actualDpi = metrics.actualDpi;
+        dpi = metrics.uiDpi;
+        SetWindowPos(hwnd, nullptr, metrics.x, metrics.y, metrics.width, metrics.height,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        RecreateResources();
+        BuildLayout();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
     static UiId NavForPanel(int page) {
         switch (page) {
         case GeneralPanel: return NavGeneral;
@@ -453,8 +597,9 @@ struct SettingsWindow::Impl {
 
     void BuildLayout() {
         controls.clear();
-        const int width = S(720, dpi);
-        const int height = S(520, dpi);
+        const int width = S(kBaseWindowWidth, dpi);
+        const int height = S(kBaseWindowHeight, dpi);
+        UpdateScrollMetrics();
         closeRect = MakeRect(680, 10, 708, 38, dpi);
 
         const int navYs[] = {80, 124, 168, 212, 256};
@@ -503,33 +648,46 @@ struct SettingsWindow::Impl {
                        MakeRect(508, 418, 674, 446, dpi), panel);
         } else if (panel == FuzzyPanel) {
             AddControl(FuzzySelectAllControl, UiKind::Button,
-                       MakeRect(520, 114, 580, 142, dpi), panel);
+                       ContentRect(520, 114, 580, 142), panel);
             AddControl(FuzzyClearAllControl, UiKind::Button,
-                       MakeRect(588, 114, 648, 142, dpi), panel);
+                       ContentRect(588, 114, 648, 142), panel);
             AddControl(FuzzyZControl, UiKind::Switch,
-                       MakeRect(224, 142, 368, 170, dpi), panel);
+                       ContentRect(224, 142, 368, 170), panel);
             AddControl(FuzzyCControl, UiKind::Switch,
-                       MakeRect(386, 142, 530, 170, dpi), panel);
+                       ContentRect(386, 142, 530, 170), panel);
             AddControl(FuzzySControl, UiKind::Switch,
-                       MakeRect(224, 172, 368, 200, dpi), panel);
+                       ContentRect(224, 172, 368, 200), panel);
             AddControl(FuzzyNControl, UiKind::Switch,
-                       MakeRect(386, 172, 530, 200, dpi), panel);
+                       ContentRect(386, 172, 530, 200), panel);
             AddControl(FuzzyRControl, UiKind::Switch,
-                       MakeRect(224, 202, 368, 230, dpi), panel);
+                       ContentRect(224, 202, 368, 230), panel);
             AddControl(FuzzyAnAngControl, UiKind::Switch,
-                       MakeRect(386, 202, 530, 230, dpi), panel);
+                       ContentRect(386, 202, 530, 230), panel);
             AddControl(FuzzyEnControl, UiKind::Switch,
-                       MakeRect(224, 232, 368, 260, dpi), panel);
+                       ContentRect(224, 232, 368, 260), panel);
             AddControl(FuzzyInControl, UiKind::Switch,
-                       MakeRect(386, 232, 530, 260, dpi), panel);
+                       ContentRect(386, 232, 530, 260), panel);
             AddControl(FuzzyFControl, UiKind::Switch,
-                       MakeRect(224, 260, 368, 288, dpi), panel);
+                       ContentRect(224, 260, 368, 288), panel);
             AddControl(FuzzyHuangWangControl, UiKind::Switch,
-                       MakeRect(386, 260, 530, 288, dpi), panel);
+                       ContentRect(386, 260, 530, 288), panel);
             AddControl(ManageDictionaryControl, UiKind::Button,
-                       MakeRect(224, 356, 336, 386, dpi), panel);
+                       ContentRect(224, 356, 336, 386), panel);
             AddControl(MixedChineseEnglishControl, UiKind::Switch,
-                       MakeRect(366, 356, 650, 386, dpi), panel);
+                       ContentRect(366, 356, 650, 386), panel);
+            for (std::size_t i = 0; i < kProfessionalDictionaryCount; ++i) {
+                const int column = static_cast<int>(i) % kProfessionalColumns;
+                const int row = static_cast<int>(i) / kProfessionalColumns;
+                const int top = kProfessionalRowsStart + row * kProfessionalRowHeight;
+                const int left = column == 0 ? 224 : 464;
+                const int right = column == 0 ? 448 : 678;
+                AddControl(static_cast<UiId>(
+                               static_cast<int>(ProfessionalDictionaryControlBase) +
+                               static_cast<int>(i)),
+                           UiKind::CheckBox,
+                           ContentRect(left, top, right, top + kProfessionalControlHeight),
+                           panel);
+            }
         } else if (panel == ShortcutsPanel) {
             AddControl(ChineseEnglishCtrlSpaceControl, UiKind::Switch,
                        MakeRect(336, 134, 474, 162, dpi), panel, true);
@@ -567,7 +725,9 @@ struct SettingsWindow::Impl {
         const bool focusExists = std::any_of(controls.begin(), controls.end(),
             [this](const UiControl& control) { return control.id == focusId; });
         if (!focusExists) focusId = static_cast<int>(NavForPanel(panel));
-        HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1,
+        RECT client{0, 0, width, height};
+        if (hwnd) GetClientRect(hwnd, &client);
+        HRGN region = CreateRoundRectRgn(0, 0, client.right + 1, client.bottom + 1,
                                          S(14, dpi) * 2, S(14, dpi) * 2);
         if (region && !SetWindowRgn(hwnd, region, TRUE)) DeleteObject(region);
     }
@@ -721,6 +881,11 @@ struct SettingsWindow::Impl {
     }
 
     bool IsSwitchOn(UiId id) const {
+        const int professionalIndex = ProfessionalDictionaryIndexFromId(static_cast<int>(id));
+        if (professionalIndex >= 0) {
+            return IsProfessionalDictionaryEnabled(
+                settings.professionalDictionaryMask, static_cast<std::size_t>(professionalIndex));
+        }
         switch (id) {
         case ChineseEnglishCtrlSpaceControl: return true;
         case ChineseEnglishShiftControl: return settings.chineseEnglishShiftHotkey;
@@ -756,6 +921,15 @@ struct SettingsWindow::Impl {
     }
 
     void SetSwitch(UiId id, bool value) {
+        const int professionalIndex = ProfessionalDictionaryIndexFromId(static_cast<int>(id));
+        if (professionalIndex >= 0) {
+            const std::uint64_t bit = std::uint64_t{1} << professionalIndex;
+            if (value) settings.professionalDictionaryMask |= bit;
+            else settings.professionalDictionaryMask &= ~bit;
+            settings.professionalDictionaryMask =
+                NormalizeProfessionalDictionaryMask(settings.professionalDictionaryMask);
+            return;
+        }
         switch (id) {
         case ChineseEnglishCtrlSpaceControl: break;
         case ChineseEnglishShiftControl: settings.chineseEnglishShiftHotkey = value; break;
@@ -796,6 +970,10 @@ struct SettingsWindow::Impl {
     }
 
     std::wstring SwitchLabel(UiId id) const {
+        const int professionalIndex = ProfessionalDictionaryIndexFromId(static_cast<int>(id));
+        if (professionalIndex >= 0) {
+            return kProfessionalDictionaries[professionalIndex].displayName;
+        }
         switch (id) {
         case ChineseEnglishCtrlSpaceControl: return L"Ctrl + 空格键";
         case ChineseEnglishShiftControl: return L"Shift";
@@ -903,6 +1081,49 @@ struct SettingsWindow::Impl {
         if (focused) {
             RECT focus{control.rect.left, control.rect.top + S(3, dpi),
                        track.right + S(3, dpi), control.rect.bottom - S(3, dpi)};
+            DrawFocusRect(hdc, &focus);
+        }
+    }
+
+    void DrawCheckBox(HDC hdc, const UiControl& control) {
+        const bool checked = IsSwitchOn(control.id);
+        const bool hovered = hoverId == control.id;
+        const bool focused = focusId == control.id;
+        const int boxSize = S(17, dpi);
+        const int top = control.rect.top + ((control.rect.bottom - control.rect.top) - boxSize) / 2;
+        RECT box{control.rect.left, top, control.rect.left + boxSize, top + boxSize};
+        {
+            Graphics graphics(hdc);
+            graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+            const COLORREF fill = checked
+                ? (hovered ? theme.accentHover : theme.accent)
+                : (hovered ? theme.controlHover : theme.control);
+            const COLORREF outline = checked
+                ? (hovered ? theme.accentHover : theme.accent)
+                : (hovered ? theme.accent : theme.borderStrong);
+            FillRoundRect(graphics, box, S(4, dpi), fill);
+            StrokeRoundRect(graphics, box, S(4, dpi), outline, S(1, dpi));
+            if (checked) {
+                Pen check(ToColor(theme.onAccent), static_cast<REAL>(S(2, dpi)));
+                graphics.DrawLine(&check, box.left + S(4, dpi),
+                                  (box.top + box.bottom) / 2,
+                                  box.left + S(7, dpi),
+                                  box.bottom - S(4, dpi));
+                graphics.DrawLine(&check, box.left + S(7, dpi),
+                                  box.bottom - S(4, dpi),
+                                  box.right - S(3, dpi),
+                                  box.top + S(4, dpi));
+            }
+        }
+        RECT labelRect{box.right + S(8, dpi), control.rect.top,
+                       control.rect.right, control.rect.bottom};
+        DrawTextLine(hdc, SwitchLabel(control.id), labelRect,
+                     hovered ? fontBold : fontBody,
+                     control.disabled ? theme.muted : theme.text,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (focused) {
+            RECT focus = control.rect;
+            InflateRect(&focus, -S(2, dpi), -S(2, dpi));
             DrawFocusRect(hdc, &focus);
         }
     }
@@ -1058,6 +1279,7 @@ struct SettingsWindow::Impl {
         case UiKind::Button: DrawButton(hdc, control); break;
         case UiKind::ColorButton: DrawColorButton(hdc, control); break;
         case UiKind::Link: DrawLink(hdc, control); break;
+        case UiKind::CheckBox: DrawCheckBox(hdc, control); break;
         case UiKind::Nav: break;
         }
     }
@@ -1170,18 +1392,36 @@ struct SettingsWindow::Impl {
     }
 
     void DrawFuzzyPanel(HDC hdc) {
-        DrawSectionHeader(hdc, L"词库", L"管理模糊音、用户词典与中英文混合输入");
-        DrawCard(hdc, MakeRect(208, 108, 684, 288, dpi));
-        DrawTextLine(hdc, L"模糊音", MakeRect(224, 114, 360, 138, dpi),
+        DrawSectionHeader(hdc, L"词库", L"管理模糊音、用户词典、中英文混合与专业词库");
+        const int y = pageScrollY;
+        const int saved = SaveDC(hdc);
+        IntersectClipRect(hdc, contentViewport.left, contentViewport.top,
+                          contentViewport.right, contentViewport.bottom);
+
+        DrawCard(hdc, MakeRect(208, 108 - y, 684, 288 - y, dpi));
+        DrawTextLine(hdc, L"模糊音", MakeRect(224, 114 - y, 360, 138 - y, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextLine(hdc, L"快捷操作", MakeRect(410, 114, 500, 138, dpi),
+        DrawTextLine(hdc, L"快捷操作", MakeRect(410, 114 - y, 500, 138 - y, dpi),
                      fontSmall, theme.muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        DrawCard(hdc, MakeRect(208, 300, 684, 424, dpi));
-        DrawTextLine(hdc, L"词库与输入", MakeRect(224, 308, 420, 332, dpi),
+
+        DrawCard(hdc, MakeRect(208, 300 - y, 684, 424 - y, dpi));
+        DrawTextLine(hdc, L"词库与输入", MakeRect(224, 308 - y, 420, 332 - y, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"用户词典使用制表符分隔：拼音、词语、频率",
-                     MakeRect(224, 388, 650, 410, dpi), fontTiny, theme.muted,
+                     MakeRect(224, 388 - y, 650, 410 - y, dpi), fontTiny, theme.muted,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        const int professionalTop = kProfessionalCardTop - y;
+        const int professionalBottom = ProfessionalCardBottomLogical() - y;
+        DrawCard(hdc, MakeRect(208, professionalTop, 684, professionalBottom, dpi));
+        DrawTextLine(hdc, L"专业词库",
+                     MakeRect(224, professionalTop + 6, 360, professionalTop + 30, dpi),
+                     fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextLine(hdc, L"勾选后立即生效；安装时已预编译到 ProgramData",
+                     MakeRect(224, professionalTop + 26, 650, professionalTop + 46, dpi),
+                     fontTiny, theme.muted,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RestoreDC(hdc, saved);
     }
 
     void DrawShortcutsPanel(HDC hdc) {
@@ -1316,8 +1556,21 @@ struct SettingsWindow::Impl {
         graphics.DrawLine(&pen, cx + r, cy - r, cx - r, cy + r);
     }
 
+    void DrawScrollbar(HDC hdc) {
+        if (pageScrollMax <= 0) return;
+        Graphics graphics(hdc);
+        graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+        const bool hovered = PointInRect(scrollbarTrack, mousePt);
+        const COLORREF thumbColor = scrollbarDragging
+            ? theme.accent
+            : (hovered ? theme.borderStrong : MixColor(theme.borderStrong, theme.accent, 28));
+        FillRoundRect(graphics, scrollbarTrack, S(3, dpi), theme.border);
+        FillRoundRect(graphics, scrollbarThumb, S(3, dpi), thumbColor);
+    }
+
     void DrawWindow(HDC hdc) {
-        RECT client{0, 0, S(720, dpi), S(520, dpi)};
+        RECT client{0, 0, S(kBaseWindowWidth, dpi), S(kBaseWindowHeight, dpi)};
+        if (hwnd) GetClientRect(hwnd, &client);
         HBRUSH background = CreateSolidBrush(theme.window);
         FillRect(hdc, &client, background);
         DeleteObject(background);
@@ -1346,8 +1599,19 @@ struct SettingsWindow::Impl {
         else if (panel == ShortcutsPanel) DrawShortcutsPanel(hdc);
         else DrawAboutPanel(hdc);
 
-        for (const auto& control : controls) {
-            if (control.kind != UiKind::Nav) DrawControl(hdc, control);
+        if (panel == FuzzyPanel) {
+            const int saved = SaveDC(hdc);
+            IntersectClipRect(hdc, contentViewport.left, contentViewport.top,
+                              contentViewport.right, contentViewport.bottom);
+            for (const auto& control : controls) {
+                if (control.kind != UiKind::Nav) DrawControl(hdc, control);
+            }
+            RestoreDC(hdc, saved);
+            DrawScrollbar(hdc);
+        } else {
+            for (const auto& control : controls) {
+                if (control.kind != UiKind::Nav) DrawControl(hdc, control);
+            }
         }
         DrawStatusBar(hdc);
         DrawDropdown(hdc);
@@ -1439,7 +1703,11 @@ struct SettingsWindow::Impl {
 
     UiControl* HitTestControl(POINT pt) {
         for (auto it = controls.rbegin(); it != controls.rend(); ++it) {
-            if (!it->disabled && PointInRect(it->rect, pt)) return &*it;
+            if (it->disabled || !PointInRect(it->rect, pt)) continue;
+            if (it->panel == panel && !PointInRect(contentViewport, pt)) {
+                return nullptr;
+            }
+            return &*it;
         }
         return nullptr;
     }
@@ -1587,7 +1855,7 @@ struct SettingsWindow::Impl {
             ApplyComboIndex(id, next);
             return;
         }
-        if (control->kind == UiKind::Switch) {
+        if (control->kind == UiKind::Switch || control->kind == UiKind::CheckBox) {
             if (delta > 0 && !IsSwitchOn(id)) {
                 SetSwitch(id, true);
                 OnSettingChanged();
@@ -1628,6 +1896,12 @@ struct SettingsWindow::Impl {
     }
 
     void ActivateControl(UiId id) {
+        const int professionalIndex = ProfessionalDictionaryIndexFromId(static_cast<int>(id));
+        if (professionalIndex >= 0) {
+            SetSwitch(id, !IsSwitchOn(id));
+            OnSettingChanged();
+            return;
+        }
         switch (id) {
         case NavGeneral:
         case NavAppearance:
@@ -1639,6 +1913,7 @@ struct SettingsWindow::Impl {
                     id == NavFuzzy ? FuzzyPanel :
                     id == NavShortcuts ? ShortcutsPanel : AboutPanel;
             focusId = id;
+            pageScrollY = 0;
             CloseDropdown();
             BuildLayout();
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1721,6 +1996,7 @@ struct SettingsWindow::Impl {
                 settings.resetToDefaults();
                 selectedSkin = PinyinSettings::SKIN_COUNT - 1;
                 focusId = static_cast<int>(NavForPanel(panel));
+                pageScrollY = 0;
                 BuildLayout();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 PersistNow();
@@ -1758,6 +2034,7 @@ struct SettingsWindow::Impl {
         index = (index + direction + static_cast<int>(order.size())) %
                 static_cast<int>(order.size());
         focusId = static_cast<int>(order[static_cast<size_t>(index)]);
+        EnsureFocusVisible();
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
@@ -1805,6 +2082,72 @@ struct SettingsWindow::Impl {
             }
         }
 
+        if (panel == FuzzyPanel) {
+            if (key == VK_PRIOR || key == VK_NEXT) {
+                const int focusedProfessional =
+                    ProfessionalDictionaryIndexFromId(focusId);
+                if (focusedProfessional >= 0) {
+                    const int count = static_cast<int>(kProfessionalDictionaryCount);
+                    const int next = std::clamp(
+                        focusedProfessional + (key == VK_PRIOR ? -16 : 16),
+                        0, count - 1);
+                    focusId = static_cast<int>(ProfessionalDictionaryControlBase) + next;
+                    EnsureFocusVisible();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else {
+                    SetPageScroll(pageScrollY + (key == VK_PRIOR ? -260 : 260));
+                }
+                return;
+            }
+            const int professionalIndex =
+                ProfessionalDictionaryIndexFromId(focusId);
+            if (professionalIndex >= 0) {
+                bool handled = true;
+                int next = professionalIndex;
+                const int count = static_cast<int>(kProfessionalDictionaryCount);
+                switch (key) {
+                case VK_LEFT:
+                    if (next % kProfessionalColumns != 0) --next;
+                    break;
+                case VK_RIGHT:
+                    if (next % kProfessionalColumns != kProfessionalColumns - 1 &&
+                        next + 1 < count) {
+                        ++next;
+                    }
+                    break;
+                case VK_UP:
+                    next = (std::max)(0, next - kProfessionalColumns);
+                    break;
+                case VK_DOWN:
+                    next = (std::min)(count - 1, next + kProfessionalColumns);
+                    break;
+                case VK_HOME:
+                    next = 0;
+                    break;
+                case VK_END:
+                    next = count - 1;
+                    break;
+                case VK_RETURN:
+                case VK_SPACE:
+                    SetSwitch(static_cast<UiId>(focusId),
+                              !IsSwitchOn(static_cast<UiId>(focusId)));
+                    OnSettingChanged();
+                    return;
+                default:
+                    handled = false;
+                    break;
+                }
+                if (handled) {
+                    if (next != professionalIndex) {
+                        focusId = static_cast<int>(ProfessionalDictionaryControlBase) + next;
+                        EnsureFocusVisible();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    return;
+                }
+            }
+        }
+
         if (key == VK_TAB) {
             CycleFocus((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1);
             return;
@@ -1833,6 +2176,16 @@ struct SettingsWindow::Impl {
 
     void HandleMouseMove(POINT pt) {
         mousePt = pt;
+        if (scrollbarDragging && pageScrollMax > 0) {
+            const int trackHeight = scrollbarTrack.bottom - scrollbarTrack.top;
+            const int thumbHeight = scrollbarThumb.bottom - scrollbarThumb.top;
+            const int travel = (std::max)(1, trackHeight - thumbHeight);
+            const int thumbTop = std::clamp(pt.y - scrollbarDragOffset,
+                                            scrollbarTrack.top,
+                                            scrollbarTrack.bottom - thumbHeight);
+            SetPageScroll(MulDiv(thumbTop - scrollbarTrack.top, pageScrollMax, travel));
+            return;
+        }
         if (!trackingMouse) {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&track);
@@ -1867,6 +2220,27 @@ struct SettingsWindow::Impl {
             InvalidateRect(hwnd, nullptr, FALSE);
             return;
         }
+        if (pageScrollMax > 0 && PointInRect(scrollbarTrack, pt)) {
+            const int trackHeight = scrollbarTrack.bottom - scrollbarTrack.top;
+            const int thumbHeight = scrollbarThumb.bottom - scrollbarThumb.top;
+            const int travel = (std::max)(1, trackHeight - thumbHeight);
+            if (PointInRect(scrollbarThumb, pt)) {
+                scrollbarDragOffset = pt.y - scrollbarThumb.top;
+            } else {
+                scrollbarDragOffset = thumbHeight / 2;
+                const int thumbTop = std::clamp(pt.y - scrollbarDragOffset,
+                                                scrollbarTrack.top,
+                                                scrollbarTrack.bottom - thumbHeight);
+                pageScrollY = std::clamp(
+                    MulDiv(thumbTop - scrollbarTrack.top, pageScrollMax, travel),
+                    0, pageScrollMax);
+            }
+            scrollbarDragging = true;
+            SetCapture(hwnd);
+            BuildLayout();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
         UiControl* control = HitTestControl(pt);
         if (!control) {
             SetFocus(hwnd);
@@ -1880,6 +2254,12 @@ struct SettingsWindow::Impl {
 
     void HandleMouseUp(POINT pt) {
         mousePt = pt;
+        if (scrollbarDragging) {
+            scrollbarDragging = false;
+            ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
         if (pressedDropdownIndex >= 0) {
             const int index = pressedDropdownIndex;
             pressedDropdownIndex = -1;
@@ -1923,7 +2303,6 @@ struct SettingsWindow::Impl {
 
         switch (message) {
         case WM_CREATE: {
-            self->dpi = DpiHelper::GetDpiForWindowCompat(hwnd);
             self->RecreateResources();
             HICON windowIcon = LoadIconW(self->instance, MAKEINTRESOURCEW(IDI_APP_ICON));
             SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(windowIcon));
@@ -1957,21 +2336,14 @@ struct SettingsWindow::Impl {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
 
-        case WM_DPICHANGED: {
-            const UINT newDpi = HIWORD(wParam);
-            if (newDpi && newDpi != self->dpi) {
-                const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
-                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                             suggested->right - suggested->left,
-                             suggested->bottom - suggested->top,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-                self->dpi = newDpi;
-                self->RecreateResources();
-                self->BuildLayout();
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
+        case WM_DPICHANGED:
+            self->RefitWindow(HIWORD(wParam));
             return 0;
-        }
+
+        case WM_DISPLAYCHANGE:
+        case WM_EXITSIZEMOVE:
+            self->RefitWindow();
+            return 0;
 
         case WM_NCHITTEST: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -1987,7 +2359,8 @@ struct SettingsWindow::Impl {
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
                 if (PointInRect(self->closeRect, pt) || self->HitTestControl(pt) ||
-                    self->HitTestDropdownItem(pt) >= 0) {
+                    self->HitTestDropdownItem(pt) >= 0 ||
+                    (self->pageScrollMax > 0 && PointInRect(self->scrollbarTrack, pt))) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
                 }
@@ -2015,12 +2388,22 @@ struct SettingsWindow::Impl {
             return 0;
 
         case WM_MOUSEWHEEL: {
+            const int wheel = GET_WHEEL_DELTA_WPARAM(wParam);
             if (self->openDropdownId) {
-                const int delta = GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -1 : 1;
+                const int delta = wheel > 0 ? -1 : 1;
                 int visible = self->DropdownVisibleRows();
                 int maxOffset = std::max(0, static_cast<int>(self->popupItems.size()) - visible);
                 self->dropdownOffset = std::clamp(self->dropdownOffset + delta * 2, 0, maxOffset);
                 InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (self->pageScrollMax > 0 && wheel != 0) {
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ScreenToClient(hwnd, &pt);
+                if (PointInRect(self->contentViewport, pt)) {
+                    const int steps = wheel / WHEEL_DELTA;
+                    const int delta = steps != 0 ? steps : (wheel > 0 ? 1 : -1);
+                    self->SetPageScroll(self->pageScrollY -
+                        delta * 3 * kProfessionalRowHeight);
+                }
             }
             return 0;
         }
@@ -2102,8 +2485,9 @@ void SettingsWindow::refreshExisting() {
     }
 }
 
-void SettingsWindow::show(HINSTANCE instance, HWND parent, SettingsWindowCallbacks callbacks) {
-    if (activateExisting()) return;
+void SettingsWindow::show(HINSTANCE instance, HWND parent, SettingsWindowCallbacks callbacks,
+                          bool isolatedPreview) {
+    if (!isolatedPreview && activateExisting()) return;
     pinyin_emoji::initialize(pinyin_paths::JoinPath(
         pinyin_paths::ModuleDirectoryW(instance), L"cn_dicts\\Twemoji.Mozilla.ttf"));
     if (!callbacks.persistSettings) callbacks.persistSettings = DefaultPersistSettings;
@@ -2124,32 +2508,27 @@ void SettingsWindow::show(HINSTANCE instance, HWND parent, SettingsWindowCallbac
     RegisterClassExW(&windowClass);
 
     POINT anchor{};
-    GetCursorPos(&anchor);
-    UINT dpi = DpiHelper::GetDpiForPoint(anchor);
-    if (parent) dpi = DpiHelper::GetDpiForWindowCompat(parent);
-    self->dpi = dpi;
+    if (!GetCursorPos(&anchor)) anchor = POINT{0, 0};
+    const HMONITOR monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{sizeof(monitorInfo)};
+    RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    if (GetMonitorInfoW(monitor, &monitorInfo)) work = monitorInfo.rcWork;
+    const UINT actualDpi = DpiHelper::GetDpiForPoint(anchor);
+    const WindowMetrics metrics = ComputeWindowMetrics(work, actualDpi);
+    self->actualDpi = metrics.actualDpi;
+    self->dpi = metrics.uiDpi;
 
-    const int width = S(720, dpi);
-    const int height = S(520, dpi);
     HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW,
         kSettingsClass, kSettingsTitle, WS_POPUP | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, width, height,
+        metrics.x, metrics.y, metrics.width, metrics.height,
         parent, nullptr, instance, self);
     if (!hwnd) {
         delete self;
         return;
     }
 
-    HMONITOR monitor = MonitorFromWindow(parent ? parent : hwnd, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO monitorInfo{sizeof(monitorInfo)};
-    if (GetMonitorInfoW(monitor, &monitorInfo)) {
-        const RECT& work = monitorInfo.rcWork;
-        const int x = work.left + ((work.right - work.left) - width) / 2;
-        const int y = work.top + ((work.bottom - work.top) - height) / 2;
-        SetWindowPos(hwnd, nullptr, x, y, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
-    } else {
-        ShowWindow(hwnd, SW_SHOWNORMAL);
-    }
+    SetWindowPos(hwnd, nullptr, metrics.x, metrics.y, metrics.width, metrics.height,
+                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
 
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);

@@ -12,7 +12,7 @@
 
 inline constexpr int kPinyinDictionaryMaxChars = 16;
 inline constexpr int kPinyinDictionaryHotwords = 150000;
-inline constexpr wchar_t kPinyinDictionaryRevision[] = L"dict-16-char-polyphone-mixed1";
+inline constexpr wchar_t kPinyinDictionaryRevision[] = L"dict16-poly-mixed1-prof1";
 
 inline std::wstring PinyinDictionaryVersionStamp(const wchar_t* applicationVersion) {
     std::wstring stamp = applicationVersion ? applicationVersion : L"";

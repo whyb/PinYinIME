@@ -133,6 +133,57 @@ bool AnyObjects(const IpcEndpoint& ep, const std::wstring& tag) {
            !NamespaceObjects(ep, tag, false, false);
 }
 
+bool WriteSingleEntryDictionary(const std::wstring& path,
+                                const std::string& key,
+                                const std::string& word) {
+    constexpr int32_t kFrequency = 500;
+    std::string keyPool = key;
+    keyPool.push_back('\0');
+    std::string strPool = word;
+    strPool.push_back('\0');
+    const uint32_t headerSize = sizeof(DictFileHeader);
+    const uint32_t kiOff = headerSize;
+    const uint32_t ksOff = kiOff + 4;
+    const uint32_t kcOff = ksOff + 4;
+    const uint32_t eiOff = kcOff + 4;
+    const uint32_t kpOff = eiOff + sizeof(DictFileEntry);
+    const uint32_t spOff = kpOff + static_cast<uint32_t>(keyPool.size());
+    const uint32_t total = spOff + static_cast<uint32_t>(strPool.size());
+    std::vector<uint8_t> bytes(total, 0);
+    auto* header = reinterpret_cast<DictFileHeader*>(bytes.data());
+    header->magic = DICT_BIN_MAGIC;
+    header->version = DICT_BIN_VERSION_V3;
+    header->total_file_size = total;
+    header->root_base = 1;
+    header->entry_count = 1;
+    header->string_pool_offset = spOff;
+    header->string_pool_size = static_cast<uint32_t>(strPool.size());
+    header->base_array_offset = kiOff;
+    header->check_array_offset = ksOff;
+    header->entry_offset_array_offset = kcOff;
+    header->entry_index_offset = eiOff;
+    header->reserved[0] = kpOff;
+    header->reserved[1] = static_cast<uint32_t>(keyPool.size());
+    header->reserved[2] = static_cast<uint32_t>(key.size());
+    const uint32_t keyOffset = 0;
+    const uint32_t keyStart = 0;
+    const uint32_t keyCount = 1;
+    std::memcpy(bytes.data() + kiOff, &keyOffset, 4);
+    std::memcpy(bytes.data() + ksOff, &keyStart, 4);
+    std::memcpy(bytes.data() + kcOff, &keyCount, 4);
+    const DictFileEntry entry{0, kFrequency};
+    std::memcpy(bytes.data() + eiOff, &entry, sizeof(entry));
+    std::memcpy(bytes.data() + kpOff, keyPool.data(), keyPool.size());
+    std::memcpy(bytes.data() + spOff, strPool.data(), strPool.size());
+    return WriteBytes(path, std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+}
+
+bool ContainsCandidate(const std::vector<std::pair<std::string, int>>& values,
+                       const char* word) {
+    return std::any_of(values.begin(), values.end(),
+        [word](const auto& item) { return item.first == word; });
+}
+
 struct Fixture {
     std::wstring scenarioDir;
     std::wstring programData;
@@ -176,6 +227,27 @@ bool PrepareFixture(const std::wstring& fixtureDir, const std::wstring& workRoot
             // Optional dictionaries are represented by non-empty placeholders;
             // the service is expected to treat invalid optional data as absent.
             if (!WriteBytes(target, "placeholder\n")) return false;
+        }
+    }
+
+    const std::wstring professionalDir = pinyin_paths::JoinPath(
+        out->generationDir, L"professional");
+    if (!EnsureDir(professionalDir)) return false;
+    for (size_t i = 0; i < kProfessionalDictionaryCount; ++i) {
+        const ProfessionalDictionaryInfo& info = kProfessionalDictionaries[i];
+        const std::wstring target = pinyin_paths::JoinPath(
+            professionalDir, info.compiledFileName);
+        if (i == 1) {
+            if (!WriteSingleEntryDictionary(
+                    target, "pinyinzhuanyongci", u8"拼音专用词")) {
+                return false;
+            }
+            continue;
+        }
+        const std::wstring source = pinyin_paths::JoinPath(fixtureDir, L"dict.bin");
+        if (!CreateHardLinkW(target.c_str(), source.c_str(), nullptr) &&
+            !CopyFileW(source.c_str(), target.c_str(), FALSE)) {
+            return false;
         }
     }
 
@@ -364,6 +436,15 @@ bool RunNormalScenario(const std::wstring& serviceExe, const std::wstring& fixtu
     const bool composeOk = client.lastQuerySucceeded();
     const auto exact = client.query("xian", IPC_QUERY_MODE_EXACT);
     const bool exactOk = client.lastQuerySucceeded();
+    const auto professionalOff = client.query(
+        "pinyinzhuanyongci", IPC_QUERY_MODE_LOOKUP, false,
+        IPC_SCHEME_FULL_PINYIN, {}, 0);
+    const auto professionalOn = client.query(
+        "pinyinzhuanyongci", IPC_QUERY_MODE_LOOKUP, false,
+        IPC_SCHEME_FULL_PINYIN, {}, std::uint64_t{1} << 1);
+    const bool professionalOk = client.lastQuerySucceeded() &&
+        !ContainsCandidate(professionalOff, u8"拼音专用词") &&
+        ContainsCandidate(professionalOn, u8"拼音专用词");
     const MixedPinyinReply mixed = client.queryMixed("xzai", 0, 50);
     const bool mixedOk = mixed.transport == MixedQueryTransport::Ok &&
                          !mixed.candidates.empty();
@@ -373,7 +454,7 @@ bool RunNormalScenario(const std::wstring& serviceExe, const std::wstring& fixtu
     const bool noObjects = !AnyObjects(ep, tag);
     const bool ok = wait == WaitResult::Ready && nsConsistent && connected &&
                     lookupOk && lookupZOk && composeZOk && composeOk &&
-                    exactOk && mixedOk && stopOk && exitCode == 0 &&
+                    exactOk && professionalOk && mixedOk && stopOk && exitCode == 0 &&
                     noObjects;
     Check(ok, "normal startup publishes Ready, serves legacy 0/1/2 + mixed 3, and cleans up");
     std::printf("SERVICE_NORMAL\tnamespace=%s\tlookup=%zu\tlookup_z=%zu\t"

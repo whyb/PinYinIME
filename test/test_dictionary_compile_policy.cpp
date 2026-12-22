@@ -382,6 +382,21 @@ int main() {
                 break;
             }
         }
+        const std::wstring professionalDir = pinyin_paths::JoinPath(
+            stageDir, L"professional");
+        if (copied && !pinyin_paths::EnsureDirectoryW(professionalDir)) {
+            copied = false;
+        }
+        if (copied) {
+            for (const ProfessionalDictionaryInfo& info : kProfessionalDictionaries) {
+                if (!CopyFileW(stageDict.c_str(),
+                        pinyin_paths::JoinPath(
+                            professionalDir, info.compiledFileName).c_str(), FALSE)) {
+                    copied = false;
+                    break;
+                }
+            }
+        }
         std::wstring manifestError;
         if (copied) {
             manifestOk = pinyin_dict::PublishDictionaryStaging(
@@ -398,7 +413,9 @@ int main() {
             manifestOk = pinyin_dict::ReadSmallFile(
                 pinyin_dict::ManifestPath(finalDir), &manifestText,
                 &manifestReadError) &&
-                manifestText.find("file=dict_mixed.bin|") != std::string::npos;
+                manifestText.find("file=dict_mixed.bin|") != std::string::npos &&
+                manifestText.find("file=professional/Game.bin|") != std::string::npos &&
+                manifestText.find("file=professional/Histology.bin|") != std::string::npos;
         }
         if (manifestOk) {
             const std::wstring emptyStage = root + L"\\empty-stage";

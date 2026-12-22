@@ -24,6 +24,7 @@ PinyinSettings g_settings;
 namespace {
 static HINSTANCE g_hInst = nullptr;
 static HWND g_hWnd = nullptr;
+static bool g_uiPreviewMode = false;
 static ULONG_PTR g_gdiplusToken = 0;
 static UINT g_uMsgOpenSettings = 0;
 static UINT g_uMsgOpenFeedback = 0;
@@ -62,7 +63,7 @@ void OpenFeedback(HWND owner) {
 
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_uMsgOpenSettings && msg == g_uMsgOpenSettings) {
-        SettingsWindow::show(g_hInst, hwnd);
+        SettingsWindow::show(g_hInst, hwnd, {}, g_uiPreviewMode);
         return 0;
     }
     if (g_uMsgOpenFeedback && msg == g_uMsgOpenFeedback) {
@@ -133,7 +134,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
         }
     }
 
-    HANDLE singleMutex = CreateMutexW(nullptr, FALSE, PinyinIME_SINGLE_INSTANCE_MUTEX);
+    const bool previewMode = previewDark || previewLight;
+    g_uiPreviewMode = previewMode;
+    const std::wstring singleInstanceName = previewMode
+        ? L"Local\\PinyinIME_SingleInstance_UI_PREVIEW"
+        : std::wstring(PinyinIME_SINGLE_INSTANCE_MUTEX);
+    HANDLE singleMutex = CreateMutexW(nullptr, FALSE, singleInstanceName.c_str());
     const DWORD mutexError = GetLastError();
     if (!singleMutex) {
         MessageBoxW(nullptr, L"无法创建极简拼音输入法单实例互斥量。",
@@ -147,7 +153,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
 
     g_hInst = hInstance;
-    EnsureHelperAutostart();
+    if (!previewMode) EnsureHelperAutostart();
     DpiHelper::EnablePerMonitorV2();
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 

@@ -38,6 +38,26 @@ jobs:
             }
           }
 
+      - name: Verify WhybPinyinDict submodule
+        shell: pwsh
+        run: |
+          $required = @("README.md", "LICENSE", "Game.tsv", "ComputerScience.tsv")
+          foreach ($file in $required) {
+            if (!(Test-Path (Join-Path "WhybPinyinDict" $file))) {
+              throw "missing WhybPinyinDict resource: $file"
+            }
+          }
+          $tsv = @(Get-ChildItem "WhybPinyinDict" -Filter *.tsv)
+          if ($tsv.Count -ne 49) {
+            throw "WhybPinyinDict must contain exactly 49 TSV files (found $($tsv.Count))"
+          }
+          foreach ($file in $tsv) {
+            $header = Get-Content $file.FullName -TotalCount 1
+            if ($header -ne "word`tpinyin") {
+              throw "invalid TSV header in $($file.Name): $header"
+            }
+          }
+
       - name: Verify V-mode and smart-candidate dictionaries
         shell: pwsh
         run: |
@@ -90,6 +110,17 @@ jobs:
             }
           }
 
+          $proDicts = "build\Release\professional_dicts"
+          $proTsv = @(Get-ChildItem $proDicts -Filter *.tsv -ErrorAction SilentlyContinue)
+          if ($proTsv.Count -ne 49) {
+            throw "missing build professional_dicts resources (found $($proTsv.Count))"
+          }
+          foreach ($name in @("README.md", "LICENSE")) {
+            if (!(Test-Path (Join-Path $proDicts $name))) {
+              throw "missing build professional_dicts resource: $name"
+            }
+          }
+
       - name: Build test dictionary
         shell: pwsh
         run: |
@@ -103,7 +134,7 @@ jobs:
             test_double_pinyin test_double_pinyin_dict test_pinyin_settings `
             test_compose test_partial test_user_dict test_opencc_conversion `
             test_candidate_policy test_composition_dict test_dictionary_compile_policy `
-            test_symbols_v
+            test_symbols_v test_professional_dictionaries
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $tests = @(
@@ -116,7 +147,8 @@ jobs:
             'build\Release\test\Release\test_candidate_policy.exe',
             'build\Release\test\Release\test_composition_dict.exe',
             'build\Release\test\Release\test_dictionary_compile_policy.exe',
-            'build\Release\test\Release\test_symbols_v.exe'
+            'build\Release\test\Release\test_symbols_v.exe',
+            'build\Release\test\Release\test_professional_dictionaries.exe'
           )
           foreach ($test in $tests) {
             & $test
@@ -157,6 +189,17 @@ jobs:
           }
           if (!(Test-Path "build\package\PinyinIME\TWEMOJI_LICENSE.md")) {
             throw "missing packaged Twemoji license"
+          }
+
+          $packagedProDicts = "build\package\PinyinIME\professional_dicts"
+          $packagedProTsv = @(Get-ChildItem $packagedProDicts -Filter *.tsv -ErrorAction SilentlyContinue)
+          if ($packagedProTsv.Count -ne 49) {
+            throw "missing packaged professional dictionaries (found $($packagedProTsv.Count))"
+          }
+          foreach ($name in @("README.md", "LICENSE", "Game.tsv", "ComputerScience.tsv")) {
+            if (!(Test-Path (Join-Path $packagedProDicts $name))) {
+              throw "missing packaged professional dictionary resource: $name"
+            }
           }
 
           $installer = "build\Release\installer.exe"

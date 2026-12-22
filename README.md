@@ -34,6 +34,7 @@
 - **DP 拼音分割**: 输入长串拼音自动拆成词组（`haiyoumeiyou` → 还有没有）
 - **连续词汇组句**: 基于词/短语格做通用 beam 搜索，支持多个词条连续拼接（如 `beijingnihao` → 北京你好、`chuangqianmingyueguangysdss` → 床前明月光疑是地上霜）
 - **内置词库**: 基于 [rime-ice](https://github.com/iDvel/rime-ice) 词典，约 64.8 万拼音 key、142 万词条，含 46,000+ 单字和大量词组
+- **专业词库**: 集成 [WhybPinyinDict](https://github.com/whyb/WhybPinyinDict) 的 49 个专业领域 TSV，可在“设置 → 词库 → 专业词库”中勾选；默认启用“游戏”和“计算机科学”，切换后立即生效
 - **增量查询**: 长词通过引擎自动分割为短音节逐轮查询，无需在词库中存储长词条（`nihao` → 你好 作为一轮，`shijie` → 世界 作为下一轮）
 - **用户词库**: 按拼音与词语去重学习，近期选择会提高排序权重
 - **延迟保存**: 输入过程中只更新内存，退出或切换输入法时再合并保存
@@ -91,9 +92,11 @@ cmake --build build --config Release
 - `build/Release/PinyinIME.exe` — 设置/维护程序
 - `build/Release/dict_compiler.exe` — 离线词库编译器
 - `build/Release/uninstaller.exe` — 正式卸载程序
-- `build/Release/installer.exe` — 单文件安装器（内部已附加 DLL/EXE/cn_dicts/卸载器等全部 payload）
+- `build/Release/professional_dicts/` — WhybPinyinDict 的 49 个 TSV 源文件与许可证（会随安装包部署）
+- `build/Release/installer.exe` — 单文件安装器（内部已附加 DLL/EXE/cn_dicts/professional_dicts/卸载器等全部 payload）
 
 `dict.bin` / `dict_hotwords.bin` 不再由普通构建生成，而是由安装器在首次安装或升级时编译到 `%ProgramData%\PinyinIME\dicts\<generation>\` 这样的不可变 generation 目录。
+安装器同时会把 49 个专业词库编译为独立的 v3 `professional/<Name>.bin` 文件并纳入同一 generation；服务启动时一次映射全部 49 个词库，设置切换只改变 49 位启用掩码，无需重新编译或重启服务。
 词库编译会保留 1–16 个汉字的词条，并在 `%ProgramData%\PinyinIME\.dict-manifest` 写入带文件大小/FNV 指纹的提交清单；服务只读当前 generation，覆盖升级不会在旧文件上混写，也不会因词库被映射而无法替换。沿用旧策略的词库会在服务启动时自动重建。
 
 生成带完整 payload 的安装包：
@@ -108,7 +111,7 @@ cmake --build build --config Release --target package_installer
 
 覆盖安装检测到文件被占用时，默认提供“继续安装，重启后生效”，不会主动强制结束进程；“关闭程序并重试”在占用列表不包含 `explorer.exe` 时使用 Restart Manager 温和关闭并重新打开应用。只要关闭列表中包含 `explorer.exe`，点击“关闭程序并重试”就会自动按强制结束资源管理器处理：安装器会在终止前捕获其实际可执行路径和原用户进程令牌，强制结束其中的 `explorer.exe`（其他程序仍由 Restart Manager 温和关闭），完成文件替换后再以同一用户重新启动 `explorer.exe`，且不假定系统盘为 `C:`。延迟安装会把 EXE/DLL/服务等核心组件作为一组暂存，将状态记录到 `%ProgramData%\PinyinIME\install-state.ini`，重启后由 SYSTEM 词库服务校验文件指纹、重建词库并清除待重启状态。
 
-所有产物均静态链接 CRT (`/MT`)，无需安装任何运行时。
+所有产物均静态链接 CRT (`/MT`)，无需安装任何运行时。WhybPinyinDict 数据通过 Git submodule 固定版本引入，遵循 GPL-3.0 许可；原始 `README.md` 与 `LICENSE` 会随 `professional_dicts/` 一并分发。
 
 ### 数据目录
 

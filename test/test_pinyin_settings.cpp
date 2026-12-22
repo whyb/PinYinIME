@@ -46,12 +46,22 @@ int main() {
 
     int failures = 0;
     PinyinSettings defaultSettings;
+    if (kProfessionalDictionaryCount != 49 ||
+        defaultSettings.professionalDictionaryMask !=
+            kDefaultProfessionalDictionaryMask ||
+        !IsProfessionalDictionaryEnabled(defaultSettings.professionalDictionaryMask, 1) ||
+        !IsProfessionalDictionaryEnabled(defaultSettings.professionalDictionaryMask, 2) ||
+        IsProfessionalDictionaryEnabled(defaultSettings.professionalDictionaryMask, 0)) {
+        std::fprintf(stderr, "FAIL: professional dictionary defaults must be game + computer science\n");
+        ++failures;
+    }
     if (defaultSettings.compactness != CandidateCompactness::Medium) {
         std::fprintf(stderr, "FAIL: default compactness must be medium\n");
         ++failures;
     }
     if (!WriteFile(oldPath,
                    "# old config without new keys\n"
+                   "configVersion=9\n"
                    "useTraditional=1\n"
                    "candidateCount=7\n"
                    "fuzzyZ_Zh=1\n"
@@ -82,8 +92,10 @@ int main() {
             ++failures;
         }
         if (oldSettings.fuzzyR_L || oldSettings.fuzzyAn_Ang ||
-            oldSettings.fuzzyHuang_Wang || !oldSettings.enablePageUpDown) {
-            std::fprintf(stderr, "FAIL: new fuzzy/page defaults are incorrect\n");
+            oldSettings.fuzzyHuang_Wang || !oldSettings.enablePageUpDown ||
+            oldSettings.professionalDictionaryMask !=
+                kDefaultProfessionalDictionaryMask) {
+            std::fprintf(stderr, "FAIL: new fuzzy/page/professional defaults are incorrect\n");
             ++failures;
         }
         if (oldSettings.conversion != ChineseConversion::OpenCCStandard ||
@@ -102,7 +114,7 @@ int main() {
             !oldSettings.smartCandidateEmoji ||
             !oldSettings.smartCandidateOthers ||
             !oldSettings.enableVMode ||
-            oldSettings.configVersion != 9) {
+            oldSettings.configVersion != 10) {
             std::fprintf(stderr, "FAIL: new hotkey defaults are incorrect\n");
             ++failures;
         }
@@ -129,6 +141,8 @@ int main() {
     saved.smartCandidateEmoji = false;
     saved.smartCandidateOthers = false;
     saved.enableVMode = false;
+    saved.professionalDictionaryMask =
+        (std::uint64_t{1} << 0) | (std::uint64_t{1} << 48);
     if (!saved.saveToFile(newPath)) {
         std::fprintf(stderr, "FAIL: save new config\n");
         ++failures;
@@ -149,6 +163,8 @@ int main() {
                    loaded.traditionalHotkeyLetter != 'K' ||
                    loaded.smartCandidateEmoji || loaded.smartCandidateOthers ||
                    loaded.enableVMode ||
+                   loaded.professionalDictionaryMask !=
+                       ((std::uint64_t{1} << 0) | (std::uint64_t{1} << 48)) ||
                    loaded.conversionHotkeyTarget != ChineseConversion::Taiwan) {
             std::fprintf(stderr, "FAIL: new settings round-trip\n");
             ++failures;
@@ -185,6 +201,8 @@ int main() {
     jsonSettings.smartCandidateEmoji = false;
     jsonSettings.smartCandidateOthers = false;
     jsonSettings.enableVMode = false;
+    jsonSettings.professionalDictionaryMask =
+        (std::uint64_t{1} << 3) | (std::uint64_t{1} << 47);
     if (!jsonSettings.saveToFile(jsonPath)) {
         std::fprintf(stderr, "FAIL: save JSON config\n");
         ++failures;
@@ -207,6 +225,8 @@ int main() {
                    loaded.traditionalHotkeyLetter != 'K' ||
                    loaded.smartCandidateEmoji || loaded.smartCandidateOthers ||
                    loaded.enableVMode ||
+                   loaded.professionalDictionaryMask !=
+                       ((std::uint64_t{1} << 3) | (std::uint64_t{1} << 47)) ||
                    loaded.conversionHotkeyTarget != ChineseConversion::HongKong) {
             std::fprintf(stderr, "FAIL: JSON settings round-trip\n");
             ++failures;
@@ -219,6 +239,7 @@ int main() {
 
     if (!WriteFile(oldJsonPath,
                    "{\n"
+                   "  \"configVersion\": 9,\n"
                    "  \"candidateCount\": 6\n"
                    "}\n")) {
         std::fprintf(stderr, "FAIL: write old JSON config\n");
@@ -235,8 +256,22 @@ int main() {
                    !loaded.enableFullWidthHotkey || !loaded.enableTraditionalHotkey ||
                    loaded.traditionalHotkeyLetter != 'H' ||
                    !loaded.smartCandidateEmoji || !loaded.smartCandidateOthers ||
-                   !loaded.enableVMode) {
+                   !loaded.enableVMode || loaded.configVersion != 10 ||
+                   loaded.professionalDictionaryMask !=
+                       kDefaultProfessionalDictionaryMask) {
             std::fprintf(stderr, "FAIL: old JSON defaults\n");
+            ++failures;
+        }
+    }
+
+    if (!WriteFile(oldJsonPath, "{\n  \"professionalDictionaryMask\": 0\n}\n")) {
+        std::fprintf(stderr, "FAIL: write zero professional mask JSON\n");
+        ++failures;
+    } else {
+        PinyinSettings loaded;
+        if (!loaded.loadFromFile(oldJsonPath) ||
+            loaded.professionalDictionaryMask != 0) {
+            std::fprintf(stderr, "FAIL: explicit empty professional selection must be preserved\n");
             ++failures;
         }
     }
