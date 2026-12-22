@@ -90,7 +90,27 @@ int wmain(int argc, wchar_t** argv) {
     ITfDisplayAttributeProvider* displayProvider = nullptr;
     ITfDisplayAttributeInfo* displayInfo = nullptr;
     IEnumTfDisplayAttributeInfo* displayEnum = nullptr;
+    ITfThreadMgrEventSink* threadMgrSink = nullptr;
+    ITfThreadFocusSink* threadFocusSink = nullptr;
     if (firstService) {
+        hr = firstService->QueryInterface(
+            IID_ITfThreadMgrEventSink,
+            reinterpret_cast<void**>(&threadMgrSink));
+        Expect(SUCCEEDED(hr) && threadMgrSink != nullptr,
+               "text service exposes thread-manager event sink");
+        if (threadMgrSink) {
+            threadMgrSink->Release();
+            threadMgrSink = nullptr;
+        }
+        hr = firstService->QueryInterface(
+            IID_ITfThreadFocusSink,
+            reinterpret_cast<void**>(&threadFocusSink));
+        Expect(SUCCEEDED(hr) && threadFocusSink != nullptr,
+               "text service exposes thread-focus sink");
+        if (threadFocusSink) {
+            threadFocusSink->Release();
+            threadFocusSink = nullptr;
+        }
         hr = firstService->QueryInterface(
             __uuidof(ITfDisplayAttributeProvider),
             reinterpret_cast<void**>(&displayProvider));

@@ -32,7 +32,7 @@ constexpr char kTrailerMagic[16] = { 'P','Y','I','M','E','_','S','E','T','U','P'
 constexpr uint32_t kArchiveVersion = 1;
 constexpr const wchar_t* kCoreFileNames[] = {
     L"PinyinIME.exe", L"PinyinIMEDictService.exe", L"PinyinIMETSF.dll",
-    L"dict_compiler.exe", L"uninstaller.exe"
+    L"PinyinIMETSF32.dll", L"dict_compiler.exe", L"uninstaller.exe"
 };
 
 struct PayloadEntry {
@@ -150,8 +150,8 @@ public:
 private:
     static bool RequiredFilesOnDisk(const std::wstring& directory) {
         const wchar_t* required[] = {
-            L"PinyinIME.exe", L"PinyinIMETSF.dll", L"PinyinIMEDictService.exe",
-            L"dict_compiler.exe", L"uninstaller.exe",
+            L"PinyinIME.exe", L"PinyinIMETSF.dll", L"PinyinIMETSF32.dll",
+            L"PinyinIMEDictService.exe", L"dict_compiler.exe", L"uninstaller.exe",
             L"opencc\\s2t.json", L"opencc\\s2tw.json",
             L"opencc\\s2hk.json", L"opencc\\s2twp.json",
             L"opencc\\CJK_Compatibility_Ideographs.ocd2",

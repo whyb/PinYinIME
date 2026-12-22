@@ -27,6 +27,7 @@
 #include "../shared/tsf_guids.h"
 #include "pinyin_engine.h"
 #include "candidate_window.h"
+#include "candidate_ui_element.h"
 #include "composition_controller.h"
 #include "opencc_converter.h"
 #include "smart_candidate_decorator.h"
@@ -212,7 +213,9 @@ class CPinyinTextService : public ITfTextInputProcessorEx,
                            public ITfDisplayAttributeProvider,
                            public ITfCompartmentEventSink,
                            public ITfLangBarItemButton,
-                           public ITfSource {
+                           public ITfSource,
+                           public ITfThreadMgrEventSink,
+                           public ITfThreadFocusSink {
     friend class CPinyinEditSession;
 
 private:
@@ -225,10 +228,18 @@ private:
     DWORD m_dwDisplayAttrCookie;
     DWORD m_dwCompartmentKeyboardCookie;     // GUID_COMPARTMENT_KEYBOARD_OPENCLOSE
     DWORD m_dwCompartmentConversionCookie;   // GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION
+    DWORD m_dwThreadMgrEventCookie;
+    DWORD m_dwThreadFocusCookie;
 
     // 引擎和 UI
     PinyinEngine m_engine;
     CandidateWindow m_candidateWin;
+    CandidateUIElement* m_pCandidateUI;
+    ITfUIElementMgr* m_pUIElementMgr;
+    DWORD m_candidateUIElementId;
+    bool m_candidateUIElementActive;
+    bool m_hostDrawsCandidates;
+    bool m_syncingCandidateUIShownState;
     PinyinSettings m_settings;
     OpenCCConverter m_opencc;
     SmartCandidateDecorator m_smartCandidates;
@@ -254,6 +265,7 @@ private:
     };
     PendingAction m_pendingAction;
     ITfComposition* m_pComposition;
+    ITfContext* m_pCompositionContext;
     bool m_bComposing;
     bool m_candidateNavigationActive;
     bool m_internalCompositionTransition;
@@ -291,6 +303,19 @@ public:
     STDMETHODIMP OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
     STDMETHODIMP OnSetFocus(BOOL fForeground) override;
     STDMETHODIMP OnPreservedKey(ITfContext*, const GUID&, BOOL*) override { return S_OK; }
+
+    // ITfThreadMgrEventSink — document/context focus and context-stack changes.
+    STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr* pdim) override;
+    STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr* pdim) override;
+    STDMETHODIMP OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) override;
+    STDMETHODIMP OnPushContext(ITfContext* pic) override;
+    STDMETHODIMP OnPopContext(ITfContext* pic) override;
+
+    // ITfThreadFocusSink — application-window focus transitions. TSF does not
+    // guarantee that ITfKeyEventSink::OnSetFocus fires when another app gains
+    // the foreground, so both paths must clear composition/candidate state.
+    STDMETHODIMP OnSetThreadFocus() override;
+    STDMETHODIMP OnKillThreadFocus() override;
 
     // ITfCompositionSink — 组合终止通知
     STDMETHODIMP OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition) override;
@@ -343,6 +368,9 @@ public:
         bool vModeCandidate);
     void showCandidateWindow();
     void hideCandidateWindow();
+    void updateCandidateUIElement(DWORD updatedFlags = 0);
+    void refreshCandidateUIElement(DWORD updatedFlags = 0);
+    void syncCandidateUIShownState(bool shown);
     void requestCompositionUpdate(ITfContext* pContext, bool allowStart = false);
     void appendInputCharacter(char ch, bool preserveCase, ITfContext* pContext);
     bool requestPartialCommit(const CommitPlan& plan);
@@ -379,6 +407,11 @@ public:
     bool syncChineseModeFromCompartment(bool applyTransition);
     void applyChineseModeTransition(bool chineseMode);
     void initializeConversionCompartment();
+    void setCompositionContext(ITfContext* pContext);
+    void releaseCompositionContext();
+    void clearTransientInputState(bool requestCancel);
+    void handleServiceFocusLost();
+    void handleServiceFocusGained();
 };
 
 // QueryInterface 实现在 text_service.cpp (需要完整类型)

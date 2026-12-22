@@ -297,30 +297,42 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
     return true;
 }
 
-inline bool RegisterInstallation(const std::wstring& installDirectory,
-                                 std::wstring* detail = nullptr) {
+inline bool RegisterInstallationFilesOnly(const std::wstring& installDirectory,
+                                          std::wstring* detail = nullptr) {
     const std::wstring installDir = NormalizeDirectory(installDirectory);
     const std::wstring dll = pinyin_paths::JoinPath(installDir, L"PinyinIMETSF.dll");
+    const std::wstring dll32 = pinyin_paths::JoinPath(installDir, L"PinyinIMETSF32.dll");
     if (!FileExists(dll)) {
         if (detail) *detail = L"找不到 PinyinIMETSF.dll";
         return false;
     }
-    if (!EnsureRuntimeDefaults(detail)) return false;
-
-    HRESULT hr = RegisterComServer(dll.c_str());
-    if (FAILED(hr)) {
-        if (detail) *detail = L"COM 组件注册失败";
-        AppendLog(L"RegisterComServer failed: " + std::to_wstring((unsigned long)hr));
+    if (!FileExists(dll32)) {
+        if (detail) *detail = L"找不到 PinyinIMETSF32.dll";
         return false;
     }
-    hr = RegisterTSFProfile(dll.c_str());
-    if (FAILED(hr)) {
-        if (detail) *detail = L"TSF Profile 注册失败";
-        AppendLog(L"RegisterTSFProfile failed: " + std::to_wstring((unsigned long)hr));
+    if (!EnsureRuntimeDefaults(detail)) return false;
+
+    const TsfRegistrationResult registration = RegisterTsfInstallation(installDir);
+    if (FAILED(registration.x64) || FAILED(registration.x86)) {
+        AppendLog(L"RegisterTsfInstallation failed: x64=" +
+                  std::to_wstring((unsigned long)registration.x64) +
+                  L", x86=" + std::to_wstring((unsigned long)registration.x86));
+        if (detail) *detail = L"COM / TSF 双位宽注册失败";
         return false;
     }
     if (!ServiceManager::installAutoStart(installDir)) {
         if (detail) *detail = L"创建开机启动任务失败";
+        return false;
+    }
+    if (detail) *detail = L"输入法 COM / TSF 双位宽注册和开机任务已更新";
+    AppendLog(L"Registration files completed");
+    return true;
+}
+
+inline bool RegisterInstallation(const std::wstring& installDirectory,
+                                 std::wstring* detail = nullptr) {
+    const std::wstring installDir = NormalizeDirectory(installDirectory);
+    if (!RegisterInstallationFilesOnly(installDir, detail)) {
         return false;
     }
     if (!ServiceManager::ensureServiceRunning(installDir)) {
@@ -336,16 +348,14 @@ inline bool UnregisterInstallation(const std::wstring& installDirectory, std::ws
     bool ok = true;
     if (ServiceManager::isServiceRunning() && !ServiceManager::stopService(8000)) ok = false;
     ServiceManager::uninstallAutoStart();
-    if (FAILED(UnregisterTSFProfile())) ok = false;
 
-    const std::wstring dll = pinyin_paths::JoinPath(
-        NormalizeDirectory(installDirectory), L"PinyinIMETSF.dll");
-    if (FileExists(dll)) {
-        HRESULT hr = UnregisterComServer(dll.c_str());
-        if (FAILED(hr)) {
-            ok = false;
-            AppendLog(L"UnregisterComServer failed: " + std::to_wstring((unsigned long)hr));
-        }
+    const TsfRegistrationResult registration = UnregisterTsfInstallation(
+        NormalizeDirectory(installDirectory));
+    if (FAILED(registration.x64) || FAILED(registration.x86)) {
+        ok = false;
+        AppendLog(L"UnregisterTsfInstallation failed: x64=" +
+                  std::to_wstring((unsigned long)registration.x64) +
+                  L", x86=" + std::to_wstring((unsigned long)registration.x86));
     }
     if (detail) *detail = ok ? L"输入法注销完成" : L"输入法注销完成，但部分组件返回错误";
     AppendLog(ok ? L"Unregistration completed" : L"Unregistration completed with warnings");
@@ -375,6 +385,7 @@ inline int RunMaintenanceCommand(int argc, wchar_t** argv) {
     bool ok = false;
     if (command == L"--maintenance-compile-dict") ok = CompileDictionary(installDir, &detail);
     else if (command == L"--maintenance-register") ok = RegisterInstallation(installDir, &detail);
+    else if (command == L"--maintenance-register-files") ok = RegisterInstallationFilesOnly(installDir, &detail);
     else if (command == L"--maintenance-unregister") ok = UnregisterInstallation(installDir, &detail);
     else if (command == L"--maintenance-stop-service") ok = StopDictionaryService(&detail);
     else return -1;

@@ -153,6 +153,57 @@ bool RunDictionaryCompilerCommand(const std::wstring& commandLine,
     return true;
 }
 
+bool RunPostRebootRegistration(const std::wstring& installDir) {
+#ifdef PINYINIME_SERVICE_TESTING
+    (void)installDir;
+    LOG("TEST: skipping post-reboot registration");
+    return true;
+#else
+    const std::wstring maintenance = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
+    if (GetFileAttributesW(maintenance.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        LOG_CRITICAL("FAIL: post-reboot maintenance executable missing: %ls",
+                     maintenance.c_str());
+        return false;
+    }
+    const std::wstring commandLine =
+        L"\"" + maintenance + L"\" --maintenance-register-files --install-dir \"" +
+        installDir + L"\"";
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    std::vector<wchar_t> buffer(commandLine.begin(), commandLine.end());
+    buffer.push_back(L'\0');
+    if (!CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, installDir.c_str(), &si, &pi)) {
+        LOG_CRITICAL("FAIL: cannot launch post-reboot maintenance registration (err=%lu)",
+                     GetLastError());
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    const DWORD wait = WaitForSingleObject(pi.hProcess, 60000);
+    DWORD exitCode = 1;
+    if (wait == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    } else if (wait == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 124);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
+    CloseHandle(pi.hProcess);
+    if (wait != WAIT_OBJECT_0) {
+        LOG_CRITICAL("FAIL: post-reboot maintenance registration timeout");
+        return false;
+    }
+    if (exitCode != 0) {
+        LOG_CRITICAL("FAIL: post-reboot maintenance registration exit=%lu", exitCode);
+        return false;
+    }
+    LOG("OK: post-reboot COM/TSF registration refreshed for x64 and x86");
+    return true;
+#endif
+}
+
 bool CompileAndPublishDictionaries(const std::wstring& installDir,
                                    std::wstring* error) {
     const std::wstring compiler = pinyin_paths::JoinPath(installDir, L"dict_compiler.exe");
@@ -237,7 +288,8 @@ bool CompileAndPublishDictionaries(const std::wstring& installDir,
 }
 
 bool FinalizeInstallStateBeforePublish(bool dictionaryVersionVerified,
-                                               bool customDict) {
+                                       bool customDict,
+                                       const std::wstring& installDir) {
     const std::wstring statePath = install_state::DefaultPath();
     const pinyin_service::InstallStateDecision decision =
         pinyin_service::EvaluateInstallState(statePath);
@@ -273,6 +325,10 @@ bool FinalizeInstallStateBeforePublish(bool dictionaryVersionVerified,
     if (!install_state::VerifyFiles(record, &error)) {
         LOG_CRITICAL("FAIL: pending install files no longer verify: %ls",
                      error.c_str());
+        return false;
+    }
+    if (!RunPostRebootRegistration(installDir)) {
+        LOG_CRITICAL("FAIL: pending install files verified, but post-reboot registration failed");
         return false;
     }
 
@@ -1483,7 +1539,7 @@ int wmain(int argc, wchar_t* argv[])
     }
 #endif
 
-    if (!FinalizeInstallStateBeforePublish(dictionaryVersionVerified, customDict)) {
+    if (!FinalizeInstallStateBeforePublish(dictionaryVersionVerified, customDict, dir)) {
         LOG_CRITICAL("FAIL: pre-publish install state requires repair; stopping service");
         service.shutdown();
         g_pService = nullptr;

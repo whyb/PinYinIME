@@ -1840,6 +1840,7 @@ inline bool IsCoreRuntimeFile(const std::wstring& relativePath) {
     const std::wstring name = FileName(relativePath);
     return _wcsicmp(name.c_str(), L"PinyinIME.exe") == 0 ||
            _wcsicmp(name.c_str(), L"PinyinIMETSF.dll") == 0 ||
+           _wcsicmp(name.c_str(), L"PinyinIMETSF32.dll") == 0 ||
            _wcsicmp(name.c_str(), L"PinyinIMEDictService.exe") == 0 ||
            _wcsicmp(name.c_str(), L"dict_compiler.exe") == 0 ||
            _wcsicmp(name.c_str(), L"uninstaller.exe") == 0;

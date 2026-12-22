@@ -37,7 +37,7 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo.
-echo [2/2] Building Release and packaging installer...
+echo [2/2] Building Release (x64 + x86 TSF) and packaging installer...
 cmake --build build --config Release --target package_installer
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Build failed!
@@ -46,11 +46,15 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 for %%F in (
+    "build\Release\PinyinIMETSF.dll"
+    "build\x86_tsf\Release\PinyinIMETSF32.dll"
     "build\Release\cn_dicts\symbols_v.yaml"
     "build\Release\cn_dicts\symbols_caps_v.yaml"
     "build\Release\cn_dicts\emoji.txt"
     "build\Release\cn_dicts\others.txt"
     "build\Release\cn_dicts\Twemoji.Mozilla.ttf"
+    "build\package\PinyinIME\PinyinIMETSF.dll"
+    "build\package\PinyinIME\PinyinIMETSF32.dll"
     "build\package\PinyinIME\cn_dicts\symbols_v.yaml"
     "build\package\PinyinIME\cn_dicts\symbols_caps_v.yaml"
     "build\package\PinyinIME\cn_dicts\emoji.txt"
@@ -72,7 +76,8 @@ for %%F in (
 echo.
 echo ==========================================
 echo   Build OK ^^!
-echo   DLL:         build\Release\PinyinIMETSF.dll
+echo   DLL x64:     build\Release\PinyinIMETSF.dll
+echo   DLL x86:     build\x86_tsf\Release\PinyinIMETSF32.dll
 echo   Settings:    build\Release\PinyinIME.exe
 echo   Service:     build\Release\PinyinIMEDictService.exe
 echo   Uninstaller: build\Release\uninstaller.exe

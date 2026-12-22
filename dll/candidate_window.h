@@ -362,6 +362,62 @@ public:
         return tryGetUiaCaretPosition(out);
     }
 
+    // Last-resort anchor for legacy TSF/CUAS hosts whose context view has no
+    // HWND, no layout, no Win32 caret and no UIA caret (for example old QQ
+    // windowless chat controls). Prefer the last known caret, then the mouse
+    // cursor (the user normally just clicked the input), then a safe interior
+    // point of the foreground client area. Never return an invented corner.
+    bool tryGetFallbackAnchor(POINT* out) {
+        if (!out) return false;
+
+        candidate_position::FallbackAnchorInput input;
+        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vw > 0 && vh > 0) {
+            input.hasDisplayBounds = true;
+            input.displayBounds = RECT{vx, vy, vx + vw, vy + vh};
+        }
+
+        POINT last{};
+        if (m_anchorValid && candidate_position::IsPointOnDisplay(m_anchor)) {
+            last = m_anchor;
+            input.hasLastValidAnchor = true;
+            input.lastValidAnchor = last;
+        } else if (m_tsfAnchors.TryComposition(&last) &&
+                   candidate_position::IsPointOnDisplay(last)) {
+            input.hasLastValidAnchor = true;
+            input.lastValidAnchor = last;
+        } else if (m_tsfAnchors.TryPreComposition(&last) &&
+                   candidate_position::IsPointOnDisplay(last)) {
+            input.hasLastValidAnchor = true;
+            input.lastValidAnchor = last;
+        }
+
+        POINT cursor{};
+        if (GetCursorPos(&cursor)) {
+            input.hasMouseCursor = true;
+            input.mouseCursor = cursor;
+        }
+
+        if (HWND foreground = GetForegroundWindow()) {
+            RECT client{};
+            if (GetClientRect(foreground, &client)) {
+                POINT topLeft{client.left, client.top};
+                POINT bottomRight{client.right, client.bottom};
+                if (ClientToScreen(foreground, &topLeft) &&
+                    ClientToScreen(foreground, &bottomRight)) {
+                    input.hasForegroundClientRect = true;
+                    input.foregroundClientRect =
+                        RECT{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+                }
+            }
+        }
+
+        return candidate_position::SelectFallbackAnchor(input, out);
+    }
+
     // Degraded typing must not repaint the stale candidate page (that would
     // repeat OpenCC/formatting work). Still keep the old window physically
     // attached to the moving TSF caret.
@@ -536,10 +592,9 @@ public:
         POINT caretPt{};
         if (tryGetCaretPosition(&caretPt)) {
             if (!updateMonitorBounds(caretPt)) return;
-        } else if (!m_anchorValid ||
-                   !candidate_position::IsPointOnDisplay(m_anchor)) {
-            // Never display at an invented screen corner. The next edit
-            // session will retry once TSF has a valid caret measurement.
+        } else if (!tryGetFallbackAnchor(&caretPt) ||
+                   !updateMonitorBounds(caretPt)) {
+            // No trustworthy TSF/GUI/UIA/foreground/cursor source exists.
             return;
         }
 

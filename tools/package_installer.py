@@ -12,6 +12,7 @@ TRAILER_MAGIC = b"PYIME_SETUP_V1!!"
 REQUIRED = {
     "PinyinIME.exe",
     "PinyinIMETSF.dll",
+    "PinyinIMETSF32.dll",
     "PinyinIMEDictService.exe",
     "dict_compiler.exe",
     "uninstaller.exe",
@@ -27,6 +28,30 @@ REQUIRED = {
     "TWEMOJI_LICENSE.md",
 }
 
+# The x64 setup always ships both TSF text-service DLLs side by side.
+EXPECTED_PE_MACHINES = {
+    "PinyinIMETSF.dll": 0x8664,
+    "PinyinIMETSF32.dll": 0x14C,
+}
+
+
+def pe_machine(path: Path) -> int:
+    with path.open("rb") as handle:
+        if handle.read(2) != b"MZ":
+            raise SystemExit(f"payload file is not a PE image: {path}")
+        handle.seek(0x3C)
+        offset_bytes = handle.read(4)
+        if len(offset_bytes) != 4:
+            raise SystemExit(f"payload file has a truncated DOS header: {path}")
+        pe_offset = struct.unpack("<I", offset_bytes)[0]
+        handle.seek(pe_offset)
+        if handle.read(4) != b"PE\0\0":
+            raise SystemExit(f"payload file has an invalid PE header: {path}")
+        machine_bytes = handle.read(2)
+        if len(machine_bytes) != 2:
+            raise SystemExit(f"payload file has a truncated PE machine field: {path}")
+        return struct.unpack("<H", machine_bytes)[0]
+
 
 def collect_files(stage: Path) -> list[tuple[str, Path]]:
     files: list[tuple[str, Path]] = []
@@ -37,6 +62,14 @@ def collect_files(stage: Path) -> list[tuple[str, Path]]:
     missing = sorted(name for name in REQUIRED if name.lower() not in names)
     if missing:
         raise SystemExit(f"payload is missing required files: {', '.join(missing)}")
+    files_by_name = {name.lower(): path for name, path in files}
+    for name, expected in EXPECTED_PE_MACHINES.items():
+        actual = pe_machine(files_by_name[name.lower()])
+        if actual != expected:
+            raise SystemExit(
+                f"payload {name} has PE machine 0x{actual:04x}, "
+                f"expected 0x{expected:04x}"
+            )
     professional_tsv = [
         name for name, _ in files
         if name.startswith("professional_dicts/") and name.lower().endswith(".tsv")

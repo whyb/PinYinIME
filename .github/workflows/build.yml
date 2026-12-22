@@ -96,7 +96,7 @@ jobs:
         shell: pwsh
         run: |
           cmake --build build --config Release --target `
-            PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler `
+            PinyinIME PinyinIMETSF PinyinIMETSF32 PinyinIMEDictService dict_compiler `
             PinyinIMEInstaller PinyinIMEUninstaller
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -118,6 +118,27 @@ jobs:
           foreach ($name in @("README.md", "LICENSE")) {
             if (!(Test-Path (Join-Path $proDicts $name))) {
               throw "missing build professional_dicts resource: $name"
+            }
+          }
+
+          $tsfDlls = @(
+            @{ Path = "build\Release\PinyinIMETSF.dll"; Machine = 0x8664 },
+            @{ Path = "build\x86_tsf\Release\PinyinIMETSF32.dll"; Machine = 0x14C }
+          )
+          foreach ($item in $tsfDlls) {
+            if (!(Test-Path $item.Path)) { throw "missing TSF DLL: $($item.Path)" }
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path $item.Path))
+            if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+              throw "invalid PE image: $($item.Path)"
+            }
+            $peOffset = [int][BitConverter]::ToUInt32($bytes, 0x3C)
+            if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or
+                $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+              throw "invalid PE header: $($item.Path)"
+            }
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne $item.Machine) {
+              throw "$($item.Path) has PE machine 0x$($machine.ToString('x4')), expected 0x$($item.Machine.ToString('x4'))"
             }
           }
 
@@ -189,6 +210,11 @@ jobs:
           }
           if (!(Test-Path "build\package\PinyinIME\TWEMOJI_LICENSE.md")) {
             throw "missing packaged Twemoji license"
+          }
+          foreach ($name in @("PinyinIMETSF.dll", "PinyinIMETSF32.dll")) {
+            if (!(Test-Path (Join-Path "build\package\PinyinIME" $name))) {
+              throw "missing packaged TSF DLL: $name"
+            }
           }
 
           $packagedProDicts = "build\package\PinyinIME\professional_dicts"

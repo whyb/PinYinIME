@@ -65,8 +65,12 @@ std::wstring UnregisterInputMethodComponents(const std::wstring& installDir) {
             RegCloseKey(runKey);
         }
     }
-    if (FAILED(UnregisterTSFProfile())) {
-        appendWarning(L"TSF 输入法配置未能完全注销");
+    const TsfRegistrationResult registration = UnregisterTsfInstallation(installDir);
+    if (FAILED(registration.x64)) {
+        appendWarning(L"64 位 TSF / COM 注册未能完全注销");
+    }
+    if (FAILED(registration.x86)) {
+        appendWarning(L"32 位 TSF / COM 注册未能完全注销");
     }
 
     wchar_t clsid[64] = {};
@@ -120,6 +124,7 @@ bool PerformUninstall(const std::wstring& requestedDirectory, bool preserveData,
         pinyin_paths::JoinPath(installDir, L"PinyinIME.exe"),
         pinyin_paths::JoinPath(installDir, L"PinyinIMEDictService.exe"),
         pinyin_paths::JoinPath(installDir, L"PinyinIMETSF.dll"),
+        pinyin_paths::JoinPath(installDir, L"PinyinIMETSF32.dll"),
         pinyin_paths::JoinPath(installDir, L"uninstaller.exe")
     };
     RestartManagerSession restartManager;
