@@ -148,17 +148,28 @@ try {
     Assert-Test ($uninstallerText.Contains('for /l %i in (1,1,30)')) 'Uninstaller contains retrying cmd self-delete helper'
 
     $source = [IO.File]::ReadAllText((Join-Path $repo 'installer\installer_common.h'), [Text.Encoding]::UTF8)
-    $start = $source.IndexOf('TASKDIALOG_BUTTON installButtons[]')
-    $end = $source.IndexOf('TASKDIALOG_BUTTON uninstallButtons[]')
-    $installButtons = $source.Substring($start, $end - $start)
-    Assert-Test ($installButtons.Contains('继续安装，重启后生效')) 'Installer occupancy dialog has deferred install action'
-    Assert-Test ($installButtons.Contains('关闭程序并重试')) 'Installer occupancy dialog has graceful close and retry action'
+    $installStart = $source.IndexOf('TASKDIALOG_BUTTON installButtons[]')
+    $uninstallStart = $source.IndexOf('TASKDIALOG_BUTTON uninstallButtons[]')
+    $contentStart = $source.IndexOf('std::wstring content =', $uninstallStart)
+    $installButtons = $source.Substring($installStart, $uninstallStart - $installStart)
+    $uninstallButtons = $source.Substring($uninstallStart, $contentStart - $uninstallStart)
+    Assert-Test ($installButtons.Contains('延后生效(需要重启)')) 'Installer occupancy dialog has deferred action'
+    Assert-Test ($installButtons.Contains('关闭应用并强行替换(无需重启)')) 'Installer occupancy dialog has close-and-force-replace action'
+    Assert-Test (-not $installButtons.Contains('继续安装，重启后生效')) 'Installer occupancy dialog removes old deferred wording'
+    Assert-Test (-not $installButtons.Contains('关闭程序并重试')) 'Installer occupancy dialog removes old retry wording'
+    Assert-Test ($uninstallButtons.Contains('延后生效(需要重启)')) 'Uninstaller occupancy dialog has deferred action'
+    Assert-Test ($uninstallButtons.Contains('关闭应用并强行卸载(无需重启)')) 'Uninstaller occupancy dialog has close-and-force-uninstall action'
+    Assert-Test (-not $uninstallButtons.Contains('忽略')) 'Uninstaller occupancy dialog removes old ignore wording'
+    Assert-Test (-not $uninstallButtons.Contains('强制结束')) 'Uninstaller occupancy dialog removes old force-end wording'
     Assert-Test (-not $source.Contains('installExplorerButtons')) 'Installer occupancy dialog does not add a force-explorer button'
-    Assert-Test (-not $source.Contains('强制结束资源管理器')) 'Force-explorer action is merged into close-and-retry'
+    Assert-Test (-not $source.Contains('强制结束资源管理器')) 'Force-explorer action is merged into close-and-force-replace'
     Assert-Test (-not $installButtons.Contains('忽略')) 'Installer occupancy dialog does not expose ignore'
     Assert-Test ($source.Contains('config.nDefaultButton = uninstallMode ? 1001 : 1004')) 'Deferred install is the default occupancy action'
-    Assert-Test ($source.Contains('立即强制结束 explorer.exe，并温和关闭其他程序') -and $source.Contains('按原用户重新启动')) 'Explorer force-restart prompt describes user-preserving restart'
-    Assert-Test ($source.Contains('if (!uninstallMode && explorerPresent)')) 'Close-and-retry dispatches explorer-containing lists to the force-restart path'
+    $unsavedWarnings = ([regex]::Matches($source, [regex]::Escape('点击前请先保存并处理好所有尚未保存的内容。'))).Count
+    Assert-Test ($unsavedWarnings -ge 2) 'Install and uninstall force-close paths warn users to handle unsaved content before clicking'
+    Assert-Test ($source.Contains('未保存的数据可能丢失')) 'Occupancy prompts explain possible data loss'
+    Assert-Test ($source.Contains('此操作会立即强制关闭 explorer.exe') -and $source.Contains('其余应用由 Restart Manager 关闭') -and $source.Contains('按原用户重新启动')) 'Explorer force-restart prompt describes user-preserving restart'
+    Assert-Test ($source.Contains('if (!uninstallMode && explorerPresent)')) 'Close-and-force-replace dispatches explorer-containing lists to the force-restart path'
     Assert-Test ($source.Contains('CaptureExplorerRestartTargets') -and $source.Contains('DuplicateTokenEx')) 'Installer captures explorer user identity before termination'
     Assert-Test ($source.Contains('CreateProcessAsUserW') -and $source.Contains('CreateProcessWithTokenW')) 'Installer relaunches explorer using captured identity'
     Assert-Test ($source.Contains('GetWindowsDirectoryW') -and -not ($source -match '(?i)C:\\Windows\\explorer\.exe')) 'Explorer path is resolved without assuming C:'

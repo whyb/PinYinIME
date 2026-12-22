@@ -1565,13 +1565,13 @@ public:
             const bool explorerPresent = ContainsExplorerProcess(relevant);
             const std::wstring list = BuildOccupiedProcessList(relevant);
             TASKDIALOG_BUTTON installButtons[] = {
-                { 1004, L"继续安装，重启后生效" },
-                { 1001, L"关闭程序并重试" }
+                { 1004, L"延后生效(需要重启)" },
+                { 1001, L"关闭应用并强行替换(无需重启)" }
             };
             TASKDIALOG_BUTTON uninstallButtons[] = {
                 { 1001, L"重试" },
-                { 1003, L"忽略" },
-                { 1002, L"强制结束" }
+                { 1003, L"延后生效(需要重启)" },
+                { 1002, L"关闭应用并强行卸载(无需重启)" }
             };
             std::wstring content =
                 L"以下程序正在使用极简拼音输入法：\n\n" + list;
@@ -1581,32 +1581,36 @@ public:
             }
             if (uninstallMode) {
                 content +=
-                    L"\n重试：不关闭进程、不删除任何文件，只重新检查占用。\n"
-                    L"忽略：继续卸载，占用文件将在下次重启 Windows 时自动删除。\n"
-                    L"强制结束：立即强制终止这些程序";
+                    L"\n重试：不关闭任何应用，也不删除文件，只重新检查占用。\n"
+                    L"延后生效(需要重启)：继续卸载，不关闭上述应用；\n"
+                    L"占用文件将在下次重启 Windows 时自动删除。\n"
+                    L"关闭应用并强行卸载(无需重启)：\n"
+                    L"点击前请先保存并处理好所有尚未保存的内容。\n"
+                    L"此操作会立即强制关闭上述应用";
                 if (explorerPresent) {
                     content +=
-                        L"；其中 explorer.exe 会在卸载文件删除完成后"
-                        L"按原用户重新启动";
+                        L"（其中 explorer.exe 会在卸载文件删除完成后"
+                        L"按原用户重新启动）";
                 }
                 content +=
                     L"，未保存的数据可能丢失。\n"
                     L"取消：取消卸载，卸载不会完成。";
             } else {
                 content +=
-                    L"\n继续安装，重启后生效：不会强制关闭正在运行的程序；"
+                    L"\n延后生效(需要重启)：不会关闭正在运行的应用；\n"
                     L"相关组件将在重启 Windows 后完成更新。\n"
-                    L"关闭程序并重试：";
+                    L"关闭应用并强行替换(无需重启)：\n"
+                    L"点击前请先保存并处理好所有尚未保存的内容。\n";
                 if (explorerPresent) {
                     content +=
-                        L"立即强制结束 explorer.exe，并温和关闭其他程序；"
-                        L"explorer.exe 会在安装替换完成后"
-                        L"按原用户重新启动，"
-                        L"未保存的数据可能丢失。\n";
+                        L"此操作会立即强制关闭 explorer.exe，"
+                        L"其余应用由 Restart Manager 关闭；\n"
+                        L"安装文件替换完成后，explorer.exe 会按原用户重新启动，"
+                        L"其余应用会自动重新打开。未保存的数据可能丢失。\n";
                 } else {
                     content +=
-                        L"由 Restart Manager 温和关闭上述程序，"
-                        L"安装完成后会自动重新打开它们。\n";
+                        L"此操作会由 Restart Manager 关闭上述应用并直接替换被占用文件，\n"
+                        L"安装完成后会自动重新打开它们；未保存的数据可能丢失。\n";
                 }
                 content += L"取消：退出安装，不更改系统。";
             }
@@ -1651,7 +1655,7 @@ public:
             }
             if (selected == 1001) {
                 if (!uninstallMode && explorerPresent) {
-                    // "关闭程序并重试" is the only close action in install
+                    // "关闭应用并强行替换(无需重启)" is the only close action in install
                     // mode. When explorer.exe is in the close list, capture its
                     // live path and original user, force-close only explorer,
                     // and let Restart Manager gently close any other apps.

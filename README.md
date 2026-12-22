@@ -109,7 +109,7 @@ cmake --build build --config Release --target package_installer
 
 技术选型：安装器采用自研原生 Win32 bootstrapper，而不是 Inno Setup、WiX 或 NSIS。原因是项目需要精确产出 `installer.exe` / `uninstaller.exe`、复用现有 C++ 注册代码、保持单 EXE 自包含、自定义现代页面，并直接控制 Restart Manager 与 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`；同时该方案只依赖 Windows SDK/CMake，天然适合 GitHub Actions。
 
-覆盖安装检测到文件被占用时，默认提供“继续安装，重启后生效”，不会主动强制结束进程；“关闭程序并重试”在占用列表不包含 `explorer.exe` 时使用 Restart Manager 温和关闭并重新打开应用。只要关闭列表中包含 `explorer.exe`，点击“关闭程序并重试”就会自动按强制结束资源管理器处理：安装器会在终止前捕获其实际可执行路径和原用户进程令牌，强制结束其中的 `explorer.exe`（其他程序仍由 Restart Manager 温和关闭），完成文件替换后再以同一用户重新启动 `explorer.exe`，且不假定系统盘为 `C:`。延迟安装会把 EXE/DLL/服务等核心组件作为一组暂存，将状态记录到 `%ProgramData%\PinyinIME\install-state.ini`，重启后由 SYSTEM 词库服务校验文件指纹、重建词库并清除待重启状态。
+覆盖安装检测到文件被占用时，默认提供“延后生效(需要重启)”，不会主动关闭正在运行的应用；选择“关闭应用并强行替换(无需重启)”前，界面会明确提醒先保存并处理好尚未保存的内容，确认后才会关闭占用应用并直接替换文件。占用列表不包含 `explorer.exe` 时使用 Restart Manager 关闭并重新打开应用。只要关闭列表中包含 `explorer.exe`，选择“关闭应用并强行替换(无需重启)”就会自动按强制关闭资源管理器处理：安装器会在终止前捕获其实际可执行路径和原用户进程令牌，强制结束其中的 `explorer.exe`（其他程序仍由 Restart Manager 关闭），完成文件替换后再以同一用户重新启动 `explorer.exe`，且不假定系统盘为 `C:`。延迟安装会把 EXE/DLL/服务等核心组件作为一组暂存，将状态记录到 `%ProgramData%\PinyinIME\install-state.ini`，重启后由 SYSTEM 词库服务校验文件指纹、重建词库并清除待重启状态。
 
 所有产物均静态链接 CRT (`/MT`)，无需安装任何运行时。WhybPinyinDict 数据通过 Git submodule 固定版本引入，遵循 GPL-3.0 许可；原始 `README.md` 与 `LICENSE` 会随 `professional_dicts/` 一并分发。
 
@@ -127,7 +127,7 @@ cmake --build build --config Release --target package_installer
 ### 安装
 1. 运行 `PinyinIME-Setup-vX.Y.Z.exe`，安装器会自动请求 UAC 管理员权限
 2. 检查或自定义安装目录；已有安装会自动进入覆盖升级流程
-3. 安装器会显示真实复制进度，并自动编译词库、注册 COM/TSF、创建全用户启动任务、启动后台服务；若核心组件被占用，可选择重启后生效
+3. 安装器会显示真实复制进度，并自动编译词库、注册 COM/TSF、创建全用户启动任务、启动后台服务；若核心组件被占用，可选择“延后生效(需要重启)”或“关闭应用并强行替换(无需重启)”
 4. 若提示需要重启，可选择“立即重启计算机”或“稍后重启”；稍后重启时安装状态会被保留，并在下次运行安装器或 SYSTEM 服务启动后继续校验
 5. 完成后可勾选“启动设置程序”
 6. 使用 **Win+Space** 切换到 PinyinIME
@@ -136,7 +136,7 @@ cmake --build build --config Release --target package_installer
 - 设置页底部的“卸载此输入法”会先二次确认，再启动安装目录中的 `uninstaller.exe`。
 - 也可以从 Windows“应用和功能”或开始菜单中的卸载快捷方式运行卸载程序。
 - 卸载确认页默认不勾选“保留用户设置和词库”；勾选后只删除程序文件，未勾选则同时删除 `%ProgramData%\PinyinIME`。
-- 卸载时若文件被占用且用户选择“强制结束”，其中被关闭的 `explorer.exe` 会在卸载文件删除完成后，按终止前捕获的实际路径和原用户令牌重新启动，不假定系统盘为 `C:`。
+- 卸载时若文件被占用，可选择“延后生效(需要重启)”或“关闭应用并强行卸载(无需重启)”；选择强行卸载前界面会提醒先保存并处理好尚未保存的内容，其中被关闭的 `explorer.exe` 会在卸载文件删除完成后，按终止前捕获的实际路径和原用户令牌重新启动，不假定系统盘为 `C:`。
 
 ---
 
