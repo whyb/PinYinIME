@@ -40,7 +40,10 @@ public:
         return m_professionalDictionaryMask;
     }
 
-    DictClient() = default;
+    const IpcEndpoint& endpoint() const { return m_endpoint; }
+
+    DictClient()
+        : m_endpoint(ResolveDefaultIpcEndpoint()), m_ipc(m_endpoint) {}
     explicit DictClient(const IpcEndpoint& endpoint)
         : m_endpoint(endpoint), m_ipc(endpoint) {}
 

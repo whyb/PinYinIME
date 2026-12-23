@@ -38,6 +38,108 @@ using DllGetClassObjectFn =
     HRESULT (STDAPICALLTYPE*)(REFCLSID, REFIID, LPVOID*);
 using DllCanUnloadNowFn = HRESULT (STDAPICALLTYPE*)();
 
+// Minimal TSF manager used to exercise ActivateEx/Deactivate without a real
+// document. It intentionally implements only the interfaces ActivateEx queries;
+// missing optional sinks are reported through E_NOINTERFACE.
+class FakeCompartment final : public ITfCompartment {
+public:
+    LONG m_ref = 1;
+    LONG m_value = 0;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == IID_IUnknown || riid == IID_ITfCompartment) {
+            *ppv = static_cast<ITfCompartment*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&m_ref)); }
+    ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(InterlockedDecrement(&m_ref)); }
+    HRESULT STDMETHODCALLTYPE SetValue(TfClientId, const VARIANT* value) override {
+        if (!value) return E_POINTER;
+        if (value->vt != VT_I4) return E_INVALIDARG;
+        m_value = value->lVal;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetValue(VARIANT* value) override {
+        if (!value) return E_POINTER;
+        VariantInit(value);
+        value->vt = VT_I4;
+        value->lVal = m_value;
+        return S_OK;
+    }
+};
+
+class FakeThreadMgr final : public ITfThreadMgrEx, public ITfCompartmentMgr {
+public:
+    FakeCompartment m_conversion;
+    LONG m_ref = 1;
+    DWORD m_activeFlags = 0;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == IID_IUnknown || riid == IID_ITfThreadMgr) {
+            *ppv = static_cast<ITfThreadMgr*>(static_cast<ITfThreadMgrEx*>(this));
+        } else if (riid == IID_ITfThreadMgrEx) {
+            *ppv = static_cast<ITfThreadMgrEx*>(this);
+        } else if (riid == IID_ITfCompartmentMgr) {
+            *ppv = static_cast<ITfCompartmentMgr*>(this);
+        } else {
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&m_ref)); }
+    ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(InterlockedDecrement(&m_ref)); }
+
+    HRESULT STDMETHODCALLTYPE Activate(TfClientId* tid) override { if (tid) *tid = 1; return S_OK; }
+    HRESULT STDMETHODCALLTYPE Deactivate() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE CreateDocumentMgr(ITfDocumentMgr** dim) override { if (dim) *dim = nullptr; return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumDocumentMgrs(IEnumTfDocumentMgrs** e) override { if (e) *e = nullptr; return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetFocus(ITfDocumentMgr** dim) override { if (dim) *dim = nullptr; return S_FALSE; }
+    HRESULT STDMETHODCALLTYPE SetFocus(ITfDocumentMgr*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE AssociateFocus(HWND, ITfDocumentMgr*, ITfDocumentMgr** prev) override { if (prev) *prev = nullptr; return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE IsThreadFocus(BOOL* focused) override { if (focused) *focused = FALSE; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetFunctionProvider(REFCLSID, ITfFunctionProvider** provider) override { if (provider) *provider = nullptr; return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumFunctionProviders(IEnumTfFunctionProviders** e) override { if (e) *e = nullptr; return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetGlobalCompartment(ITfCompartmentMgr** mgr) override { if (mgr) *mgr = nullptr; return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ActivateEx(TfClientId* tid, DWORD) override { if (tid) *tid = 1; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetActiveFlags(DWORD* flags) override { if (flags) *flags = m_activeFlags; return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE GetCompartment(REFGUID guid, ITfCompartment** compartment) override {
+        if (!compartment) return E_POINTER;
+        *compartment = nullptr;
+        if (guid != GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) return E_FAIL;
+        m_conversion.AddRef();
+        *compartment = &m_conversion;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ClearCompartment(TfClientId, REFGUID) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE EnumCompartments(IEnumGUID** e) override { if (e) *e = nullptr; return E_NOTIMPL; }
+};
+
+BOOL CALLBACK FindCandidateWindowProc(HWND hwnd, LPARAM lParam) {
+    wchar_t className[64] = {};
+    if (GetClassNameW(hwnd, className, ARRAYSIZE(className)) > 0 &&
+        wcscmp(className, L"PinyinIMECandidateDLL") == 0) {
+        *reinterpret_cast<bool*>(lParam) = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+bool ThreadHasCandidateWindow() {
+    bool found = false;
+    EnumThreadWindows(GetCurrentThreadId(), FindCandidateWindowProc,
+                      reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -179,6 +281,68 @@ int wmain(int argc, wchar_t** argv) {
         displayEnum = nullptr;
     }
     Expect(canUnload() == S_OK, "DLL becomes unloadable after final COM object release");
+
+    // ── Activation / UI-less / conversion-mode regression tests ─────────────
+    {
+        IClassFactory* activationFactory = nullptr;
+        hr = getClassObject(
+            CLSID_PinyinIME, __uuidof(IClassFactory),
+            reinterpret_cast<void**>(&activationFactory));
+        Expect(SUCCEEDED(hr) && activationFactory != nullptr,
+               "activation test factory created");
+
+        auto activateOne = [&](DWORD flags, DWORD threadFlags, LONG initialMode) {
+            FakeThreadMgr manager;
+            manager.m_activeFlags = threadFlags;
+            manager.m_conversion.m_value = initialMode;
+
+            IUnknown* service = nullptr;
+            ITfTextInputProcessorEx* processor = nullptr;
+            HRESULT createHr = activationFactory
+                ? activationFactory->CreateInstance(
+                      nullptr, __uuidof(IUnknown), reinterpret_cast<void**>(&service))
+                : E_FAIL;
+            Expect(SUCCEEDED(createHr) && service != nullptr,
+                   "activation test service created");
+            if (service) {
+                createHr = service->QueryInterface(
+                    __uuidof(ITfTextInputProcessorEx), reinterpret_cast<void**>(&processor));
+                Expect(SUCCEEDED(createHr) && processor != nullptr,
+                       "activation test service exposes ITfTextInputProcessorEx");
+            }
+
+            Expect(!ThreadHasCandidateWindow(),
+                   "no candidate window before ActivateEx");
+            if (processor) {
+                const HRESULT activateHr = processor->ActivateEx(&manager, 7, flags);
+                Expect(SUCCEEDED(activateHr), "ActivateEx succeeds with fake TSF manager");
+                const bool uiLess = ((flags | threadFlags) & TF_TMAE_UIELEMENTENABLEDONLY) != 0;
+                Expect(ThreadHasCandidateWindow() != uiLess,
+                       "normal activation creates candidate window and UI-less activation defers it");
+                if (!uiLess) {
+                    Expect((manager.m_conversion.m_value & TF_CONVERSIONMODE_NATIVE) != 0,
+                           "ActivateEx forces native Chinese conversion mode");
+                }
+                Expect((manager.m_conversion.m_value & TF_CONVERSIONMODE_FULLSHAPE) ==
+                           (initialMode & TF_CONVERSIONMODE_FULLSHAPE),
+                       "ActivateEx preserves the full-shape bit");
+                const HRESULT deactivateHr = processor->Deactivate();
+                Expect(SUCCEEDED(deactivateHr), "Deactivate succeeds");
+                Expect(!ThreadHasCandidateWindow(),
+                       "Deactivate destroys the candidate window");
+                processor->Release();
+            }
+            if (service) service->Release();
+        };
+
+        activateOne(0, 0, TF_CONVERSIONMODE_FULLSHAPE);
+        activateOne(TF_TMAE_UIELEMENTENABLEDONLY, 0, 0);
+        activateOne(0, TF_TMAE_UIELEMENTENABLEDONLY, 0);
+
+        if (activationFactory) activationFactory->Release();
+        Expect(canUnload() == S_OK,
+               "DLL becomes unloadable after activation regression services release");
+    }
 
     FreeLibrary(module);
     return failures == 0 ? 0 : 1;

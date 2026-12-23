@@ -17,11 +17,15 @@ set(PINYINIME_DISPLAY_VERSION "${PINYINIME_VERSION_TAG}" CACHE STRING "PinyinIME
 project(PinyinIME VERSION ${PINYINIME_VERSION_NUMERIC} LANGUAGES CXX)
 
 option(PINYINIME_X86_SUBBUILD
-    "Internal: configure only the 32-bit TSF DLL subbuild" OFF)
+    "Internal: configure only the 32-bit TSF/IMM32 subbuild" OFF)
 set(PINYINIME_TSF_OUTPUT_FILE "" CACHE FILEPATH
     "Internal: staged output path for the 32-bit TSF DLL subbuild")
 set(PINYINIME_X86_TSF_DLL "" CACHE FILEPATH
     "Optional prebuilt PinyinIMETSF32.dll to package instead of auto-building it")
+set(PINYINIME_X86_IMM32_IME "" CACHE FILEPATH
+    "Optional prebuilt PinyinIMEIMM32.ime to package instead of auto-building it")
+set(PINYINIME_IMM32_OUTPUT_FILE "" CACHE FILEPATH
+    "Internal: staged output path for the 32-bit IMM32 IME subbuild")
 
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
 configure_file(
@@ -146,6 +150,7 @@ set(DLL_HEADERS
     ${SHARED_HEADERS}
     dll/class_factory.h
     dll/text_service.h
+    dll/tsf_trace.h
     dll/candidate_ui_element.h
     dll/input_session.h
     dll/candidate_meta.h
@@ -237,6 +242,62 @@ else()
             "$<TARGET_FILE_DIR:PinyinIMETSF>/cn_dicts"
         COMMENT "Copying rime-ice dictionaries to DLL output..."
     )
+endif()
+
+# ==================== IMM32: PinyinIMEIMM32.ime ====================
+# Independent 32-bit traditional IMM32 IME (x86 only). It shares the existing
+# PinyinEngine, IPC client, dictionary service and OpenCC runtime, but does not
+# link the TSF/COM entry points and is never registered as PinyinIMETSF32.dll.
+if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(IMM32_SOURCES
+        imm32/imm32_exports.cpp
+        imm32/imm32_context.cpp
+        imm32/imm32_ime.cpp
+        imm32/imm32_candidate.cpp
+        imm32/imm32_composition.cpp
+        dll/input_session.cpp
+        dll/syllable_graph.cpp
+        dll/lattice_decoder.cpp
+        dll/incremental_decoder.cpp
+        dll/candidate_assembler.cpp
+        dll/composition_controller.cpp
+        dll/context_model.cpp
+        dll/opencc_converter.cpp
+        dll/smart_candidate_decorator.cpp
+        dll/symbols_v_repository.cpp
+        imm32/PinyinIMEIMM32.def
+    )
+    add_library(PinyinIMEIMM32 SHARED ${IMM32_SOURCES})
+    target_include_directories(PinyinIMEIMM32 PRIVATE
+        ${CMAKE_BINARY_DIR}/generated
+        ${CMAKE_SOURCE_DIR}/imm32
+        ${CMAKE_SOURCE_DIR}/dll
+        ${CMAKE_SOURCE_DIR}/shared
+        ${CMAKE_SOURCE_DIR}
+    )
+    target_link_libraries(PinyinIMEIMM32 PRIVATE
+        imm32 user32 gdi32 kernel32 advapi32 OpenCC::OpenCC
+    )
+    set_target_properties(PinyinIMEIMM32 PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        OUTPUT_NAME "PinyinIMEIMM32"
+        SUFFIX ".ime"
+    )
+    if(PINYINIME_X86_SUBBUILD)
+        if(NOT PINYINIME_IMM32_OUTPUT_FILE)
+            message(FATAL_ERROR "PINYINIME_IMM32_OUTPUT_FILE is required for an x86 subbuild")
+        endif()
+        get_filename_component(PINYINIME_IMM32_OUTPUT_DIR
+            "${PINYINIME_IMM32_OUTPUT_FILE}" DIRECTORY)
+        add_custom_command(TARGET PinyinIMEIMM32 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${PINYINIME_IMM32_OUTPUT_DIR}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:PinyinIMEIMM32>"
+                "${PINYINIME_IMM32_OUTPUT_FILE}"
+            COMMENT "Staging 32-bit PinyinIMEIMM32.ime..."
+            VERBATIM
+        )
+    endif()
 endif()
 
 # ==================== EXE: PinyinIME.exe ====================
@@ -588,20 +649,29 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(PINYINIME_X86_TSF_STAGE "${CMAKE_BINARY_DIR}/x86_tsf")
     set(PINYINIME_X86_BUILD_DIR "${CMAKE_BINARY_DIR}/x86")
 
-    if(PINYINIME_X86_TSF_DLL)
+    if(PINYINIME_X86_TSF_DLL AND PINYINIME_X86_IMM32_IME)
         get_filename_component(PINYINIME_X86_TSF_DLL_ABS
             "${PINYINIME_X86_TSF_DLL}" ABSOLUTE)
+        get_filename_component(PINYINIME_X86_IMM32_IME_ABS
+            "${PINYINIME_X86_IMM32_IME}" ABSOLUTE)
         if(NOT EXISTS "${PINYINIME_X86_TSF_DLL_ABS}")
             message(FATAL_ERROR
                 "PINYINIME_X86_TSF_DLL does not exist: ${PINYINIME_X86_TSF_DLL_ABS}")
         endif()
+        if(NOT EXISTS "${PINYINIME_X86_IMM32_IME_ABS}")
+            message(FATAL_ERROR
+                "PINYINIME_X86_IMM32_IME does not exist: ${PINYINIME_X86_IMM32_IME_ABS}")
+        endif()
         add_custom_target(PinyinIMETSF32
             COMMAND ${CMAKE_COMMAND} -E echo
                 "Using prebuilt 32-bit TSF DLL: ${PINYINIME_X86_TSF_DLL_ABS}"
-            DEPENDS "${PINYINIME_X86_TSF_DLL_ABS}"
+            COMMAND ${CMAKE_COMMAND} -E echo
+                "Using prebuilt 32-bit IMM32 IME: ${PINYINIME_X86_IMM32_IME_ABS}"
+            DEPENDS "${PINYINIME_X86_TSF_DLL_ABS}" "${PINYINIME_X86_IMM32_IME_ABS}"
             VERBATIM
         )
         set(PINYINIME_PACKAGED_X86_TSF_DLL "${PINYINIME_X86_TSF_DLL_ABS}")
+        set(PINYINIME_PACKAGED_X86_IMM32_IME "${PINYINIME_X86_IMM32_IME_ABS}")
         set(PINYINIME_X86_TSF_READY TRUE)
     elseif(MSVC AND CMAKE_GENERATOR MATCHES "^Visual Studio")
         set(PINYINIME_X86_CONFIGURE_ARGS
@@ -611,6 +681,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8)
             -A Win32
             -DPINYINIME_X86_SUBBUILD=ON
             "-DPINYINIME_TSF_OUTPUT_FILE=${PINYINIME_X86_TSF_STAGE}/$<CONFIG>/PinyinIMETSF32.dll"
+            "-DPINYINIME_IMM32_OUTPUT_FILE=${PINYINIME_X86_TSF_STAGE}/$<CONFIG>/PinyinIMEIMM32.ime"
             "-DPython3_EXECUTABLE=${Python3_EXECUTABLE}"
         )
         if(CMAKE_GENERATOR_TOOLSET)
@@ -624,12 +695,14 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8)
         add_custom_target(PinyinIMETSF32
             COMMAND ${CMAKE_COMMAND} ${PINYINIME_X86_CONFIGURE_ARGS}
             COMMAND ${CMAKE_COMMAND} --build "${PINYINIME_X86_BUILD_DIR}"
-                --config $<CONFIG> --target PinyinIMETSF
-            COMMENT "Building 32-bit PinyinIMETSF32.dll (Win32)..."
+                --config $<CONFIG> --target PinyinIMETSF --target PinyinIMEIMM32
+            COMMENT "Building 32-bit PinyinIMETSF32.dll and PinyinIMEIMM32.ime (Win32)..."
             VERBATIM
         )
         set(PINYINIME_PACKAGED_X86_TSF_DLL
             "${PINYINIME_X86_TSF_STAGE}/$<CONFIG>/PinyinIMETSF32.dll")
+        set(PINYINIME_PACKAGED_X86_IMM32_IME
+            "${PINYINIME_X86_TSF_STAGE}/$<CONFIG>/PinyinIMEIMM32.ime")
         set(PINYINIME_X86_TSF_READY TRUE)
     endif()
 endif()
@@ -646,6 +719,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND PINYINIME_X86_TSF_READY)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIME>" "${PINYINIME_LOCAL_STAGE}/PinyinIME.exe"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMETSF>" "${PINYINIME_LOCAL_STAGE}/PinyinIMETSF.dll"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PINYINIME_PACKAGED_X86_TSF_DLL}" "${PINYINIME_LOCAL_STAGE}/PinyinIMETSF32.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PINYINIME_PACKAGED_X86_IMM32_IME}" "${PINYINIME_LOCAL_STAGE}/PinyinIMEIMM32.ime"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMEDictService>" "${PINYINIME_LOCAL_STAGE}/PinyinIMEDictService.exe"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:dict_compiler>" "${PINYINIME_LOCAL_STAGE}/dict_compiler.exe"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMEUninstaller>" "${PINYINIME_LOCAL_STAGE}/uninstaller.exe"
@@ -675,7 +749,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND PINYINIME_X86_TSF_READY)
 elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
     add_custom_target(package_installer
         COMMAND ${CMAKE_COMMAND} -E echo
-            "ERROR: x64 packaging requires the 32-bit TSF DLL. Use a Visual Studio generator or pass -DPINYINIME_X86_TSF_DLL=<path>."
+            "ERROR: x64 packaging requires the 32-bit TSF DLL and IMM32 IME. Use a Visual Studio generator or pass -DPINYINIME_X86_TSF_DLL=<path> and -DPINYINIME_X86_IMM32_IME=<path>."
         COMMAND cmd /c exit 1
         VERBATIM
     )
@@ -1586,7 +1660,7 @@ target_include_directories(test_install_state PRIVATE
     ${CMAKE_SOURCE_DIR}
 )
 
-target_link_libraries(test_install_state PRIVATE kernel32)
+target_link_libraries(test_install_state PRIVATE kernel32 shell32)
 
 set_target_properties(test_install_state PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
@@ -1657,6 +1731,26 @@ set_target_properties(test_tsf_dll_lifetime PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
+
+if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+    # Standalone IMM32 test host: loads PinyinIMEIMM32.ime, creates real HIMC
+    # objects and an EDIT control, drives ImeProcessKey/ImeToAsciiEx, and
+    # validates standard Windows composition/candidate/result data.
+    add_executable(test_imm32_ime test/test_imm32_ime.cpp)
+    target_link_libraries(test_imm32_ime PRIVATE imm32 user32)
+    add_dependencies(test_imm32_ime PinyinIMEIMM32)
+    add_custom_command(TARGET test_imm32_ime POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIMEIMM32>"
+            "$<TARGET_FILE_DIR:test_imm32_ime>/PinyinIMEIMM32.ime"
+        COMMENT "Copying PinyinIMEIMM32.ime for standalone IMM32 test..."
+    )
+    set_target_properties(test_imm32_ime PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+    )
+endif()
 
 # Candidate window class registration must be undone with its window.
 add_executable(test_window_class_lifetime
@@ -1811,6 +1905,7 @@ endif()
 message(STATUS "PinyinIME — 三层分立架构 (DLL + Service + EXE)")
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(STATUS "  DLL:  PinyinIMETSF.dll + PinyinIMETSF32.dll (x64 + x86 TSF COM 文本服务, IPC 客户端)")
+message(STATUS "  IME:  PinyinIMEIMM32.ime      (独立 x86 传统 IMM32 输入法)")
 else()
     message(STATUS "  DLL:  PinyinIMETSF32.dll      (x86 TSF COM 文本服务, IPC 客户端)")
 endif()

@@ -72,6 +72,7 @@ public:
     // 用整个窗口底部或主屏左下角冒充光标位置。
     candidate_position::AnchorCache m_tsfAnchors;
     HWND m_viewHwnd = nullptr;
+    HWND m_lastForegroundWindow = nullptr;
 
     COLORREF getBgColor()     { return m_resolvedSettings.bgColor; }
     COLORREF getBorderColor() { return m_resolvedSettings.borderColor; }
@@ -91,6 +92,19 @@ public:
         m_tsfAnchors.Clear();
         m_viewHwnd = nullptr;
         m_anchorValid = false;
+    }
+
+    // Used by the IMM32 compatibility front-end when the host supplied a
+    // CFS_POINT/CFS_RECT composition position. This survives the foreground
+    // window change check below because it is explicitly associated with the
+    // current foreground window.
+    void setExplicitAnchor(POINT pt) {
+        if (!candidate_position::IsPointOnDisplay(pt)) return;
+        m_tsfAnchors.Clear();
+        m_viewHwnd = nullptr;
+        m_anchor = pt;
+        m_anchorValid = true;
+        m_lastForegroundWindow = GetForegroundWindow();
     }
 
     bool recordTsfCaretRect(const RECT& rc, bool preComposition) {
@@ -586,6 +600,19 @@ public:
 
     void show(const std::vector<CandidateMeta>& candidates) {
         if (!m_hwnd) return;
+
+        // A cache entry from a previous application/window is worse than no
+        // anchor at all: in a fullscreen game it can place the candidate window
+        // at the old desktop caret (often outside the game or behind it). Start
+        // a fresh anchor pass whenever the foreground window changes.
+        const HWND foreground = GetForegroundWindow();
+        if (foreground != m_lastForegroundWindow) {
+            m_tsfAnchors.Clear();
+            m_viewHwnd = nullptr;
+            m_anchorValid = false;
+            m_lastForegroundWindow = foreground;
+        }
+
         m_selectedIndex = 0;
         m_gearHovered = false;
         m_hoverIndex = -1;

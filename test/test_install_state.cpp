@@ -1,5 +1,6 @@
 // Persistence, corruption handling, and FNV-1a verification tests.
 #include <windows.h>
+#include <shellapi.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -7,6 +8,7 @@
 #include <vector>
 
 #include "../shared/install_state.h"
+#include "../shared/runtime_paths.h"
 #include "../service/service_startup.h"
 
 namespace {
@@ -334,6 +336,41 @@ int RunTests() {
           "removed state file no longer loads");
     Check(install_state::Remove(statePath, &error),
           "second removal remains idempotent");
+
+    {
+        const std::wstring rawDir = L"C:\\Program Files\\PinyinIME\\";
+        const std::wstring trimmed =
+            pinyin_paths::TrimTrailingDirectorySeparators(rawDir);
+        Check(trimmed == L"C:\\Program Files\\PinyinIME",
+              "directory trimming removes the trailing separator");
+        Check(pinyin_paths::TrimTrailingDirectorySeparators(L"C:\\") == L"C:\\",
+              "directory trimming preserves a drive root");
+
+        const std::wstring quotedRaw =
+            pinyin_paths::QuoteCommandLineArgument(rawDir);
+        Check(quotedRaw == L"\"C:\\Program Files\\PinyinIME\\\\\"",
+              "argument quoting doubles a trailing separator before the quote");
+
+        const std::wstring command =
+            L"PinyinIME.exe --maintenance-register-files --install-dir " +
+            quotedRaw;
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(command.c_str(), &argc);
+        Check(argv != nullptr && argc == 4 &&
+                  std::wstring(argv[3]) == rawDir,
+              "quoted trailing-slash directory round-trips through CommandLineToArgvW");
+        if (argv) LocalFree(argv);
+
+        const std::wstring normalizedCommand =
+            L"PinyinIME.exe --maintenance-register-files --install-dir " +
+            pinyin_paths::QuoteCommandLineArgument(trimmed);
+        argc = 0;
+        argv = CommandLineToArgvW(normalizedCommand.c_str(), &argc);
+        Check(argv != nullptr && argc == 4 &&
+                  std::wstring(argv[3]) == trimmed,
+              "normalized maintenance directory reaches the child unchanged");
+        if (argv) LocalFree(argv);
+    }
 
     RemoveTree(root);
     if (g_failures != 0) {

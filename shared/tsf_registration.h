@@ -480,4 +480,418 @@ inline HRESULT VerifyTsfRegistrationInView(const std::wstring& dllPath,
     return S_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Standalone 32-bit IMM32 IME registration (PinyinIMEIMM32.ime)
+// ---------------------------------------------------------------------------
+//
+// This is deliberately separate from TSF COM/Profile/Category registration.
+// The x86 .ime is copied to SysWOW64 and registered as a traditional keyboard
+// layout under HKLM\SYSTEM\CurrentControlSet\Control\Keyboard Layouts. The
+// existing default input method and unrelated KLIDs are never modified.
+
+inline constexpr wchar_t kLegacyImeDescription[] =
+    L"极简拼音输入法（IMM32 32位）";
+inline constexpr wchar_t kLegacyImeFileName[] = L"PinyinIMEIMM32.ime";
+inline constexpr wchar_t kLegacyImeMarkerValue[] = L"PinyinIMEIMM32";
+inline constexpr wchar_t kLegacyImeInstalledFileValue[] =
+    L"PinyinIMEIMM32InstalledFile";
+inline constexpr wchar_t kLegacyImeOldMarkerValue[] = L"PinyinIMELegacyIme";
+inline constexpr wchar_t kKeyboardLayoutsKey[] =
+    L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts";
+inline constexpr wchar_t kKeyboardPreloadKey[] = L"Keyboard Layout\\Preload";
+
+inline std::wstring BaseNameOf(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+inline std::wstring DirectoryOf(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+}
+
+inline bool SamePathNoCase(const std::wstring& left, const std::wstring& right) {
+    return _wcsicmp(left.c_str(), right.c_str()) == 0;
+}
+
+inline bool QueryRegistryStringValue(HKEY root, const std::wstring& subKey,
+                                     const wchar_t* valueName,
+                                     std::wstring* value) {
+    if (!value) return false;
+    value->clear();
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subKey.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD bytes = 0;
+    LONG error = RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &bytes);
+    if (error != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        bytes < sizeof(wchar_t)) {
+        RegCloseKey(key);
+        return false;
+    }
+    std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 1, L'\0');
+    error = RegQueryValueExW(key, valueName, nullptr, &type,
+                             reinterpret_cast<BYTE*>(buffer.data()), &bytes);
+    RegCloseKey(key);
+    if (error != ERROR_SUCCESS) return false;
+    value->assign(buffer.data(), bytes / sizeof(wchar_t));
+    while (!value->empty() && value->back() == L'\0') value->pop_back();
+    return true;
+}
+
+inline bool QueryRegistryDwordValue(HKEY root, const std::wstring& subKey,
+                                    const wchar_t* valueName, DWORD* value) {
+    if (!value) return false;
+    *value = 0;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subKey.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD bytes = sizeof(*value);
+    const LONG error = RegQueryValueExW(
+        key, valueName, nullptr, &type, reinterpret_cast<BYTE*>(value), &bytes);
+    RegCloseKey(key);
+    return error == ERROR_SUCCESS && type == REG_DWORD && bytes == sizeof(*value);
+}
+
+inline HRESULT WriteRegistryStringValue(HKEY root, const wchar_t* subKey,
+                                        const wchar_t* valueName,
+                                        const std::wstring& value) {
+    HKEY key = nullptr;
+    LONG error = RegCreateKeyExW(root, subKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                                 KEY_WRITE, nullptr, &key, nullptr);
+    if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
+    error = RegSetValueExW(
+        key, valueName, 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(value.c_str()),
+        static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return error == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(error);
+}
+
+inline HRESULT WriteRegistryDwordValue(HKEY root, const wchar_t* subKey,
+                                       const wchar_t* valueName, DWORD value) {
+    HKEY key = nullptr;
+    LONG error = RegCreateKeyExW(root, subKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                                 KEY_WRITE, nullptr, &key, nullptr);
+    if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
+    error = RegSetValueExW(key, valueName, 0, REG_DWORD,
+                           reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+    return error == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(error);
+}
+
+inline bool PreloadContains(const std::wstring& klid) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kKeyboardPreloadKey, 0, KEY_READ, &key) !=
+        ERROR_SUCCESS) {
+        return false;
+    }
+    bool found = false;
+    for (DWORD index = 0; !found; ++index) {
+        wchar_t name[64] = {};
+        DWORD nameLength = static_cast<DWORD>(std::size(name));
+        wchar_t data[64] = {};
+        DWORD dataBytes = sizeof(data);
+        DWORD type = 0;
+        const LONG error = RegEnumValueW(
+            key, index, name, &nameLength, nullptr, &type,
+            reinterpret_cast<BYTE*>(data), &dataBytes);
+        if (error == ERROR_NO_MORE_ITEMS) break;
+        if (error != ERROR_SUCCESS) continue;
+        if ((type == REG_SZ || type == REG_EXPAND_SZ) && dataBytes >= sizeof(wchar_t)) {
+            data[std::size(data) - 1] = L'\0';
+            if (_wcsicmp(data, klid.c_str()) == 0) found = true;
+        }
+    }
+    RegCloseKey(key);
+    return found;
+}
+
+inline HRESULT EnsurePreloadEntry(const std::wstring& klid) {
+    if (PreloadContains(klid)) return S_OK;
+    HKEY key = nullptr;
+    LONG error = RegCreateKeyExW(HKEY_CURRENT_USER, kKeyboardPreloadKey, 0, nullptr,
+                                 REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE,
+                                 nullptr, &key, nullptr);
+    if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
+    std::wstring chosen;
+    for (DWORD index = 1; index < 4096; ++index) {
+        wchar_t name[32] = {};
+        swprintf_s(name, L"%lu", static_cast<unsigned long>(index));
+        wchar_t existing[64] = {};
+        DWORD bytes = sizeof(existing);
+        DWORD type = 0;
+        error = RegQueryValueExW(key, name, nullptr, &type,
+                                 reinterpret_cast<BYTE*>(existing), &bytes);
+        if (error == ERROR_FILE_NOT_FOUND) {
+            chosen = name;
+            break;
+        }
+    }
+    if (chosen.empty()) {
+        RegCloseKey(key);
+        return E_FAIL;
+    }
+    error = RegSetValueExW(
+        key, chosen.c_str(), 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(klid.c_str()),
+        static_cast<DWORD>((klid.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return error == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(error);
+}
+
+inline void RemovePreloadEntry(const std::wstring& klid) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kKeyboardPreloadKey, 0,
+                      KEY_READ | KEY_WRITE, &key) != ERROR_SUCCESS) {
+        return;
+    }
+    std::vector<std::wstring> matches;
+    for (DWORD index = 0;; ++index) {
+        wchar_t name[64] = {};
+        DWORD nameLength = static_cast<DWORD>(std::size(name));
+        wchar_t data[64] = {};
+        DWORD bytes = sizeof(data);
+        DWORD type = 0;
+        const LONG error = RegEnumValueW(
+            key, index, name, &nameLength, nullptr, &type,
+            reinterpret_cast<BYTE*>(data), &bytes);
+        if (error == ERROR_NO_MORE_ITEMS) break;
+        if (error != ERROR_SUCCESS) continue;
+        if ((type == REG_SZ || type == REG_EXPAND_SZ) && bytes >= sizeof(wchar_t)) {
+            data[std::size(data) - 1] = L'\0';
+            if (_wcsicmp(data, klid.c_str()) == 0) matches.emplace_back(name);
+        }
+    }
+    for (const std::wstring& name : matches) {
+        RegDeleteValueW(key, name.c_str());
+    }
+    RegCloseKey(key);
+}
+
+inline HRESULT InvokeInstallLayoutOrTip(const std::wstring& klid, bool uninstall) {
+    HMODULE input = LoadLibraryW(L"input.dll");
+    if (!input) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    using InstallFn = HRESULT (WINAPI*)(LPCWSTR, DWORD);
+    auto fn = reinterpret_cast<InstallFn>(
+        GetProcAddress(input, "InstallLayoutOrTip"));
+    if (!fn) {
+        FreeLibrary(input);
+        return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    }
+    const std::wstring value = L"0804:" + klid;
+    const HRESULT hr = fn(value.c_str(), uninstall ? 0x00000001u : 0u);
+    FreeLibrary(input);
+    return hr;
+}
+
+inline std::wstring SystemWow64Directory() {
+    wchar_t buffer[MAX_PATH] = {};
+    const UINT length = GetSystemWow64DirectoryW(
+        buffer, static_cast<UINT>(std::size(buffer)));
+    if (length > 0 && length < std::size(buffer)) {
+        return std::wstring(buffer, length);
+    }
+    wchar_t windows[MAX_PATH] = {};
+    const UINT windowsLength = GetWindowsDirectoryW(
+        windows, static_cast<UINT>(std::size(windows)));
+    if (windowsLength > 0 && windowsLength < std::size(windows)) {
+        return std::wstring(windows, windowsLength) + L"\\SysWOW64";
+    }
+    return L"C:\\Windows\\SysWOW64";
+}
+
+inline std::wstring LegacyImeInstalledPath() {
+    return SystemWow64Directory() + L"\\" + kLegacyImeFileName;
+}
+
+inline bool IsLegacyImeFileValue(const std::wstring& imeFile) {
+    const std::wstring base = BaseNameOf(imeFile);
+    if (_wcsicmp(base.c_str(), kLegacyImeFileName) == 0) return true;
+    // Clean up the previous prototype that aliased the TSF DLL or used the
+    // abandoned PinyinIME32.ime name.
+    return _wcsicmp(base.c_str(), L"PinyinIME32.ime") == 0 ||
+           _wcsicmp(base.c_str(), kDllName32) == 0;
+}
+
+inline bool IsOurLegacyImeKey(const std::wstring& klid) {
+    const std::wstring keyPath = std::wstring(kKeyboardLayoutsKey) + L"\\" + klid;
+    DWORD marker = 0;
+    if (QueryRegistryDwordValue(HKEY_LOCAL_MACHINE, keyPath,
+                                kLegacyImeMarkerValue, &marker) &&
+        marker != 0) {
+        return true;
+    }
+    if (QueryRegistryDwordValue(HKEY_LOCAL_MACHINE, keyPath,
+                                kLegacyImeOldMarkerValue, &marker) &&
+        marker != 0) {
+        return true;
+    }
+    std::wstring imeFile;
+    if (!QueryRegistryStringValue(HKEY_LOCAL_MACHINE, keyPath,
+                                  L"Ime File", &imeFile)) {
+        return false;
+    }
+    return IsLegacyImeFileValue(imeFile);
+}
+
+inline std::vector<std::wstring> FindLegacyImeKeys() {
+    std::vector<std::wstring> result;
+    HKEY root = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kKeyboardLayoutsKey, 0, KEY_READ, &root) !=
+        ERROR_SUCCESS) {
+        return result;
+    }
+    for (DWORD index = 0;; ++index) {
+        wchar_t name[128] = {};
+        DWORD nameLength = static_cast<DWORD>(std::size(name));
+        const LONG error = RegEnumKeyExW(root, index, name, &nameLength, nullptr,
+                                         nullptr, nullptr, nullptr);
+        if (error == ERROR_NO_MORE_ITEMS) break;
+        if (error != ERROR_SUCCESS) continue;
+        const std::wstring klid(name);
+        if (IsOurLegacyImeKey(klid)) result.push_back(klid);
+    }
+    RegCloseKey(root);
+    return result;
+}
+
+inline std::wstring LegacyImeSourcePathFor(const std::wstring& path) {
+    if (path.empty()) return {};
+    const std::wstring base = BaseNameOf(path);
+    if (_wcsicmp(base.c_str(), kLegacyImeFileName) == 0) return path;
+    return DirectoryOf(path) + L"\\" + kLegacyImeFileName;
+}
+
+inline HRESULT RegisterLegacyIme32(const std::wstring& imePathOrDirectory) {
+    const std::wstring sourcePath = LegacyImeSourcePathFor(imePathOrDirectory);
+    if (sourcePath.empty() ||
+        GetFileAttributesW(sourcePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    }
+
+    const std::wstring installedPath = LegacyImeInstalledPath();
+    if (!SamePathNoCase(sourcePath, installedPath)) {
+        if (!CopyFileW(sourcePath.c_str(), installedPath.c_str(), FALSE)) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+    }
+
+    std::wstring klid;
+    const auto existing = FindLegacyImeKeys();
+    if (!existing.empty()) klid = existing.front();
+
+    if (klid.empty()) {
+        HKEY root = nullptr;
+        LONG error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kKeyboardLayoutsKey, 0,
+                                   KEY_READ | KEY_WRITE, &root);
+        if (error != ERROR_SUCCESS) {
+            return HRESULT_FROM_WIN32(error);
+        }
+        for (DWORD number = 0xE0200804u; number <= 0xE0FF0804u; number += 0x10000u) {
+            wchar_t candidate[16] = {};
+            swprintf_s(candidate, L"%08X", static_cast<unsigned long>(number));
+            HKEY probe = nullptr;
+            if (RegOpenKeyExW(root, candidate, 0, KEY_READ, &probe) == ERROR_SUCCESS) {
+                RegCloseKey(probe);
+                continue;
+            }
+            klid = candidate;
+            break;
+        }
+        RegCloseKey(root);
+        if (klid.empty()) return E_FAIL;
+    }
+
+    const std::wstring keyPath = std::wstring(kKeyboardLayoutsKey) + L"\\" + klid;
+    HRESULT result = WriteRegistryStringValue(
+        HKEY_LOCAL_MACHINE, keyPath.c_str(), L"Ime File", kLegacyImeFileName);
+    if (FAILED(result)) return result;
+    result = WriteRegistryStringValue(
+        HKEY_LOCAL_MACHINE, keyPath.c_str(), L"Layout File", L"KBDUS.DLL");
+    if (FAILED(result)) return result;
+    result = WriteRegistryStringValue(
+        HKEY_LOCAL_MACHINE, keyPath.c_str(), L"Layout Text", kLegacyImeDescription);
+    if (FAILED(result)) return result;
+    result = WriteRegistryStringValue(
+        HKEY_LOCAL_MACHINE, keyPath.c_str(), L"Layout Display Name",
+        kLegacyImeDescription);
+    if (FAILED(result)) return result;
+    result = WriteRegistryDwordValue(
+        HKEY_LOCAL_MACHINE, keyPath.c_str(), kLegacyImeMarkerValue, 1);
+    if (FAILED(result)) return result;
+    result = WriteRegistryStringValue(
+        HKEY_LOCAL_MACHINE, keyPath.c_str(), kLegacyImeInstalledFileValue,
+        installedPath);
+    if (FAILED(result)) return result;
+
+    result = EnsurePreloadEntry(klid);
+    if (FAILED(result)) return result;
+    const HRESULT layoutResult = InvokeInstallLayoutOrTip(klid, false);
+    // Preload is a real legacy registration fallback, but modern input lists
+    // require InstallLayoutOrTip. Report a failure if that API is unavailable.
+    return layoutResult;
+}
+
+inline HRESULT VerifyLegacyIme32(const std::wstring& imePathOrDirectory) {
+    const std::wstring sourcePath = LegacyImeSourcePathFor(imePathOrDirectory);
+    const std::wstring installedPath = LegacyImeInstalledPath();
+    if (sourcePath.empty() ||
+        GetFileAttributesW(sourcePath.c_str()) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(installedPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    }
+    const auto keys = FindLegacyImeKeys();
+    if (keys.empty()) return E_FAIL;
+    const std::wstring keyPath = std::wstring(kKeyboardLayoutsKey) + L"\\" + keys.front();
+    std::wstring imeFile;
+    if (!QueryRegistryStringValue(HKEY_LOCAL_MACHINE, keyPath, L"Ime File", &imeFile)) {
+        return E_FAIL;
+    }
+    if (!IsLegacyImeFileValue(imeFile)) return E_FAIL;
+    DWORD marker = 0;
+    if (!QueryRegistryDwordValue(HKEY_LOCAL_MACHINE, keyPath,
+                                 kLegacyImeMarkerValue, &marker) ||
+        marker == 0) {
+        return E_FAIL;
+    }
+    if (!PreloadContains(keys.front())) return E_FAIL;
+    return S_OK;
+}
+
+inline HRESULT UnregisterLegacyIme32(const std::wstring& /*imePathOrDirectory*/) {
+    const auto keys = FindLegacyImeKeys();
+    for (const std::wstring& klid : keys) {
+        RemovePreloadEntry(klid);
+        (void)InvokeInstallLayoutOrTip(klid, true);
+        const std::wstring keyPath =
+            std::wstring(kKeyboardLayoutsKey) + L"\\" + klid;
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, keyPath.c_str());
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, keyPath.c_str());
+    }
+
+    const std::wstring installedPath = LegacyImeInstalledPath();
+    if (!DeleteFileW(installedPath.c_str())) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND) {
+            MoveFileExW(installedPath.c_str(), nullptr,
+                        MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+    // Remove the abandoned prototype file name if present. Never delete
+    // PinyinIMETSF32.dll; that DLL owns the separate TSF registration.
+    const std::wstring oldImePath = SystemWow64Directory() + L"\\PinyinIME32.ime";
+    if (!DeleteFileW(oldImePath.c_str())) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND) {
+            MoveFileExW(oldImePath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+    return S_OK;
+}
+
 } // namespace pinyin_tsf

@@ -7,13 +7,12 @@
 #include <algorithm>
 
 #include "installer_common.h"
+#include "uninstall_flow.h"
 #include "installer_resources.h"
 #include "installer_theme.h"
 #include "../shared/pinyin_settings.h"
 #include "../shared/theme_utils.h"
 #include "../shared/runtime_paths.h"
-#include "../exe/registration.h"
-#include "../exe/service_manager.h"
 
 using namespace installer;
 
@@ -40,178 +39,6 @@ struct UiState {
     bool rebootRequired = false;
 };
 
-std::wstring UnregisterInputMethodComponents(const std::wstring& installDir) {
-    std::wstring warnings;
-    auto appendWarning = [&](const wchar_t* message) {
-        if (!warnings.empty()) warnings += L"\r\n";
-        warnings += message;
-    };
-
-    HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool comInitialized = SUCCEEDED(comResult);
-
-    if (ServiceManager::isServiceRunning() && !ServiceManager::stopService(8000)) {
-        appendWarning(L"后台词库服务未能正常停止");
-    }
-    if (!ServiceManager::uninstallAutoStart()) {
-        appendWarning(L"开机启动任务未能完全删除");
-    }
-    {
-        HKEY runKey = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                0, KEY_SET_VALUE, &runKey) == ERROR_SUCCESS) {
-            RegDeleteValueW(runKey, L"PinyinIMEHelper");
-            RegCloseKey(runKey);
-        }
-    }
-    const TsfRegistrationResult registration = UnregisterTsfInstallation(installDir);
-    if (FAILED(registration.x64)) {
-        appendWarning(L"64 位 TSF / COM 注册未能完全注销");
-    }
-    if (FAILED(registration.x86)) {
-        appendWarning(L"32 位 TSF / COM 注册未能完全注销");
-    }
-
-    wchar_t clsid[64] = {};
-    if (StringFromGUID2(CLSID_PinyinIME, clsid, ARRAYSIZE(clsid)) > 0) {
-        const std::wstring className = std::wstring(L"CLSID\\") + clsid;
-        const std::wstring inproc = className + L"\\InprocServer32";
-        const std::wstring wow64 = L"Wow6432Node\\" + className;
-        const LONG results[] = {
-            RegDeleteTreeW(HKEY_CLASSES_ROOT, inproc.c_str()),
-            RegDeleteTreeW(HKEY_CLASSES_ROOT, className.c_str()),
-            RegDeleteTreeW(HKEY_CLASSES_ROOT, (L"Wow6432Node\\" + inproc).c_str()),
-            RegDeleteTreeW(HKEY_CLASSES_ROOT, wow64.c_str())
-        };
-        for (LONG result : results) {
-            if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND &&
-                result != ERROR_PATH_NOT_FOUND) {
-                appendWarning(L"COM 类注册信息未能完全删除");
-                break;
-            }
-        }
-    }
-
-    if (comInitialized) CoUninitialize();
-    (void)installDir;
-    return warnings;
-}
-
-bool PerformUninstall(const std::wstring& requestedDirectory, bool preserveData,
-                      HWND owner, const ProgressSink& sink, std::wstring& error,
-                      bool& rebootRequired, bool& explorerRestartWarning) {
-    const std::wstring installDir = NormalizeDir(requestedDirectory);
-    if (installDir.empty() || installDir.size() <= 3) {
-        error = L"卸载路径无效";
-        return false;
-    }
-    const DWORD installAttributes = GetFileAttributesW(installDir.c_str());
-    if (installAttributes == INVALID_FILE_ATTRIBUTES ||
-        !(installAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        error = L"安装目录不存在，卸载未完成";
-        return false;
-    }
-    if (installAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-        error = L"安装目录是链接或重解析点，已拒绝卸载以保护系统文件";
-        return false;
-    }
-
-    sink(4, L"正在停止后台服务...", L"停止 PinyinIMEDictService.exe");
-    StopServiceBestEffort(installDir);
-
-    std::vector<std::wstring> lockedResources = {
-        pinyin_paths::JoinPath(installDir, L"PinyinIME.exe"),
-        pinyin_paths::JoinPath(installDir, L"PinyinIMEDictService.exe"),
-        pinyin_paths::JoinPath(installDir, L"PinyinIMETSF.dll"),
-        pinyin_paths::JoinPath(installDir, L"PinyinIMETSF32.dll"),
-        pinyin_paths::JoinPath(installDir, L"uninstaller.exe")
-    };
-    RestartManagerSession restartManager;
-    if (!restartManager.Open(lockedResources)) {
-        error = L"无法检查文件占用，卸载未完成";
-        return false;
-    }
-    sink(10, L"正在检查文件占用...", L"调用 Restart Manager");
-    const RestartManagerSession::Resolution resolution =
-        restartManager.Resolve(owner, L"卸载", true);
-    if (resolution == RestartManagerSession::Resolution::Cancelled) {
-        error = L"用户取消了卸载，卸载未完成";
-        return false;
-    }
-    if (resolution == RestartManagerSession::Resolution::Failed) {
-        error = L"无法处理文件占用，卸载未完成";
-        return false;
-    }
-    if (resolution == RestartManagerSession::Resolution::RebootCleanup) {
-        if (!restartManager.ScheduleRegisteredResourcesForReboot()) {
-            error = L"无法安排重启后清理占用文件，卸载未完成";
-            return false;
-        }
-        rebootRequired = true;
-    }
-
-    sink(24, L"正在注销输入法组件...", L"COM / TSF / 开机启动任务");
-    std::wstring shortcutWarnings;
-    if (!RemoveApplicationShortcuts(&shortcutWarnings)) {
-        OutputDebugStringW(L"[Uninstaller] Failed to remove one or more shortcuts.\n");
-    }
-    std::wstring unregisterWarnings = UnregisterInputMethodComponents(installDir);
-    if (!shortcutWarnings.empty()) {
-        if (!unregisterWarnings.empty()) unregisterWarnings += L"\r\n";
-        unregisterWarnings += shortcutWarnings;
-    }
-    if (!unregisterWarnings.empty()) {
-        sink(42, L"输入法组件已注销，存在警告", unregisterWarnings);
-    } else {
-        sink(42, L"输入法组件注销完成", L"COM / TSF / 开机启动任务已清理");
-    }
-
-    // If explorer.exe was force-closed and Windows relaunched it before the
-    // delete phase, close that replacement shell again so it cannot re-lock
-    // PinyinIMETSF.dll. The captured original identity is restored below only
-    // after all deletion and cleanup steps have completed.
-    restartManager.CloseRestartedExplorers();
-
-    sink(46, L"正在删除安装文件...", installDir);
-    size_t cleanupFailures = 0;
-    size_t pending = DeleteTreeWithRebootFallback(installDir, rebootRequired,
-                                                  &cleanupFailures);
-    if (pending > 0) sink(68, L"正在安排重启后删除...", L"部分安装文件将在重启后删除");
-
-    std::wstring installStateError;
-    if (!install_state::Remove(install_state::DefaultPath(), &installStateError)) {
-        ++cleanupFailures;
-        sink(72, L"无法清理待安装状态", installStateError);
-    }
-
-    if (!preserveData) {
-        sink(76, L"正在删除用户设置和词库...", pinyin_paths::GetPinyinDataDirectoryW());
-        pending += DeleteTreeWithRebootFallback(pinyin_paths::GetPinyinDataDirectoryW(),
-                                                rebootRequired, &cleanupFailures);
-        if (pending > 0) sink(94, L"正在安排重启后删除...", L"部分数据文件将在重启后删除");
-    } else {
-        sink(94, L"正在保留用户设置和词库...", pinyin_paths::GetPinyinDataDirectoryW());
-    }
-
-    if (cleanupFailures > 0) {
-        error = L"部分文件既无法删除，也无法安排重启后清理，卸载未完成";
-        return false;
-    }
-
-    sink(96, L"正在删除卸载信息...", L"HKLM\\...\\Uninstall\\PinyinIME");
-    DeleteUninstallEntry();
-
-    // The occupied-file check happens before deletion. Restore any
-    // force-closed explorer.exe only now that uninstall cleanup is complete.
-    explorerRestartWarning = !restartManager.RestartApplications();
-    sink(100, L"卸载完成",
-         explorerRestartWarning
-             ? L"部分程序未能自动恢复"
-             : (rebootRequired ? L"部分文件将在下次重启时删除" : L"清理成功"));
-    return true;
-}
-
 void SetUiProgress(UiState* state, int percent, const std::wstring& status,
                    const std::wstring& logLine) {
     EnterCriticalSection(&state->lock);
@@ -230,7 +57,9 @@ DWORD WINAPI UninstallThread(LPVOID parameter) {
     bool reboot = false;
     bool explorerRestartWarning = false;
     std::wstring error;
-    bool success = PerformUninstall(state->installDir, state->preserveData, state->hwnd,
+    UninstallOptions options;
+    options.preserveData = state->preserveData;
+    bool success = PerformUninstallCore(state->installDir, options, state->hwnd,
         [state](int percent, const std::wstring& status, const std::wstring& line) {
             SetUiProgress(state, percent, status, line);
         }, error, reboot, explorerRestartWarning);
@@ -775,7 +604,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
         bool reboot = false;
         bool explorerRestartWarning = false;
         std::wstring error;
-        bool ok = PerformUninstall(NormalizeDir(location), false, nullptr,
+        UninstallOptions options;
+        options.preserveData = false;
+        bool ok = PerformUninstallCore(NormalizeDir(location), options, nullptr,
             [](int, const std::wstring&, const std::wstring&) {}, error, reboot,
             explorerRestartWarning);
         CoUninitialize();

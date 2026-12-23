@@ -133,9 +133,9 @@ V 模式是一个查表式符号输入模式，用来打特殊符号，不是普
 正式安装包从 [Releases](https://github.com/whyb/PinYinIME/releases) 下载，文件名形如 `PinyinIME-Setup-vX.Y.Z.exe`。
 
 1. 运行安装包，按 UAC 提示允许管理员权限。
-2. 选择安装目录，默认是 `%ProgramFiles%\PinyinIME`。安装器会为所有用户安装并注册 COM / TSF；同时创建 `PinyinIME Dict Service` 的 SYSTEM 计划任务、快捷方式，并启动后台词库服务。
+2. 选择安装目录，默认是 `%ProgramFiles%\PinyinIME`。安装器会为所有用户安装并注册 COM / TSF，并把独立 32 位 `PinyinIMEIMM32.ime` 复制到 `SysWOW64` 后注册为传统 IMM32 输入法；同时创建 `PinyinIME Dict Service` 的 SYSTEM 计划任务、快捷方式，并启动后台词库服务。
 3. 安装器会把程序复制到安装目录，把用户设置和运行数据放到 `%ProgramData%\PinyinIME`，并调用 `dict_compiler.exe` 编译基础词库、中英混输词库和 49 个专业词库。
-4. 如果核心文件被正在运行的程序占用，安装器默认提供“延后生效(需要重启)”：它不会主动关闭你的应用，而是把整组核心文件暂存起来，等重启后由 SYSTEM 词库服务校验文件指纹、重建词库并完成替换；也可以在选择“关闭应用并强行替换(无需重启)”前先保存工作，由 Restart Manager 关闭占用程序并替换文件。选择“稍后重启”时状态会保存在 `install-state.ini`，下次启动服务或重新运行安装器时会继续处理。
+4. 覆盖升级时，安装器会先校验完整的新安装包，再自动执行一次显式卸载（停止后台服务、注销 COM / TSF / IMM32、清理旧文件与快捷方式），随后立即在干净目录重新安装，并自动保留 `%ProgramData%\PinyinIME` 中的 `settings.json` 和 `user.dict`。若旧文件仍被占用，安装器只询问一次：可以选择“关闭占用程序并卸载后安装(无需重启)”强制关闭占用程序并继续，也可以取消并保持旧版本不变；不会再一边覆盖一边转成重启补齐。若检测到 Windows 仍保留了指向安装目录的延迟删除/替换操作，会要求先重启再安装。
 5. 安装完成后用 `Win+Space` 切换到“极简拼音输入法”。覆盖升级会保留 `settings.json` 和 `user.dict`。
 
 `PinyinIME.exe` 只负责设置和维护，不是安装或卸载程序；正式安装、覆盖升级和卸载请运行安装包或卸载程序。
@@ -174,15 +174,21 @@ V 模式是一个查表式符号输入模式，用来打特殊符号，不是普
 
 卸载程序会停止后台服务、注销 COM / TSF、删除计划任务和快捷方式，然后删除程序文件。“保留用户设置和词库”默认不勾选：不勾选会同时删除 `%ProgramData%\PinyinIME`，勾选则只删除程序文件并保留 `settings.json`、`user.dict` 和词典数据。如果文件正被占用，卸载器会提供“延后生效(需要重启)”和“关闭应用并强行卸载(无需重启)”两个选项，选择强行卸载前请先保存所有未保存的工作；如果占用列表里包含 `explorer.exe`，程序会先记录它的路径和原用户令牌，完成删除后再按原用户重新启动资源管理器。`uninstaller.exe /S` 支持静默卸载，会按不保留用户数据执行。
 
+
 ## 实现概览
 
 ```text
 宿主应用进程（Chrome、Edge、记事本、UWP 应用等）
-└─ PinyinIMETSF.dll
-   ├─ TSF 文本服务 / 组合串与按键处理
-   ├─ InputSession / 解码器 / 候选排序 / 局部提交
-   ├─ OpenCC / 中文标点 / V 模式 / 智能候选
-   └─ CandidateWindow + IPC Client
+├─ PinyinIMETSF.dll
+│  ├─ TSF 文本服务 / 组合串与按键处理
+│  ├─ InputSession / 解码器 / 候选排序 / 局部提交
+│  ├─ OpenCC / 中文标点 / V 模式 / 智能候选
+│  └─ CandidateWindow + IPC Client
+└─ 32 位旧游戏进程
+   └─ PinyinIMEIMM32.ime
+      ├─ ImeToAsciiEx / HIMC COMPOSITIONSTRING + CANDIDATEINFO
+      ├─ InputSession / 解码器 / 候选排序 / 局部提交
+      └─ IPC Client（x86 -> x64）
                          │ 共享内存查询，50 ms 超时
                          ▼
 SYSTEM：计划任务 "PinyinIME Dict Service"
@@ -196,7 +202,7 @@ SYSTEM：计划任务 "PinyinIME Dict Service"
 - `PinyinIMEDictService.exe` 由 SYSTEM 计划任务在开机时启动，建立全局共享内存查询服务，加载当前 generation 的词库；服务启动时会校验词典清单、清理旧 generation，并在延迟安装待确认时先验证文件指纹和词典版本，验证不过不会带着半套文件启动。
 - `PinyinIME.exe` 是设置与维护助手，设置窗口、恢复默认、关于页面和反馈入口都在这里；正式安装器、卸载器和后台服务由安装流程分别部署。
 - `dict_compiler.exe` 把 `rime-ice` 和 `WhybPinyinDict` 的源数据离线编译成 v3 词典、热词缓存、英文/中英混输词典和专业词库。服务通过 `.dict-manifest` 原子指向新 generation，不会原地覆盖已经被映射的 `dict.bin`。
-- 安装器、卸载器和设置窗口都是原生 Win32 程序；安装器自己携带压缩 payload，不依赖 Inno Setup、NSIS、Electron 或 Qt 运行时。被占用的核心组件会整组暂存到待重启状态，避免出现新旧文件混用。
+- 安装器、卸载器和设置窗口都是原生 Win32 程序；安装器自己携带压缩 payload，不依赖 Inno Setup、NSIS、Electron 或 Qt 运行时。覆盖安装会复用卸载逻辑，先显式移除旧版本再在干净目录安装新版本，并在整个过程中保留用户设置和词库；遇到占用时要么完整关闭后继续，要么保持旧版本不变，不再留下新旧文件混合的半安装状态。服务端仍兼容处理旧版本遗留的 `PendingReboot` 状态，并会正确转义带尾斜杠的安装目录后再调用重启后注册。
 
 ## 从源码构建
 
@@ -242,7 +248,9 @@ cmake --build build --config Release --target package_installer
 
 | 产物 | 说明 |
 | --- | --- |
-| `build\Release\PinyinIMETSF.dll` | TSF 文本服务 DLL |
+| `build\Release\PinyinIMETSF.dll` | 64 位 TSF 文本服务 DLL |
+| `build\x86_tsf\Release\PinyinIMETSF32.dll` | 32 位 TSF 文本服务 DLL |
+| `build\x86_tsf\Release\PinyinIMEIMM32.ime` | 独立 32 位传统 IMM32 输入法组件 |
 | `build\Release\PinyinIMEDictService.exe` | SYSTEM 后台词库服务 |
 | `build\Release\PinyinIME.exe` | 设置和维护程序 |
 | `build\Release\dict_compiler.exe` | 离线词典编译器 |
@@ -266,7 +274,7 @@ build\Release\dict_compiler.exe build\Release\cn_dicts build\Release\dict.bin --
 test\run_test.bat
 ```
 
-脚本会构建并启动隔离的测试服务和测试客户端，跑 IPC、双拼、候选策略、设置、主题、词库编译、混合输入等回归测试。GitHub Actions 的 Windows x64 工作流还会检查 OpenCC / rime-ice / WhybPinyinDict 资源、运行 OpenCC、V 模式、用户词典、专业词库等测试，并校验安装包 payload。涉及真实 TSF 注册、Windows 重启后的延迟安装和候选窗实际显示的部分，仍需要在 Windows 桌面环境中手动确认。
+脚本会构建并启动隔离的测试服务和测试客户端，跑 IPC、双拼、候选策略、设置、主题、词库编译、混合输入等回归测试。独立的 Win32 IMM32 测试宿主位于 `test\test_imm32_ime.cpp`，会加载 `PinyinIMEIMM32.ime`，使用真实 HIMC 和真实 EDIT 文本框验证组合串、光标、候选列表、翻页、数字选择、提交、取消、焦点切换、多上下文隔离及 IPC 断开恢复。GitHub Actions 的 Windows x64 工作流还会检查 OpenCC / rime-ice / WhybPinyinDict 资源、运行 OpenCC、V 模式、用户词典、专业词库等测试，并校验安装包 payload。涉及真实 TSF 注册、Windows 重启后的延迟安装和候选窗实际显示的部分，仍需要在 Windows 桌面环境中手动确认。
 
 ## 目前不包含
 
@@ -283,7 +291,7 @@ test\run_test.bat
 这个项目能跑起来，主要靠下面这些开源项目和数据。其中 `rime-ice`、`OpenCC`、`WhybPinyinDict` 是仓库里的 Git submodule，许可证原文分别在 `rime-ice/LICENSE`、`opencc/LICENSE`、`WhybPinyinDict/LICENSE`；OpenCC 自带的 marisa-trie、darts-clone 等许可见 `opencc/deps/*`，Twemoji 的声明在 `assets/TWEMOJI_LICENSE.md`。各自许可证仍归原作者所有：
 
 - [rime-ice（雾凇拼音）](https://github.com/iDvel/rime-ice)（GPL-3.0-only）：提供中英文基础词库、中英混输词表、V 模式符号表以及 `emoji.txt` / `others.txt`。
-- [OpenCC](https://github.com/BYVoid/OpenCC)（Apache-2.0）：提供简体到繁体的转换能力和 `s2t` / `s2tw` / `s2hk` / `s2twp` 四套配置；本项目将它静态链接进 `PinyinIMETSF.dll`。
+- [OpenCC](https://github.com/BYVoid/OpenCC)（Apache-2.0）：提供简体到繁体的转换能力和 `s2t` / `s2tw` / `s2hk` / `s2twp` 四套配置；本项目将它静态链接进 `PinyinIMETSF.dll` 和 `PinyinIMEIMM32.ime`。
   - [marisa-trie](https://github.com/s-yata/marisa-trie)（BSD-2-Clause OR LGPL-2.1-or-later）：OpenCC 的 OCD2 词典后端。
   - [darts-clone](https://github.com/s-yata/darts-clone)（BSD-2-Clause）：OpenCC 保留的旧版 Darts 词典兼容实现。
   - [RapidJSON](https://github.com/Tencent/rapidjson)（MIT）：OpenCC 解析配置和 Schema 使用的 JSON 库。

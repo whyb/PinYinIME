@@ -332,8 +332,8 @@ void TestPaging(CandidateUIElement* element) {
 void TestDocumentManagerAndClear(CandidateUIElement* element) {
     ITfDocumentMgr* returned = reinterpret_cast<ITfDocumentMgr*>(
         static_cast<uintptr_t>(0x1));
-    EXPECT(element->GetDocumentMgr(&returned) == E_NOTIMPL && returned == nullptr,
-           "GetDocumentMgr must return E_NOTIMPL and null when no manager is stored");
+    EXPECT(element->GetDocumentMgr(&returned) == E_FAIL && returned == nullptr,
+           "GetDocumentMgr must return E_FAIL and null when no manager is stored");
     EXPECT(element->GetDocumentMgr(nullptr) == E_POINTER,
            "GetDocumentMgr must reject a null output pointer");
 

@@ -176,11 +176,12 @@ class CPinyinEditSession : public ITfEditSession {
 private:
     LONG m_cRef;
     CPinyinTextService* m_pService;
+    ITfContext* m_targetContext;
     int m_requestedAction;
     CommitPlan m_partialPlan;
 
 public:
-    CPinyinEditSession(CPinyinTextService* pService);
+    explicit CPinyinEditSession(CPinyinTextService* pService, ITfContext* targetContext = nullptr);
     ~CPinyinEditSession();
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
@@ -223,6 +224,11 @@ private:
     ITfThreadMgr* m_pThreadMgr;
     TfClientId m_clientId;
     DWORD m_activateFlags;
+    ITfDocumentMgr* m_focusDocumentMgr;
+    bool m_uiLessMode;
+    bool m_comLessMode;
+    bool m_secureMode;
+    bool m_consoleMode;
     DWORD m_dwKeyEventCookie;
     DWORD m_dwCompositionCookie;
     DWORD m_dwDisplayAttrCookie;
@@ -344,11 +350,13 @@ public:
     STDMETHODIMP UnadviseSink(DWORD dwCookie) override;
 
     // 组合管理
-    void startComposition(ITfContext* pContext, TfEditCookie ec);
-    void updateComposition(ITfContext* pContext, TfEditCookie ec);
-    bool commitComposition(const std::wstring& text, bool synchronous = false);
-    bool commitRawInputBuffer();
-    bool commitChinesePunctuation(DWORD vk, bool shift);
+    bool startComposition(ITfContext* pContext, TfEditCookie ec);
+    bool updateComposition(ITfContext* pContext, TfEditCookie ec);
+    bool commitComposition(const std::wstring& text,
+                           bool synchronous = false,
+                           ITfContext* preferredContext = nullptr);
+    bool commitRawInputBuffer(ITfContext* preferredContext = nullptr);
+    bool commitChinesePunctuation(DWORD vk, bool shift, ITfContext* preferredContext = nullptr);
     void handleShiftKeyDown(DWORD vk, LPARAM lParam);
     void handleShiftKeyUp();
     void handleCtrlKeyDown(DWORD vk, LPARAM lParam);
@@ -356,7 +364,7 @@ public:
     void toggleChineseEnglishMode();
     void toggleTraditionalConversion();
     void persistSettings();
-    void cancelComposition();
+    void cancelComposition(bool synchronous = false);
 
     // 辅助
     void loadSettings();
@@ -366,6 +374,7 @@ public:
     std::wstring formatCandidateForCommit(
         const std::wstring& sourceText,
         bool vModeCandidate);
+    void ensureCandidateWindow();
     void showCandidateWindow();
     void hideCandidateWindow();
     void updateCandidateUIElement(DWORD updatedFlags = 0);
@@ -409,6 +418,10 @@ public:
     void initializeConversionCompartment();
     void setCompositionContext(ITfContext* pContext);
     void releaseCompositionContext();
+    void setFocusDocumentManager(ITfDocumentMgr* pDocumentMgr);
+    void releaseFocusDocumentManager();
+    ITfContext* resolveEditContext(ITfContext* preferredContext = nullptr) const;
+    bool isUiLessMode() const { return m_uiLessMode; }
     void clearTransientInputState(bool requestCancel);
     void handleServiceFocusLost();
     void handleServiceFocusGained();

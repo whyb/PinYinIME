@@ -59,9 +59,31 @@ struct IpcEndpoint {
     std::wstring fallback_ready_event = PinyinIME_SERVICE_READY_EVENT_FALLBACK;
 };
 
+// Test harnesses may opt into the isolated Local\TestPinyinIME_* namespace
+// without modifying production registration or touching the machine service.
+inline IpcEndpoint ResolveDefaultIpcEndpoint() {
+    IpcEndpoint endpoint;
+    wchar_t flag[8] = {};
+    const DWORD length = GetEnvironmentVariableW(
+        L"PINYINIME_USE_TEST_IPC", flag, static_cast<DWORD>(std::size(flag)));
+    if (length > 0 && length < std::size(flag) && flag[0] != L'0') {
+        endpoint.mapping = L"Local\\TestPinyinIME_IpcChannel";
+        endpoint.query_event = L"Local\\TestPinyinIME_EvtQuery";
+        endpoint.reply_event = L"Local\\TestPinyinIME_EvtReply";
+        endpoint.mutex = L"Local\\TestPinyinIME_IpcMutex";
+        endpoint.fallback_mapping = endpoint.mapping;
+        endpoint.fallback_query_event = endpoint.query_event;
+        endpoint.fallback_reply_event = endpoint.reply_event;
+        endpoint.fallback_mutex = endpoint.mutex;
+        endpoint.ready_event = L"Local\\TestPinyinIME_ServiceReady";
+        endpoint.fallback_ready_event = endpoint.ready_event;
+    }
+    return endpoint;
+}
+
 class IpcClient {
 public:
-    IpcClient() = default;
+    IpcClient() : m_endpoint(ResolveDefaultIpcEndpoint()) {}
     explicit IpcClient(const IpcEndpoint& endpoint) : m_endpoint(endpoint) {}
 
     ~IpcClient() {
@@ -553,7 +575,7 @@ public:
     }
 
     static bool isServiceReady() {
-        return isServiceReady(IpcEndpoint{});
+        return isServiceReady(ResolveDefaultIpcEndpoint());
     }
 
     static bool isServiceReady(const IpcEndpoint& endpoint) {

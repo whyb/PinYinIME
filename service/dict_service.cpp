@@ -159,15 +159,21 @@ bool RunPostRebootRegistration(const std::wstring& installDir) {
     LOG("TEST: skipping post-reboot registration");
     return true;
 #else
-    const std::wstring maintenance = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
+    const std::wstring normalizedDir =
+        pinyin_paths::TrimTrailingDirectorySeparators(installDir);
+    const std::wstring maintenance =
+        pinyin_paths::JoinPath(normalizedDir, L"PinyinIME.exe");
     if (GetFileAttributesW(maintenance.c_str()) == INVALID_FILE_ATTRIBUTES) {
         LOG_CRITICAL("FAIL: post-reboot maintenance executable missing: %ls",
                      maintenance.c_str());
         return false;
     }
     const std::wstring commandLine =
-        L"\"" + maintenance + L"\" --maintenance-register-files --install-dir \"" +
-        installDir + L"\"";
+        pinyin_paths::QuoteCommandLineArgument(maintenance) +
+        L" --maintenance-register-files --install-dir " +
+        pinyin_paths::QuoteCommandLineArgument(normalizedDir);
+    LOG("Running post-reboot maintenance registration: %ls",
+        commandLine.c_str());
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
@@ -176,7 +182,8 @@ bool RunPostRebootRegistration(const std::wstring& installDir) {
     std::vector<wchar_t> buffer(commandLine.begin(), commandLine.end());
     buffer.push_back(L'\0');
     if (!CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, installDir.c_str(), &si, &pi)) {
+                        CREATE_NO_WINDOW, nullptr, normalizedDir.c_str(), &si,
+                        &pi)) {
         LOG_CRITICAL("FAIL: cannot launch post-reboot maintenance registration (err=%lu)",
                      GetLastError());
         return false;
@@ -196,14 +203,14 @@ bool RunPostRebootRegistration(const std::wstring& installDir) {
         return false;
     }
     if (exitCode != 0) {
-        LOG_CRITICAL("FAIL: post-reboot maintenance registration exit=%lu", exitCode);
+        LOG_CRITICAL("FAIL: post-reboot maintenance registration exit=%lu",
+                     exitCode);
         return false;
     }
-    LOG("OK: post-reboot COM/TSF registration refreshed for x64 and x86");
+    LOG("OK: post-reboot COM/TSF/IMM32 registration refreshed");
     return true;
 #endif
 }
-
 bool CompileAndPublishDictionaries(const std::wstring& installDir,
                                    std::wstring* error) {
     const std::wstring compiler = pinyin_paths::JoinPath(installDir, L"dict_compiler.exe");
@@ -238,7 +245,7 @@ bool CompileAndPublishDictionaries(const std::wstring& installDir,
     };
 
     const auto quote = [](const std::wstring& value) {
-        return L"\"" + value + L"\"";
+        return pinyin_paths::QuoteCommandLineArgument(value);
     };
     const std::wstring stagedDict = pinyin_paths::JoinPath(staging, L"dict.bin");
     const std::wstring mainCommand = quote(compiler) + L" " + quote(cnDicts) +
@@ -1540,7 +1547,7 @@ int wmain(int argc, wchar_t* argv[])
 #endif
 
     if (!FinalizeInstallStateBeforePublish(dictionaryVersionVerified, customDict, dir)) {
-        LOG_CRITICAL("FAIL: pre-publish install state requires repair; stopping service");
+        LOG_CRITICAL("FAIL: install-state finalization failed; stopping service before publish");
         service.shutdown();
         g_pService = nullptr;
         SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);

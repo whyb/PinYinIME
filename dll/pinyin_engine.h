@@ -320,8 +320,27 @@ public:
     uint64_t generation() const { return m_session.generation(); }
     uint64_t commitGeneration() const { return m_session.commitGeneration(); }
 
+    struct CandidateSnapshot {
+        std::vector<CandidateMeta> candidates;
+        int page_index = 0;
+        int page_size = 5;
+        bool v_mode = false;
+    };
+
     int getPageSize() const {
         return normalizedCandidateCount(m_pSettings);
+    }
+
+    // Read-only snapshot for platform adapters (IMM32/TSF) that need the full
+    // candidate list and its global page coordinates. Never mutates learning
+    // state or the active composition.
+    CandidateSnapshot candidateSnapshot() const {
+        CandidateSnapshot snapshot;
+        snapshot.candidates = m_candidates;
+        snapshot.page_size = getPageSize();
+        snapshot.page_index = std::max(0, m_pageIndex);
+        snapshot.v_mode = m_vModeCandidates;
+        return snapshot;
     }
 
     void init() {
@@ -2160,8 +2179,7 @@ public:
         if (m_pageIndex > 0) m_pageIndex--;
     }
 
-    std::optional<CommitPlan> prepareCandidateCommit(int index) {
-        const int globalIdx = m_pageIndex * getPageSize() + index;
+    std::optional<CommitPlan> prepareCandidateCommitGlobal(int globalIdx) {
         if (globalIdx < 0 || globalIdx >= static_cast<int>(m_candidates.size())) {
             return std::nullopt;
         }
@@ -2183,6 +2201,10 @@ public:
         }
         return CompositionController::Prepare(
             m_session, lowerKey, m_candidates[globalIdx], m_candidates);
+    }
+
+    std::optional<CommitPlan> prepareCandidateCommit(int index) {
+        return prepareCandidateCommitGlobal(m_pageIndex * getPageSize() + index);
     }
 
     bool applyCandidateCommit(const CommitPlan& plan) {

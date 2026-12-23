@@ -1,0 +1,17 @@
+EXPORTS
+    ImeInquire=_ImeInquire@12
+    ImeConfigure=_ImeConfigure@16
+    ImeConversionList=_ImeConversionList@20
+    ImeDestroy=_ImeDestroy@4
+    ImeEscape=_ImeEscape@12
+    ImeProcessKey=_ImeProcessKey@16
+    ImeSelect=_ImeSelect@8
+    ImeSetActiveContext=_ImeSetActiveContext@8
+    ImeToAsciiEx=_ImeToAsciiEx@24
+    NotifyIME=_NotifyIME@16
+    ImeRegisterWord=_ImeRegisterWord@12
+    ImeUnregisterWord=_ImeUnregisterWord@12
+    ImeGetRegisterWordStyle=_ImeGetRegisterWordStyle@8
+    ImeEnumRegisterWord=_ImeEnumRegisterWord@20
+    ImeSetCompositionString=_ImeSetCompositionString@24
+    ImeGetImeMenuItems=_ImeGetImeMenuItems@24

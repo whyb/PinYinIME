@@ -10,6 +10,7 @@
 struct TsfRegistrationResult {
     HRESULT x64 = S_OK;
     HRESULT x86 = S_OK;
+    HRESULT legacy = S_OK;
 };
 
 namespace pinyin_registration_detail {
@@ -32,6 +33,8 @@ inline TsfRegistrationResult RegisterTsfInstallation(
         installDirectory, pinyin_tsf::kDllName64);
     const std::wstring dll32 = pinyin_paths::JoinPath(
         installDirectory, pinyin_tsf::kDllName32);
+    const std::wstring ime32 = pinyin_paths::JoinPath(
+        installDirectory, pinyin_tsf::kLegacyImeFileName);
 
     if (!pinyin_registration_detail::FileExists(dll64)) {
         result.x64 = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
@@ -50,6 +53,15 @@ inline TsfRegistrationResult RegisterTsfInstallation(
             result.x86 = pinyin_tsf::VerifyTsfRegistrationInView(dll32, true);
         }
     }
+
+    if (!pinyin_registration_detail::FileExists(ime32)) {
+        result.legacy = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    } else {
+        result.legacy = pinyin_tsf::RegisterLegacyIme32(ime32);
+        if (SUCCEEDED(result.legacy)) {
+            result.legacy = pinyin_tsf::VerifyLegacyIme32(ime32);
+        }
+    }
     return result;
 }
 
@@ -62,6 +74,8 @@ inline TsfRegistrationResult UnregisterTsfInstallation(
         installDirectory, pinyin_tsf::kDllName64);
     const std::wstring dll32 = pinyin_paths::JoinPath(
         installDirectory, pinyin_tsf::kDllName32);
+    const std::wstring ime32 = pinyin_paths::JoinPath(
+        installDirectory, pinyin_tsf::kLegacyImeFileName);
 
     if (pinyin_registration_detail::FileExists(dll64)) {
         result.x64 = pinyin_tsf::InvokeDllUnregisterServer(dll64);
@@ -80,6 +94,7 @@ inline TsfRegistrationResult UnregisterTsfInstallation(
     if (FAILED(clean64) && SUCCEEDED(result.x64)) result.x64 = clean64;
     const HRESULT clean32 = pinyin_tsf::UnregisterComServerClassInView(true);
     if (FAILED(clean32) && SUCCEEDED(result.x86)) result.x86 = clean32;
+    result.legacy = pinyin_tsf::UnregisterLegacyIme32(ime32);
     return result;
 }
 

@@ -110,7 +110,9 @@ STDMETHODIMP CandidateUIElement::GetDocumentMgr(ITfDocumentMgr** ppdim) {
 
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_documentManager) {
-        return E_NOTIMPL;
+        // Documented failure for a missing target document (some CUAS hosts
+        // query this before focus has been fully propagated).
+        return E_FAIL;
     }
     m_documentManager->AddRef();
     *ppdim = m_documentManager;

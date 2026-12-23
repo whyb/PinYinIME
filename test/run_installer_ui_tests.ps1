@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $repo 'build'
 $release = Join-Path $build 'Release'
@@ -153,45 +153,46 @@ try {
     $contentStart = $source.IndexOf('std::wstring content =', $uninstallStart)
     $installButtons = $source.Substring($installStart, $uninstallStart - $installStart)
     $uninstallButtons = $source.Substring($uninstallStart, $contentStart - $uninstallStart)
-    Assert-Test ($installButtons.Contains('延后生效(需要重启)')) 'Installer occupancy dialog has deferred action'
-    Assert-Test ($installButtons.Contains('关闭应用并强行替换(无需重启)')) 'Installer occupancy dialog has close-and-force-replace action'
-    Assert-Test (-not $installButtons.Contains('继续安装，重启后生效')) 'Installer occupancy dialog removes old deferred wording'
-    Assert-Test (-not $installButtons.Contains('关闭程序并重试')) 'Installer occupancy dialog removes old retry wording'
+    Assert-Test ($installButtons.Contains('延后生效(需要重启)')) 'Legacy install occupancy dialog still parses'
     Assert-Test ($uninstallButtons.Contains('延后生效(需要重启)')) 'Uninstaller occupancy dialog has deferred action'
     Assert-Test ($uninstallButtons.Contains('关闭应用并强行卸载(无需重启)')) 'Uninstaller occupancy dialog has close-and-force-uninstall action'
     Assert-Test (-not $uninstallButtons.Contains('忽略')) 'Uninstaller occupancy dialog removes old ignore wording'
     Assert-Test (-not $uninstallButtons.Contains('强制结束')) 'Uninstaller occupancy dialog removes old force-end wording'
+    Assert-Test ($source.Contains('TASKDIALOG_BUTTON replacementButtons[]') -and $source.Contains('关闭占用程序并卸载后安装(无需重启)')) 'Replacement install uses one explicit uninstall-first force action'
+    Assert-Test ($source.Contains('if (silentForce || replacementMode)')) 'Replacement mode never falls through to legacy pending-reboot buttons'
+    Assert-Test ($source.Contains('return CopyFileW(source.c_str(), target.c_str(), FALSE) != FALSE;')) 'Direct copy failure never silently turns into pending reboot'
     Assert-Test (-not $source.Contains('installExplorerButtons')) 'Installer occupancy dialog does not add a force-explorer button'
     Assert-Test (-not $source.Contains('强制结束资源管理器')) 'Force-explorer action is merged into close-and-force-replace'
-    Assert-Test (-not $installButtons.Contains('忽略')) 'Installer occupancy dialog does not expose ignore'
-    Assert-Test ($source.Contains('config.nDefaultButton = uninstallMode ? 1001 : 1004')) 'Deferred install is the default occupancy action'
+    Assert-Test (-not $installButtons.Contains('忽略')) 'Legacy install occupancy dialog does not expose ignore'
+    Assert-Test ($source.Contains('config.nDefaultButton = uninstallMode ? 1001 : 1004')) 'Legacy deferred install mode remains parseable'
     $unsavedWarnings = ([regex]::Matches($source, [regex]::Escape('点击前请先保存并处理好所有尚未保存的内容。'))).Count
     Assert-Test ($unsavedWarnings -ge 2) 'Install and uninstall force-close paths warn users to handle unsaved content before clicking'
     Assert-Test ($source.Contains('未保存的数据可能丢失')) 'Occupancy prompts explain possible data loss'
-    Assert-Test ($source.Contains('此操作会立即强制关闭 explorer.exe') -and $source.Contains('其余应用由 Restart Manager 关闭') -and $source.Contains('按原用户重新启动')) 'Explorer force-restart prompt describes user-preserving restart'
-    Assert-Test ($source.Contains('if (!uninstallMode && explorerPresent)')) 'Close-and-force-replace dispatches explorer-containing lists to the force-restart path'
     Assert-Test ($source.Contains('CaptureExplorerRestartTargets') -and $source.Contains('DuplicateTokenEx')) 'Installer captures explorer user identity before termination'
     Assert-Test ($source.Contains('CreateProcessAsUserW') -and $source.Contains('CreateProcessWithTokenW')) 'Installer relaunches explorer using captured identity'
     Assert-Test ($source.Contains('GetWindowsDirectoryW') -and -not ($source -match '(?i)C:\\Windows\\explorer\.exe')) 'Explorer path is resolved without assuming C:'
-    Assert-Test ($source.Contains('其中 explorer.exe 会在卸载文件删除完成后') -and $source.Contains('按原用户重新启动')) 'Uninstaller occupancy prompt describes post-delete explorer restart'
-
     $installerSource = [IO.File]::ReadAllText((Join-Path $repo 'installer\installer.cpp'), [Text.Encoding]::UTF8)
-    Assert-Test ($installerSource.Contains('立即重启计算机') -and $installerSource.Contains('稍后重启')) 'Installer exposes reboot-now and reboot-later actions'
+    Assert-Test ($installerSource.Contains('立即重启计算机') -and $installerSource.Contains('稍后重启')) 'Installer exposes reboot-now and reboot-later preview actions'
     Assert-Test ($installerSource.Contains('ExitWindowsEx')) 'Installer implements immediate Windows restart'
-    Assert-Test ($installerSource.Contains('CoreFilesReplaceableNow') -and $installerSource.Contains('StageCoreGroupForReboot')) 'Installer protects the complete core runtime group'
-    Assert-Test ($installerSource.Contains('CloseRestartedExplorers()')) 'Installer prevents auto-restarted explorer from re-locking old files'
-    Assert-Test ($installerSource.Contains('restartManager.RestartExplorerApplications()')) 'Installer restores explorer immediately after core replacement'
-    Assert-Test ($installerSource.Contains('restartManager.RestartApplications()')) 'Installer restores captured applications after replacement'
-    Assert-Test ($installerSource.Contains('install_state::State::PendingReboot')) 'Installer persists pending-reboot state'
-    $uninstallerSource = [IO.File]::ReadAllText((Join-Path $repo 'installer\uninstaller.cpp'), [Text.Encoding]::UTF8)
-    $deleteStart = $uninstallerSource.IndexOf('DeleteTreeWithRebootFallback(installDir')
-    $uninstallerRestart = $uninstallerSource.IndexOf('restartManager.RestartApplications()')
-    Assert-Test ($uninstallerSource.Contains('restartManager.CloseRestartedExplorers()')) 'Uninstaller prevents auto-restarted explorer from re-locking files before deletion'
+    Assert-Test ($installerSource.Contains('PerformUninstallCore') -and $installerSource.Contains('preserveData = true')) 'Replacement install explicitly uninstalls while preserving user data'
+    Assert-Test ($installerSource.Contains('allowRebootCleanup = false')) 'Replacement install refuses reboot-pending cleanup before copying new files'
+    Assert-Test ($installerSource.Contains('HasPendingFileRenameOperationsForDirectory')) 'Replacement install blocks stale pending file operations'
+    Assert-Test ($installerSource.Contains('restartManager.Resolve(owner, L"替换安装"') -and $installerSource.Contains('true /*replacementMode*/')) 'Replacement install resolves one explicit uninstall-first prompt'
+    Assert-Test (-not $installerSource.Contains('State::PendingReboot')) 'Replacement installer no longer enters PendingReboot half-install state'
+    Assert-Test (-not $installerSource.Contains('StageCoreGroupForReboot')) 'Replacement installer no longer stages mixed core groups'
+    $uninstallFlowSource = [IO.File]::ReadAllText((Join-Path $repo 'installer\uninstall_flow.h'), [Text.Encoding]::UTF8)
+    $deleteStart = $uninstallFlowSource.IndexOf('DeleteTreeWithRebootFallback(installDir')
+    $uninstallerRestart = $uninstallFlowSource.IndexOf('restartManager.RestartApplications()')
+    Assert-Test ($uninstallFlowSource.Contains('restartManager.CloseRestartedExplorers()')) 'Uninstaller prevents auto-restarted explorer from re-locking files before deletion'
     Assert-Test ($deleteStart -gt 0 -and $uninstallerRestart -gt $deleteStart) 'Uninstaller restores explorer only after file deletion completes'
     Assert-Test (Test-Path (Join-Path $repo 'shared\install_state.h')) 'Persistent install state header exists'
     $stateSource = [IO.File]::ReadAllText((Join-Path $repo 'shared\install_state.h'), [Text.Encoding]::UTF8)
     Assert-Test ($stateSource.Contains('PendingReboot') -and $stateSource.Contains('RepairRequired')) 'Persistent install state includes pending and repair states'
     Assert-Test ($stateSource.Contains('install-state.ini')) 'Persistent install state uses dedicated ProgramData file'
+    $serviceSource = [IO.File]::ReadAllText((Join-Path $repo 'service\dict_service.cpp'), [Text.Encoding]::UTF8)
+    Assert-Test ($serviceSource.Contains('FinalizeInstallStateBeforePublish')) 'Dictionary service verifies pending install after reboot'
+    Assert-Test ($serviceSource.Contains('QuoteCommandLineArgument') -and $serviceSource.Contains('TrimTrailingDirectorySeparators')) 'Post-reboot registration normalizes and safely quotes the install directory'
+
     $serviceSource = [IO.File]::ReadAllText((Join-Path $repo 'service\dict_service.cpp'), [Text.Encoding]::UTF8)
     Assert-Test ($serviceSource.Contains('FinalizeInstallStateBeforePublish')) 'Dictionary service verifies pending install after reboot'
 
@@ -206,7 +207,7 @@ try {
     $stream = New-Object IO.MemoryStream(,$archive)
     $zip = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Read)
     $names = @($zip.Entries | ForEach-Object { $_.FullName })
-    foreach ($required in 'PinyinIME.exe','PinyinIMETSF.dll','PinyinIMEDictService.exe','dict_compiler.exe','uninstaller.exe') {
+    foreach ($required in 'PinyinIME.exe','PinyinIMETSF.dll','PinyinIMETSF32.dll','PinyinIMEIMM32.ime','PinyinIMEDictService.exe','dict_compiler.exe','uninstaller.exe') {
         Assert-Test ($names -contains $required) "Setup payload contains $required"
     }
     $zipUninstaller = $zip.GetEntry('uninstaller.exe')

@@ -13,6 +13,7 @@ REQUIRED = {
     "PinyinIME.exe",
     "PinyinIMETSF.dll",
     "PinyinIMETSF32.dll",
+    "PinyinIMEIMM32.ime",
     "PinyinIMEDictService.exe",
     "dict_compiler.exe",
     "uninstaller.exe",
@@ -28,10 +29,12 @@ REQUIRED = {
     "TWEMOJI_LICENSE.md",
 }
 
-# The x64 setup always ships both TSF text-service DLLs side by side.
+# The x64 setup ships both TSF text-service DLLs and the standalone x86 IMM32
+# IME side by side. All three are PE images with the expected bitness.
 EXPECTED_PE_MACHINES = {
     "PinyinIMETSF.dll": 0x8664,
     "PinyinIMETSF32.dll": 0x14C,
+    "PinyinIMEIMM32.ime": 0x14C,
 }
 
 

@@ -45,6 +45,11 @@ inline std::wstring GetProgramFilesRoot() {
 }
 
 inline std::wstring GetPinyinDataDirectoryW() {
+    // Isolated test/diagnostic runs may point at a temporary data root. The
+    // production environment never sets this variable, so normal installs
+    // always use %ProgramData%\PinyinIME.
+    const std::wstring overridePath = GetEnvironmentPath(L"PINYINIME_DATA_DIR");
+    if (!overridePath.empty()) return overridePath;
     return JoinPath(GetProgramDataRoot(), L"PinyinIME");
 }
 
@@ -95,6 +100,43 @@ inline std::wstring ModuleDirectoryW(HMODULE module = nullptr) {
         }
         buffer.resize(buffer.size() * 2);
     }
+}
+
+inline std::wstring TrimTrailingDirectorySeparators(std::wstring path) {
+    while (path.size() > 1 && (path.back() == L'\\' || path.back() == L'/')) {
+        // Keep a drive root such as C:\ intact.
+        if (path.size() == 3 && path[1] == L':') break;
+        path.pop_back();
+    }
+    return path;
+}
+
+// Quote one argument using the standard CommandLineToArgvW / MSVC parsing
+// rules. Always quoting and doubling backslashes before the closing quote makes
+// directories with spaces or trailing separators safe to pass to child tools.
+inline std::wstring QuoteCommandLineArgument(const std::wstring& argument) {
+    std::wstring quoted;
+    quoted.reserve(argument.size() + 2);
+    quoted.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t ch : argument) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (ch == L'"') {
+            quoted.append(backslashes * 2 + 1, L'\\');
+            quoted.push_back(L'"');
+            backslashes = 0;
+            continue;
+        }
+        quoted.append(backslashes, L'\\');
+        backslashes = 0;
+        quoted.push_back(ch);
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted.push_back(L'"');
+    return quoted;
 }
 
 inline bool EnsureDirectoryW(const std::wstring& path) {

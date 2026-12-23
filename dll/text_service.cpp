@@ -3,6 +3,7 @@
 #include "text_service.h"
 #include "class_factory.h"
 #include "window_class_utils.h"
+#include "tsf_trace.h"
 #include <atomic>
 #include "../shared/dpi_helper.h"
 #include "../shared/system_theme.h"
@@ -195,6 +196,8 @@ static ITfRange* acquireInsertionRange(ITfContext* pContext, TfEditCookie ec) {
 // ==================== CPinyinTextService 构造 / 析构 ====================
 CPinyinTextService::CPinyinTextService()
     : m_cRef(1), m_pThreadMgr(nullptr), m_clientId(0), m_activateFlags(0),
+      m_focusDocumentMgr(nullptr), m_uiLessMode(false), m_comLessMode(false),
+      m_secureMode(false), m_consoleMode(false),
       m_dwKeyEventCookie(0), m_dwCompositionCookie(0), m_dwDisplayAttrCookie(0),
       m_dwCompartmentKeyboardCookie(0), m_dwCompartmentConversionCookie(0),
       m_dwThreadMgrEventCookie(0), m_dwThreadFocusCookie(0),
@@ -217,6 +220,10 @@ CPinyinTextService::CPinyinTextService()
 
 CPinyinTextService::~CPinyinTextService() {
     hideCandidateWindow();
+    if (m_pComposition) {
+        m_pComposition->Release();
+        m_pComposition = nullptr;
+    }
     if (m_pCandidateUI) {
         m_pCandidateUI->SetShowCallback(nullptr);
         m_pCandidateUI->Shutdown();
@@ -235,6 +242,7 @@ CPinyinTextService::~CPinyinTextService() {
     if (g_pSharedEngine == &m_engine) g_pSharedEngine = nullptr;
     removeLangBarItem();
     releaseCompositionContext();
+    releaseFocusDocumentManager();
     if (m_pThreadMgr) {
         m_pThreadMgr->Release();
         m_pThreadMgr = nullptr;
@@ -2069,10 +2077,41 @@ STDMETHODIMP_(ULONG) CPinyinTextService::Release() {
 
 // ==================== ITfTextInputProcessorEx ====================
 STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD dwFlags) {
+    if (!ptim) return E_INVALIDARG;
+    if (m_pThreadMgr) {
+        PINYIN_TSF_TRACE("ActivateEx ignored: already active (tid=%u)", static_cast<unsigned>(m_clientId));
+        return S_OK;
+    }
+
     m_pThreadMgr = ptim;
     m_pThreadMgr->AddRef();
     m_clientId = tid;
     m_activateFlags = dwFlags;
+
+    // A host can activate the thread manager with ITfThreadMgrEx::ActivateEx and
+    // then install a profile through ActivateProfile. In that path the TIP's
+    // dwFlags can be zero even though the thread is UI-less, so query the
+    // thread manager as well. The two results are OR'ed.
+    DWORD activeFlags = dwFlags;
+    ITfThreadMgrEx* threadMgrEx = nullptr;
+    if (SUCCEEDED(m_pThreadMgr->QueryInterface(
+            IID_ITfThreadMgrEx, reinterpret_cast<void**>(&threadMgrEx))) &&
+        threadMgrEx) {
+        DWORD managerFlags = 0;
+        if (SUCCEEDED(threadMgrEx->GetActiveFlags(&managerFlags))) {
+            activeFlags |= managerFlags;
+        }
+        threadMgrEx->Release();
+    }
+    m_activateFlags = activeFlags;
+    m_uiLessMode = (activeFlags & TF_TMAE_UIELEMENTENABLEDONLY) != 0;
+    m_comLessMode = (activeFlags & TF_TMAE_COMLESS) != 0;
+    m_secureMode = (activeFlags & TF_TMAE_SECUREMODE) != 0;
+    m_consoleMode = (activeFlags & TF_TMAE_CONSOLE) != 0;
+    PINYIN_TSF_TRACE("ActivateEx tid=%u flags=0x%lX activeFlags=0x%lX uiLess=%d comLess=%d secure=%d console=%d",
+                     static_cast<unsigned>(m_clientId), static_cast<unsigned long>(dwFlags),
+                     static_cast<unsigned long>(activeFlags), m_uiLessMode ? 1 : 0,
+                     m_comLessMode ? 1 : 0, m_secureMode ? 1 : 0, m_consoleMode ? 1 : 0);
 
     // 加载设置并初始化长期复用的 OpenCC 服务。
     loadSettings();
@@ -2094,32 +2133,6 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     m_engine.setSmartCandidates(&m_smartCandidates);
     g_pSharedEngine = &m_engine;  // 候选窗口需要通过全局指针访问引擎
 
-    // 初始化 GDI+
-    Gdiplus::GdiplusStartupInput gdiSI;
-    Gdiplus::GdiplusStartup(&m_gdiplusToken, &gdiSI, nullptr);
-
-    // 创建候选窗口 (在 TSF 激活线程上, 由应用程序消息泵驱动)
-    // 设置指针以便候选窗口使用
-    m_candidateWin.m_pEngine = &m_engine;
-    m_candidateWin.m_pSettings = &m_settings;
-    m_candidateWin.m_convertForDisplay = [this](const std::wstring& text) {
-        if (m_engine.isVModeCandidatesActive()) return text;
-        return convertForDisplay(text);
-    };
-    m_candidateWin.create(g_hDllInst);
-    m_candidateWin.m_onCandidateClick = [this](int index) {
-        handleKeyCommit(index);
-    };
-    m_candidateWin.m_onThemeChanged = [this]() {
-        updateLangBarIcon();
-        m_candidateWin.refresh();
-        refreshCandidateUIElement(0);
-    };
-    m_candidateWin.m_onSettingsChanged = [this]() {
-        handleSettingsChanged();
-    };
-    OutputDebugStringA("[PinyinIME] Candidate window created\n");
-
     // UI-less / candidate-list data channel. BeginUIElement tells us whether
     // the host wants to draw candidates itself (games/fullscreen apps) or lets
     // this TIP draw its own window (ordinary desktop applications).
@@ -2130,23 +2143,26 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
         m_pCandidateUI->SetShowCallback([this](bool show) {
             if (m_syncingCandidateUIShownState) return;
             if (m_hostDrawsCandidates) return;
-            if (!m_candidateWin.m_hwnd) return;
             if (show) {
-                if (m_engine.hasInput() && !m_engine.m_candidates.empty()) {
+                ensureCandidateWindow();
+                if (m_candidateWin.m_hwnd && m_engine.hasInput() &&
+                    !m_engine.m_candidates.empty()) {
                     m_candidateWin.show(m_engine.getPageCandidates());
                 }
-            } else {
+            } else if (m_candidateWin.m_hwnd) {
                 m_candidateWin.hide();
             }
         });
     }
+
     m_pUIElementMgr = nullptr;
-    if (m_pThreadMgr && SUCCEEDED(m_pThreadMgr->QueryInterface(
+    if (SUCCEEDED(m_pThreadMgr->QueryInterface(
             IID_ITfUIElementMgr, reinterpret_cast<void**>(&m_pUIElementMgr)))) {
         // Keep the pointer for BeginUIElement/UpdateUIElement/EndUIElement.
     } else {
         m_pUIElementMgr = nullptr;
     }
+    PINYIN_TSF_TRACE("UIElementMgr=%p uilessMode=%d", m_pUIElementMgr, m_uiLessMode ? 1 : 0);
 
     // ── 1. 注册 KeyEventSink ──
     ITfKeystrokeMgr* pKeystrokeMgr = nullptr;
@@ -2205,8 +2221,13 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     m_nextSingleQuoteOpen = true;
 
     // 向 Windows 8+ Input Indicator 注册 GUID_LBI_INPUTMODE 模式按钮。
-    addLangBarItem();
-    updateLangBarIcon();
+    // A UI-less/console host owns the UI, so do not create an unrelated
+    // language-bar item there. The normal desktop path keeps the existing
+    // indicator behaviour.
+    if (!m_uiLessMode && !m_comLessMode && !m_consoleMode) {
+        addLangBarItem();
+        updateLangBarIcon();
+    }
 
     // ── 3. 注册 DisplayAttributeProvider (组合文本显示属性) ──
     ITfSourceSingle* pSourceSingle = nullptr;
@@ -2217,16 +2238,30 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
         pSourceSingle->Release();
     }
 
+    // In normal hosts create the window eagerly; in UI-less mode defer it until
+    // the host explicitly returns pbShow=TRUE from BeginUIElement.
+    if (!m_uiLessMode && !m_consoleMode) {
+        ensureCandidateWindow();
+    }
+
+    PINYIN_TSF_TRACE("ActivateEx complete uiLess=%d candidateWindow=%p",
+                     m_uiLessMode ? 1 : 0, m_candidateWin.m_hwnd);
     return S_OK;
 }
 
 STDMETHODIMP CPinyinTextService::Deactivate() {
-    // 如果正在组合, 提交残留文本
+    PINYIN_TSF_TRACE("Deactivate start composing=%d pending=%d",
+                     m_bComposing ? 1 : 0, static_cast<int>(m_pendingAction));
+
+    // Queue (and, when possible, synchronously finish) the cancellation on the
+    // context that owns the composition before the thread manager is released.
+    // If the host rejects a synchronous edit session, the async edit session
+    // keeps its own target-context reference and can still end the composition.
     if (m_bComposing) {
-        cancelComposition();
+        cancelComposition(true);
     }
 
-        // Windows 在 profile 失活后自动隐藏 GUID_LBI_INPUTMODE 项。
+    // Windows 在 profile 失活后自动隐藏 GUID_LBI_INPUTMODE 项。
     removeLangBarItem();
 
     // ── 1. 注销 KeyEventSink ──
@@ -2302,6 +2337,7 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
     m_candidateWin.destroy();
     m_candidateWin.m_pEngine = nullptr;
     releaseCompositionContext();
+    releaseFocusDocumentManager();
     if (m_pCandidateUI) {
         m_pCandidateUI->SetShowCallback(nullptr);
         m_pCandidateUI->Shutdown();
@@ -2328,13 +2364,16 @@ STDMETHODIMP CPinyinTextService::Deactivate() {
     }
 
     // ITfTextInputProcessor::Deactivate must release every reference to the
-    // thread manager before returning. Any pending edit session now holds its
-    // own service reference and observes m_pThreadMgr == nullptr as a no-op.
+    // thread manager before returning. A pending ACT_COMMIT/ACT_CANCEL edit
+    // session holds its own service and target-context references and may
+    // still finish Ending the composition after this point; START/UPDATE
+    // sessions observe m_pThreadMgr == nullptr and become no-ops.
     if (m_pThreadMgr) {
         m_pThreadMgr->Release();
         m_pThreadMgr = nullptr;
     }
 
+    PINYIN_TSF_TRACE("Deactivate complete");
     return S_OK;
 }
 
@@ -2439,11 +2478,13 @@ void CPinyinTextService::persistSettings() {
     if (message) PostMessageW(HWND_BROADCAST, message, 0, 0);
 }
 
-STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
+STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext* pContext, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     *pfEaten = FALSE;
     if (g_langBarThemedMenuActive.load(std::memory_order_relaxed)) return S_OK;
 
     DWORD vk = (DWORD)wParam;
+    PINYIN_TSF_TRACE("OnTestKeyDown vk=0x%lX ctx=%p input=%zu",
+                     static_cast<unsigned long>(vk), pContext, m_engine.rawInput().size());
     const bool isShiftKey = vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
     if (isShiftKey) {
         handleShiftKeyDown(vk, lParam);
@@ -2545,7 +2586,7 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARA
         }
 
         if (m_shiftToggle.firstModifiedKey == 0) {
-            if (commitRawInputBuffer()) {
+            if (commitRawInputBuffer(pContext)) {
                 m_shiftToggle.firstModifiedKey = vk;
             } else {
                 // 同步提交失败时禁止该键先落屏，避免产生 A + nihao 的错误顺序。
@@ -2698,6 +2739,9 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     DWORD vk = (DWORD)wParam;
     *pfEaten = FALSE;
     if (g_langBarThemedMenuActive.load(std::memory_order_relaxed)) return S_OK;
+    PINYIN_TSF_TRACE("OnKeyDown vk=0x%lX ctx=%p composing=%d input=%zu candidates=%zu",
+                     static_cast<unsigned long>(vk), pContext, m_bComposing ? 1 : 0,
+                     m_engine.rawInput().size(), m_engine.m_candidates.size());
 
     const bool isShiftKey = vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
     if (isShiftKey) {
@@ -2736,6 +2780,9 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
 
     const bool chineseMode = isChineseMode();
     const bool capsLock = (GetKeyState(VK_CAPITAL) & 1) != 0;
+    PINYIN_TSF_TRACE("OnKeyDown state chinese=%d caps=%d shift=%d ctrl=%d alt=%d",
+                     chineseMode ? 1 : 0, capsLock ? 1 : 0, shiftDown ? 1 : 0,
+                     ctrlDown ? 1 : 0, altDown ? 1 : 0);
     const bool useChinesePunctuation = ShouldUseChinesePunctuation(
         chineseMode, capsLock, m_settings.chinesePunctuation);
 
@@ -2768,7 +2815,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         wchar_t fullWidth = 0;
         if (shiftDown) m_shiftToggle.modifierUsed = true;
         if (translateFullWidthCharacter(vk, &fullWidth)) {
-            commitComposition(std::wstring(1, fullWidth));
+            commitComposition(std::wstring(1, fullWidth), false, pContext);
             *pfEaten = TRUE;
         }
         return S_OK;
@@ -2789,7 +2836,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     if (shiftDown && !ctrlDown && !altDown && !winDown &&
         useChinesePunctuation && HasChinesePunctuation(vk, true)) {
         m_shiftToggle.modifierUsed = true;
-        commitChinesePunctuation(vk, true);
+        commitChinesePunctuation(vk, true, pContext);
         *pfEaten = TRUE;
         return S_OK;
     }
@@ -2815,7 +2862,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     if (shiftDown) {
         m_shiftToggle.modifierUsed = true;
         if (m_shiftToggle.firstModifiedKey == 0) {
-            if (commitRawInputBuffer()) {
+            if (commitRawInputBuffer(pContext)) {
                 m_shiftToggle.firstModifiedKey = vk;
             } else {
                 *pfEaten = TRUE;
@@ -2840,7 +2887,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         m_engine.clear();
         m_candidateNavigationActive = false;
         hideCandidateWindow();
-        commitComposition(utf8ToWide(rawText));
+        commitComposition(utf8ToWide(rawText), false, pContext);
         *pfEaten = TRUE;
         return S_OK;
     }
@@ -3094,7 +3141,7 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
     if (useChinesePunctuation) {
         bool shiftDown2 = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
                           m_shiftToggle.shiftDown;
-        if (commitChinesePunctuation(vk, shiftDown2)) {
+        if (commitChinesePunctuation(vk, shiftDown2, pContext)) {
             *pfEaten = TRUE;
             return S_OK;
         }
@@ -3153,6 +3200,48 @@ void CPinyinTextService::releaseCompositionContext() {
     }
 }
 
+void CPinyinTextService::setFocusDocumentManager(ITfDocumentMgr* pDocumentMgr) {
+    if (pDocumentMgr) pDocumentMgr->AddRef();
+    if (m_focusDocumentMgr) m_focusDocumentMgr->Release();
+    m_focusDocumentMgr = pDocumentMgr;
+}
+
+void CPinyinTextService::releaseFocusDocumentManager() {
+    if (m_focusDocumentMgr) {
+        m_focusDocumentMgr->Release();
+        m_focusDocumentMgr = nullptr;
+    }
+}
+
+ITfContext* CPinyinTextService::resolveEditContext(ITfContext* preferredContext) const {
+    ITfContext* context = nullptr;
+    if (preferredContext) {
+        preferredContext->AddRef();
+        return preferredContext;
+    }
+
+    if (m_pThreadMgr) {
+        ITfDocumentMgr* focusDoc = nullptr;
+        if (SUCCEEDED(m_pThreadMgr->GetFocus(&focusDoc)) && focusDoc) {
+            if (FAILED(focusDoc->GetTop(&context))) context = nullptr;
+            focusDoc->Release();
+            if (context) return context;
+        }
+    }
+
+    if (m_focusDocumentMgr) {
+        if (SUCCEEDED(m_focusDocumentMgr->GetTop(&context)) && context) {
+            return context;
+        }
+    }
+
+    if (m_pCompositionContext) {
+        m_pCompositionContext->AddRef();
+        return m_pCompositionContext;
+    }
+    return nullptr;
+}
+
 void CPinyinTextService::clearTransientInputState(bool requestCancel) {
     m_shiftToggle = ShiftToggleState{};
     m_ctrlToggle = ShiftToggleState{};
@@ -3197,18 +3286,27 @@ void CPinyinTextService::handleServiceFocusLost() {
 
 void CPinyinTextService::handleServiceFocusGained() {
     // A previous focus-loss cancellation may have been queued against a
-    // context that is no longer focused. Drop the local stale composition so
-    // it can never block the first key in the new window.
+    // context that is no longer focused. First try a synchronous cancellation
+    // on the owning context; if the host refuses it, drop the local stale
+    // composition so it can never block the first key in the new window.
     if (m_bComposing && m_pendingAction == ACT_CANCEL) {
-        if (m_pComposition) {
-            m_pComposition->Release();
-            m_pComposition = nullptr;
+        if (m_pThreadMgr && m_pCompositionContext) {
+            cancelComposition(true);
         }
-        m_bComposing = false;
-        m_pendingAction = ACT_NONE;
-        m_pendingCommit.clear();
-        m_pendingPartialCommit = CommitPlan{};
-        releaseCompositionContext();
+        if (m_bComposing && m_pendingAction == ACT_CANCEL) {
+            PINYIN_TSF_TRACE("FocusGained: dropping stale pending composition");
+            if (m_pComposition) {
+                m_pComposition->Release();
+                m_pComposition = nullptr;
+            }
+            m_bComposing = false;
+            m_pendingAction = ACT_NONE;
+            m_pendingCommit.clear();
+            m_pendingPartialCommit = CommitPlan{};
+            releaseCompositionContext();
+            m_candidateWin.clearCaretAnchors();
+            hideCandidateWindow();
+        }
     }
     // 焦点恢复时从 TSF 重新同步，避免使用陈旧的本地缓存。
     loadSettings();
@@ -3218,6 +3316,8 @@ void CPinyinTextService::handleServiceFocusGained() {
 
 // ITfKeyEventSink::OnSetFocus — 焦点丢失时清理候选窗口
 STDMETHODIMP CPinyinTextService::OnSetFocus(BOOL fForeground) {
+    PINYIN_TSF_TRACE("KeySink::OnSetFocus fForeground=%d composing=%d",
+                     fForeground ? 1 : 0, m_bComposing ? 1 : 0);
     if (fForeground) {
         handleServiceFocusGained();
     } else {
@@ -3231,27 +3331,59 @@ STDMETHODIMP CPinyinTextService::OnInitDocumentMgr(ITfDocumentMgr*) {
     return S_OK;
 }
 
-STDMETHODIMP CPinyinTextService::OnUninitDocumentMgr(ITfDocumentMgr*) {
+STDMETHODIMP CPinyinTextService::OnUninitDocumentMgr(ITfDocumentMgr* pdim) {
+    PINYIN_TSF_TRACE("OnUninitDocumentMgr pdim=%p cached=%p composing=%d",
+                     pdim, m_focusDocumentMgr, m_bComposing ? 1 : 0);
+    if (pdim && pdim == m_focusDocumentMgr) {
+        // The document is going away; do not queue an edit session against it.
+        // Release local composition state first, then drop the cached focus.
+        clearTransientInputState(false);
+        releaseFocusDocumentManager();
+    }
     return S_OK;
 }
 
 STDMETHODIMP CPinyinTextService::OnSetFocus(
         ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) {
+    PINYIN_TSF_TRACE("OnSetFocus focus=%p prev=%p composing=%d",
+                     pdimFocus, pdimPrevFocus, m_bComposing ? 1 : 0);
     if (pdimFocus != pdimPrevFocus) {
-        handleServiceFocusLost();
+        // The old document may still be alive and own a composition. Queue a
+        // cancellation against m_pCompositionContext before changing our
+        // cached focus, so a focus transition cannot leave a dangling
+        // composition that later "infects" another application/context.
+        if (m_bComposing) handleServiceFocusLost();
+        setFocusDocumentManager(pdimFocus);
         if (pdimFocus) handleServiceFocusGained();
+    } else {
+        setFocusDocumentManager(pdimFocus);
     }
     return S_OK;
 }
 
-STDMETHODIMP CPinyinTextService::OnPushContext(ITfContext*) {
+STDMETHODIMP CPinyinTextService::OnPushContext(ITfContext* pic) {
+    PINYIN_TSF_TRACE("OnPushContext ctx=%p compositionCtx=%p composing=%d",
+                     pic, m_pCompositionContext, m_bComposing ? 1 : 0);
+    if (m_pCompositionContext && pic && pic != m_pCompositionContext) {
+        // A popup/menu/other context was pushed above the composition owner.
+        // Cancel the old composition through its owning context; never let a
+        // stale composition survive into the new context stack.
+        handleServiceFocusLost();
+    }
     return S_OK;
 }
 
 STDMETHODIMP CPinyinTextService::OnPopContext(ITfContext* pic) {
-    // The active composition context disappeared from the stack. Its
-    // ITfComposition may already be invalid, so only clear local state.
+    PINYIN_TSF_TRACE("OnPopContext ctx=%p compositionCtx=%p composing=%d",
+                     pic, m_pCompositionContext, m_bComposing ? 1 : 0);
     if (pic && pic == m_pCompositionContext) {
+        // The context that owns the composition is leaving the stack. Try to
+        // cancel through its owning context first; the edit session carries
+        // its own context reference. Always clear local state afterwards so a
+        // popped context can never leak into the next focused application.
+        if (m_bComposing) {
+            cancelComposition(true);
+        }
         clearTransientInputState(false);
     }
     return S_OK;
@@ -3260,11 +3392,13 @@ STDMETHODIMP CPinyinTextService::OnPopContext(ITfContext* pic) {
 // ITfThreadFocusSink — application-window focus notifications. Some hosts
 // only deliver this path, not ITfKeyEventSink::OnSetFocus.
 STDMETHODIMP CPinyinTextService::OnSetThreadFocus() {
+    PINYIN_TSF_TRACE("OnSetThreadFocus composing=%d", m_bComposing ? 1 : 0);
     handleServiceFocusGained();
     return S_OK;
 }
 
 STDMETHODIMP CPinyinTextService::OnKillThreadFocus() {
+    PINYIN_TSF_TRACE("OnKillThreadFocus composing=%d", m_bComposing ? 1 : 0);
     handleServiceFocusLost();
     return S_OK;
 }
@@ -3275,9 +3409,16 @@ STDMETHODIMP CPinyinTextService::OnCompositionTerminated(TfEditCookie, ITfCompos
         return S_OK;
     }
     if (m_pComposition == pComposition) {
+        PINYIN_TSF_TRACE("OnCompositionTerminated external pending=%d",
+                         static_cast<int>(m_pendingAction));
         m_pComposition->Release();
         m_pComposition = nullptr;
         m_bComposing = false;
+        // Invalidate any older queued START/UPDATE/PARTIAL session so it cannot
+        // resurrect a composition that the host has already terminated.
+        m_pendingAction = ACT_NONE;
+        m_pendingCommit.clear();
+        m_pendingPartialCommit = CommitPlan{};
         releaseCompositionContext();
         m_candidateWin.clearCaretAnchors();
         m_engine.clear();
@@ -3466,15 +3607,26 @@ void CPinyinTextService::applyChineseModeTransition(bool chineseMode) {
 
 void CPinyinTextService::initializeConversionCompartment() {
     DWORD flags = 0;
-    if (readConversionFlags(&flags)) {
-        m_chineseModeCache = (flags & TF_CONVERSIONMODE_NATIVE) != 0;
-        m_fullShapeModeCache = (flags & TF_CONVERSIONMODE_FULLSHAPE) != 0;
+    const bool hasFlags = readConversionFlags(&flags);
+
+    // A newly selected Chinese TIP must start in native/Chinese mode. The
+    // conversion compartment is thread-global and can still hold English
+    // state left by another TIP (or by the game/CUAS before this profile was
+    // activated). Inheriting that bit made the first keys pass straight
+    // through as WM_CHAR in legacy IMM32/CUAS hosts such as game
+    // Preserve the full-shape/sentence bits, but force NATIVE on activation.
+    const DWORD desiredFlags = flags | TF_CONVERSIONMODE_NATIVE;
+    m_chineseModeCache = true;
+    m_fullShapeModeCache = (desiredFlags & TF_CONVERSIONMODE_FULLSHAPE) != 0;
+
+    if (hasFlags && desiredFlags == flags) {
         return;
     }
 
-    // 舱室尚未初始化时，以中文模式建立 TSF 状态。
-    m_chineseModeCache = true;
-    HRESULT hr = writeChineseModeToCompartment(true);
+    const HRESULT hr = writeConversionFlags(desiredFlags);
+    PINYIN_TSF_TRACE("initializeConversionCompartment hasFlags=%d old=0x%lX desired=0x%lX hr=0x%08lX",
+                     hasFlags ? 1 : 0, static_cast<unsigned long>(flags),
+                     static_cast<unsigned long>(desiredFlags), static_cast<unsigned long>(hr));
     if (FAILED(hr)) {
         OutputDebugStringA("[PinyinIME] Failed to initialize conversion compartment\n");
     }
@@ -3504,17 +3656,16 @@ STDMETHODIMP CPinyinTextService::OnChange(REFGUID rguid) {
                             // 延迟提交 (Async)
                             m_pendingCommit = utf8ToWide(rawText);
                             m_pendingAction = ACT_COMMIT;
-                            ITfDocumentMgr* pDocMgr = nullptr;
-                            if (SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
-                                ITfContext* pCtx = nullptr;
-                                if (SUCCEEDED(pDocMgr->GetTop(&pCtx)) && pCtx) {
-                                    HRESULT hrSession = S_OK;
-                                    pCtx->RequestEditSession(m_clientId,
-                                        new CPinyinEditSession(this),
-                                        TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
-                                    pCtx->Release();
-                                }
-                                pDocMgr->Release();
+                            ITfContext* pCtx = resolveEditContext(nullptr);
+                            if (pCtx) {
+                                HRESULT hrSession = S_OK;
+                                pCtx->RequestEditSession(m_clientId,
+                                    new CPinyinEditSession(this, pCtx),
+                                    TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession);
+                                pCtx->Release();
+                            } else {
+                                m_pendingCommit.clear();
+                                m_pendingAction = ACT_NONE;
                             }
                         }
                     }
@@ -3540,14 +3691,16 @@ STDMETHODIMP CPinyinTextService::OnChange(REFGUID rguid) {
 }
 
 // ==================== 组合管理 ====================
-void CPinyinTextService::startComposition(ITfContext* pContext, TfEditCookie ec) {
-    if (m_bComposing) return;
+bool CPinyinTextService::startComposition(ITfContext* pContext, TfEditCookie ec) {
+    if (m_bComposing) return m_pComposition != nullptr;
+    if (!pContext) return false;
 
     // 获取当前选区；无显式选区时退回 ITfInsertAtSelection(TF_IAS_QUERYONLY)。
     ITfRange* pInsertionRange = acquireInsertionRange(pContext, ec);
     if (!pInsertionRange) {
+        PINYIN_TSF_TRACE("startComposition: no insertion range ctx=%p", pContext);
         OutputDebugStringA("[PinyinIME] No insertion range for composition\n");
-        return;
+        return false;
     }
     m_candidateWin.clearCaretAnchors();
 
@@ -3568,53 +3721,69 @@ void CPinyinTextService::startComposition(ITfContext* pContext, TfEditCookie ec)
 
     // StartComposition 在 ITfContextComposition 接口上
     ITfContextComposition* pCompCtx = nullptr;
-    if (SUCCEEDED(pContext->QueryInterface(IID_ITfContextComposition, (void**)&pCompCtx)) && pCompCtx) {
-        ITfComposition* pComp = nullptr;
-        if (SUCCEEDED(pCompCtx->StartComposition(ec, pInsertionRange,
-                static_cast<ITfCompositionSink*>(this), &pComp)) && pComp) {
-            m_pComposition = pComp;
-            setCompositionContext(pContext);
-            m_bComposing = true;
-
-            // 将拼音缓冲区写入组合范围
-            std::wstring wBuf = utf8ToWide(m_engine.displayBuffer());
-            pInsertionRange->SetText(ec, 0, wBuf.c_str(), (LONG)wBuf.size());
-
-            // 将 TSF 空选区放到 InputSession 的显示光标位置。
-            const LONG cursorOffset = static_cast<LONG>(std::min<size_t>(
-                m_engine.displayCursorOffset(), wBuf.size()));
-            setCollapsedCaretSelection(
-                pContext, ec, pInsertionRange, cursorOffset, &m_candidateWin);
-        }
-        pCompCtx->Release();
+    HRESULT hrStart = E_FAIL;
+    ITfComposition* pComp = nullptr;
+    if (SUCCEEDED(pContext->QueryInterface(
+            IID_ITfContextComposition, reinterpret_cast<void**>(&pCompCtx))) &&
+        pCompCtx) {
+        hrStart = pCompCtx->StartComposition(ec, pInsertionRange,
+            static_cast<ITfCompositionSink*>(this), &pComp);
     }
 
+    if (pCompCtx) pCompCtx->Release();
+    if (FAILED(hrStart) || !pComp) {
+        pInsertionRange->Release();
+        PINYIN_TSF_TRACE("startComposition failed ctx=%p hr=0x%08lX",
+                         pContext, static_cast<unsigned long>(hrStart));
+        return false;
+    }
+
+    m_pComposition = pComp;
+    setCompositionContext(pContext);
+    m_bComposing = true;
+
+    // 将拼音缓冲区写入组合范围
+    std::wstring wBuf = utf8ToWide(m_engine.displayBuffer());
+    pInsertionRange->SetText(ec, 0, wBuf.c_str(), static_cast<LONG>(wBuf.size()));
+
+    // 将 TSF 空选区放到 InputSession 的显示光标位置。
+    const LONG cursorOffset = static_cast<LONG>(std::min<size_t>(
+        m_engine.displayCursorOffset(), wBuf.size()));
+    setCollapsedCaretSelection(
+        pContext, ec, pInsertionRange, cursorOffset, &m_candidateWin);
     pInsertionRange->Release();
+
+    PINYIN_TSF_TRACE("startComposition ok ctx=%p comp=%p len=%u",
+                     pContext, m_pComposition, static_cast<unsigned>(wBuf.size()));
+    return true;
 }
 
-void CPinyinTextService::updateComposition(ITfContext* pContext, TfEditCookie ec) {
+bool CPinyinTextService::updateComposition(ITfContext* pContext, TfEditCookie ec) {
     if (!m_bComposing || !m_pComposition) {
         // 可能组合被意外终止, 重新开始
-        startComposition(pContext, ec);
-        return;
+        return startComposition(pContext, ec);
     }
 
     ITfRange* pRange = nullptr;
-    if (SUCCEEDED(m_pComposition->GetRange(&pRange)) && pRange) {
-        // Do not clear the last valid anchors before measuring the new caret.
-        // GetTextExt can transiently return TS_E_NOLAYOUT or {0,0,0,0} while
-        // the host relayouts the composition; retaining the previous anchor
-        // prevents the candidate window from jumping to a screen corner.
-        std::wstring wBuf = utf8ToWide(m_engine.displayBuffer());
-        pRange->SetText(ec, 0, wBuf.c_str(), (LONG)wBuf.size());
-
-        // 将 TSF 空选区放到 InputSession 的显示光标位置。
-        const LONG cursorOffset = static_cast<LONG>(std::min<size_t>(
-            m_engine.displayCursorOffset(), wBuf.size()));
-        setCollapsedCaretSelection(
-            pContext, ec, pRange, cursorOffset, &m_candidateWin);
-        pRange->Release();
+    if (FAILED(m_pComposition->GetRange(&pRange)) || !pRange) {
+        PINYIN_TSF_TRACE("updateComposition: GetRange failed ctx=%p", pContext);
+        return false;
     }
+
+    // Do not clear the last valid anchors before measuring the new caret.
+    // GetTextExt can transiently return TS_E_NOLAYOUT or {0,0,0,0} while
+    // the host relayouts the composition; retaining the previous anchor
+    // prevents the candidate window from jumping to a screen corner.
+    std::wstring wBuf = utf8ToWide(m_engine.displayBuffer());
+    pRange->SetText(ec, 0, wBuf.c_str(), static_cast<LONG>(wBuf.size()));
+
+    // 将 TSF 空选区放到 InputSession 的显示光标位置。
+    const LONG cursorOffset = static_cast<LONG>(std::min<size_t>(
+        m_engine.displayCursorOffset(), wBuf.size()));
+    setCollapsedCaretSelection(
+        pContext, ec, pRange, cursorOffset, &m_candidateWin);
+    pRange->Release();
+    return true;
 }
 
 bool CPinyinTextService::performPartialCommit(
@@ -3764,7 +3933,8 @@ cleanup:
     return succeeded;
 }
 
-bool CPinyinTextService::commitChinesePunctuation(DWORD vk, bool shift) {
+bool CPinyinTextService::commitChinesePunctuation(
+        DWORD vk, bool shift, ITfContext* preferredContext) {
     const ChinesePunctuationChoice choice = ResolveChinesePunctuation(
         vk, shift, m_nextDoubleQuoteOpen, m_nextSingleQuoteOpen);
     if (!choice) return false;
@@ -3782,7 +3952,7 @@ bool CPinyinTextService::commitChinesePunctuation(DWORD vk, bool shift) {
             hideCandidateWindow();
             const std::wstring committedWord = formatCandidateForCommit(
                 utf8ToWide(word), vModeCandidate);
-            committed = commitComposition(committedWord + punctuation);
+            committed = commitComposition(committedWord + punctuation, false, preferredContext);
         } else {
             // Invalid/partial pinyin can have a buffer without candidates. Commit the
             // raw buffer together with the punctuation and clear it so the next key
@@ -3792,10 +3962,10 @@ bool CPinyinTextService::commitChinesePunctuation(DWORD vk, bool shift) {
             m_candidateNavigationActive = false;
             m_pendingStripQuote = false;
             hideCandidateWindow();
-            committed = commitComposition(raw + punctuation);
+            committed = commitComposition(raw + punctuation, false, preferredContext);
         }
     } else {
-        committed = commitComposition(punctuation);
+        committed = commitComposition(punctuation, false, preferredContext);
     }
 
     if (committed) {
@@ -3805,13 +3975,13 @@ bool CPinyinTextService::commitChinesePunctuation(DWORD vk, bool shift) {
     return true;
 }
 
-bool CPinyinTextService::commitRawInputBuffer() {
+bool CPinyinTextService::commitRawInputBuffer(ITfContext* preferredContext) {
     if (!m_engine.hasInput()) return true;
 
     // 原样提交输入缓冲，不做拼音候选、繁简转换或标点转换。
     const std::wstring rawText = utf8ToWide(m_engine.rawInput());
     // Shift 处理发生在 keystroke 阶段，允许同步 edit session，确保原始文本先于后续按键上屏。
-    const bool committed = commitComposition(rawText, true);
+    const bool committed = commitComposition(rawText, true, preferredContext);
     if (!committed) {
         OutputDebugStringA("[PinyinIME] Raw input commit failed; buffer retained\n");
         return false;
@@ -3825,43 +3995,56 @@ bool CPinyinTextService::commitRawInputBuffer() {
     return true;
 }
 
-bool CPinyinTextService::commitComposition(const std::wstring& text, bool synchronous) {
+bool CPinyinTextService::commitComposition(
+        const std::wstring& text, bool synchronous, ITfContext* preferredContext) {
     m_pendingCommit = text;
     m_pendingAction = ACT_COMMIT;
     // 清除 TSF 光标位置缓存
     m_candidateWin.clearCaretAnchors();
 
-    bool completed = false;
-    ITfDocumentMgr* pDocMgr = nullptr;
-    if (SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
-        ITfContext* pContext = nullptr;
-        if (SUCCEEDED(pDocMgr->GetTop(&pContext)) && pContext) {
-            HRESULT hrSession = S_OK;
-            const DWORD flags = synchronous
-                ? (TF_ES_SYNC | TF_ES_READWRITE)
-                : (TF_ES_ASYNCDONTCARE | TF_ES_READWRITE);
-            const HRESULT hrRequest = pContext->RequestEditSession(m_clientId,
-                new CPinyinEditSession(this), flags, &hrSession);
+    // Prefer the context that owns the composition. The game/CUAS context is a
+    // valid edit target even when GetFocus() is temporarily NULL or points at
+    // another document during a focus transition.
+    ITfContext* pContext = nullptr;
+    if (m_pCompositionContext) {
+        m_pCompositionContext->AddRef();
+        pContext = m_pCompositionContext;
+    } else {
+        pContext = resolveEditContext(preferredContext);
+    }
+    PINYIN_TSF_TRACE("commitComposition ctx=%p textLen=%u sync=%d",
+                     pContext, static_cast<unsigned>(text.size()), synchronous ? 1 : 0);
 
-            completed = SUCCEEDED(hrRequest) && SUCCEEDED(hrSession);
-            if (synchronous && hrSession == TF_S_ASYNC) {
-                completed = false;
-            }
-            pContext->Release();
-        }
-        pDocMgr->Release();
+    bool completed = false;
+    if (pContext) {
+        HRESULT hrSession = S_OK;
+        const DWORD flags = synchronous
+            ? (TF_ES_SYNC | TF_ES_READWRITE)
+            : (TF_ES_ASYNCDONTCARE | TF_ES_READWRITE);
+        const HRESULT hrRequest = pContext->RequestEditSession(
+            m_clientId, new CPinyinEditSession(this, pContext), flags, &hrSession);
+
+        // TF_S_ASYNC is a positive success code: the edit session is queued
+        // and still carries its own target context. Treating it as "not
+        // completed" made the synchronous Shift-commit path clear the engine
+        // buffer while the queued session later became a no-op, or worse left
+        // the raw buffer retained for the next key. The pending commit state is
+        // intentionally kept alive for that queued session.
+        completed = SUCCEEDED(hrRequest) && SUCCEEDED(hrSession);
+        PINYIN_TSF_TRACE("commitComposition request=0x%08lX session=0x%08lX accepted=%d",
+                         static_cast<unsigned long>(hrRequest),
+                         static_cast<unsigned long>(hrSession), completed ? 1 : 0);
+        pContext->Release();
     }
 
-    if (!completed) {
-        if (m_pendingAction == ACT_COMMIT) {
-            m_pendingAction = ACT_NONE;
-        }
+    if (!completed && m_pendingAction == ACT_COMMIT) {
+        m_pendingAction = ACT_NONE;
         m_pendingCommit.clear();
     }
     return completed;
 }
 
-void CPinyinTextService::cancelComposition() {
+void CPinyinTextService::cancelComposition(bool synchronous) {
     m_pendingCommit = L"";
     m_pendingAction = ACT_CANCEL;
     // 清除 TSF 光标位置缓存
@@ -3875,27 +4058,50 @@ void CPinyinTextService::cancelComposition() {
     if (m_pCompositionContext) {
         m_pCompositionContext->AddRef();
         pContext2 = m_pCompositionContext;
-    } else if (m_pThreadMgr) {
-        ITfDocumentMgr* pDocMgr2 = nullptr;
-        if (SUCCEEDED(m_pThreadMgr->GetFocus(&pDocMgr2)) && pDocMgr2) {
-            if (FAILED(pDocMgr2->GetTop(&pContext2))) pContext2 = nullptr;
-            pDocMgr2->Release();
-        }
+    } else {
+        pContext2 = resolveEditContext(nullptr);
     }
+
     if (pContext2) {
         HRESULT hrSession2 = S_OK;
-        pContext2->RequestEditSession(m_clientId,
-            new CPinyinEditSession(this),
-            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hrSession2);
+        const DWORD flags = synchronous
+            ? (TF_ES_SYNC | TF_ES_READWRITE)
+            : (TF_ES_ASYNCDONTCARE | TF_ES_READWRITE);
+        const HRESULT hrRequest = pContext2->RequestEditSession(
+            m_clientId, new CPinyinEditSession(this, pContext2), flags, &hrSession2);
+        PINYIN_TSF_TRACE("cancelComposition ctx=%p sync=%d request=0x%08lX session=0x%08lX",
+                         pContext2, synchronous ? 1 : 0,
+                         static_cast<unsigned long>(hrRequest),
+                         static_cast<unsigned long>(hrSession2));
+        if (synchronous && m_bComposing && hrSession2 != TF_S_ASYNC &&
+            (FAILED(hrRequest) || FAILED(hrSession2))) {
+            // A synchronous edit session can be rejected while the host is
+            // inside another TSF callback. Fall back to a queued session on
+            // the same owning context; the edit session carries its own
+            // context reference and remains valid after Deactivate.
+            HRESULT retrySession = S_OK;
+            const HRESULT retryRequest = pContext2->RequestEditSession(
+                m_clientId, new CPinyinEditSession(this, pContext2),
+                TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &retrySession);
+            PINYIN_TSF_TRACE("cancelComposition async fallback request=0x%08lX session=0x%08lX",
+                             static_cast<unsigned long>(retryRequest),
+                             static_cast<unsigned long>(retrySession));
+        }
         pContext2->Release();
+    } else {
+        PINYIN_TSF_TRACE("cancelComposition: no context");
     }
 }
 
 // ==================== ITfEditSession (在 text_service.h 中声明) ====================
-CPinyinEditSession::CPinyinEditSession(CPinyinTextService* pService)
-    : m_cRef(1), m_pService(pService), m_requestedAction(0),
-      m_partialPlan() {
+CPinyinEditSession::CPinyinEditSession(
+        CPinyinTextService* pService, ITfContext* targetContext)
+    : m_cRef(1), m_pService(pService), m_targetContext(targetContext),
+      m_requestedAction(0), m_partialPlan() {
     InterlockedIncrement(&g_cDllRef);
+    if (m_targetContext) {
+        m_targetContext->AddRef();
+    }
     if (m_pService) {
         m_pService->AddRef();
         m_requestedAction = static_cast<int>(m_pService->m_pendingAction);
@@ -3904,6 +4110,10 @@ CPinyinEditSession::CPinyinEditSession(CPinyinTextService* pService)
 }
 
 CPinyinEditSession::~CPinyinEditSession() {
+    if (m_targetContext) {
+        m_targetContext->Release();
+        m_targetContext = nullptr;
+    }
     if (m_pService) {
         m_pService->Release();
         m_pService = nullptr;
@@ -3914,21 +4124,43 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
     if (!m_pService) return E_FAIL;
 
     CPinyinTextService* svc = m_pService;
-    // Deactivate participates in the same service lifetime. An edit session
-    // queued before shutdown must become a no-op once the thread manager has
-    // been released instead of touching partially torn-down state.
-    if (!svc->m_pThreadMgr) return S_OK;
-
-    // 获取当前聚焦的上下文 (标准 TSF 模式: 在 edit session 内通过 thread manager 获取)
-    ITfDocumentMgr* pDocMgr = nullptr;
-    ITfContext* pContext = nullptr;
-    if (SUCCEEDED(svc->m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
-        pDocMgr->GetTop(&pContext);
-        pDocMgr->Release();
-    }
-
     const auto requested =
         static_cast<CPinyinTextService::PendingAction>(m_requestedAction);
+
+    // Use the exact context on which RequestEditSession() was called. In
+    // legacy IMM32/CUAS hosts (old QQ), GetFocus() can be NULL or can
+    // already point at a different document when the queued session runs. The
+    // old code re-queried GetFocus() here and silently dropped the session.
+    ITfContext* pContext = nullptr;
+    if (m_targetContext) {
+        m_targetContext->AddRef();
+        pContext = m_targetContext;
+    } else if (svc->m_pThreadMgr) {
+        ITfDocumentMgr* pDocMgr = nullptr;
+        if (SUCCEEDED(svc->m_pThreadMgr->GetFocus(&pDocMgr)) && pDocMgr) {
+            pDocMgr->GetTop(&pContext);
+            pDocMgr->Release();
+        }
+    }
+    if (!pContext &&
+        (requested == CPinyinTextService::ACT_COMMIT ||
+         requested == CPinyinTextService::ACT_CANCEL)) {
+        pContext = svc->resolveEditContext(nullptr);
+    }
+
+    PINYIN_TSF_TRACE("DoEditSession action=%d ctx=%p composing=%d pending=%d threadMgr=%p",
+                     static_cast<int>(requested), pContext, svc->m_bComposing ? 1 : 0,
+                     static_cast<int>(svc->m_pendingAction), svc->m_pThreadMgr);
+
+    // A START/UPDATE/PARTIAL edit session created before Deactivate must become
+    // a no-op. COMMIT/CANCEL carries its own target context and is allowed to
+    // finish ending the composition after Deactivate released the thread mgr.
+    if (!svc->m_pThreadMgr &&
+        requested != CPinyinTextService::ACT_COMMIT &&
+        requested != CPinyinTextService::ACT_CANCEL) {
+        if (pContext) pContext->Release();
+        return S_OK;
+    }
 
     // 只按创建 edit session 时捕获的动作分派。旧版本读取实时
     // m_pendingAction，导致排队的 UPDATE 在用户提交/取消后还会继续
@@ -3945,9 +4177,9 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
                 if (!svc->m_pendingCommit.empty()) {
                     pRange->SetText(ec, 0,
                         svc->m_pendingCommit.c_str(),
-                        (LONG)svc->m_pendingCommit.size());
+                        static_cast<LONG>(svc->m_pendingCommit.size()));
                     pRange->Collapse(ec, TF_ANCHOR_END);
-                    TF_SELECTION tfSel;
+                    TF_SELECTION tfSel{};
                     tfSel.range = pRange;
                     tfSel.style.ase = TF_AE_END;
                     tfSel.style.fInterimChar = FALSE;
@@ -3963,21 +4195,19 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
             svc->m_pComposition->Release();
             svc->m_pComposition = nullptr;
             svc->m_bComposing = false;
-        } else if (!svc->m_pendingCommit.empty()) {
+        } else if (!svc->m_pendingCommit.empty() && pContext) {
             // 无活动组合时直接插入文本 (中文标点、全角符号等)
             ITfRange* pInsertionRange = acquireInsertionRange(pContext, ec);
             if (pInsertionRange) {
                 pInsertionRange->SetText(ec, 0,
                     svc->m_pendingCommit.c_str(),
-                    (LONG)svc->m_pendingCommit.size());
+                    static_cast<LONG>(svc->m_pendingCommit.size()));
                 pInsertionRange->Collapse(ec, TF_ANCHOR_END);
                 TF_SELECTION tfSel{};
                 tfSel.range = pInsertionRange;
                 tfSel.style.ase = TF_AE_END;
                 tfSel.style.fInterimChar = FALSE;
-                if (pContext) {
-                    pContext->SetSelection(ec, 1, &tfSel);
-                }
+                pContext->SetSelection(ec, 1, &tfSel);
                 pInsertionRange->Release();
             }
         }
@@ -4011,24 +4241,34 @@ STDMETHODIMP CPinyinEditSession::DoEditSession(TfEditCookie ec) {
         if (pContext) {
             partialCommitHandled = svc->performPartialCommit(pContext, ec, m_partialPlan);
             if (partialCommitHandled) {
-                svc->updateComposition(pContext, ec);
-                svc->showCandidateWindow();
+                if (svc->updateComposition(pContext, ec)) {
+                    svc->showCandidateWindow();
+                } else {
+                    svc->hideCandidateWindow();
+                }
             }
         }
     }
 
-    // 处理 START / UPDATE composition (使用 edit session 内获取的 context)
+    // 处理 START / UPDATE composition (使用 edit session 捕获的 context)
     if (!partialCommitHandled && requested == CPinyinTextService::ACT_START) {
         if (pContext) {
-            svc->startComposition(pContext, ec);
-            // startComposition 捕获了准确的 TSF 光标位置, 重新定位候选窗口
-            svc->showCandidateWindow();
+            if (svc->startComposition(pContext, ec)) {
+                // startComposition 捕获了准确的 TSF 光标位置, 重新定位候选窗口
+                svc->showCandidateWindow();
+            } else {
+                // Do not present a candidate list without a live composition.
+                svc->hideCandidateWindow();
+            }
         }
     } else if (!partialCommitHandled && requested == CPinyinTextService::ACT_UPDATE) {
         if (pContext) {
-            svc->updateComposition(pContext, ec);
-            // updateComposition 刷新了 TSF 光标位置缓存, 重新定位候选窗口
-            svc->showCandidateWindow();
+            if (svc->updateComposition(pContext, ec)) {
+                // updateComposition 刷新了 TSF 光标位置缓存, 重新定位候选窗口
+                svc->showCandidateWindow();
+            } else {
+                svc->hideCandidateWindow();
+            }
         }
     }
 
@@ -4161,6 +4401,13 @@ void CPinyinTextService::updateCandidateUIElement(DWORD updatedFlags) {
     if (m_pThreadMgr) {
         if (FAILED(m_pThreadMgr->GetFocus(&pDocMgr))) pDocMgr = nullptr;
     }
+    if (!pDocMgr && m_focusDocumentMgr) {
+        m_focusDocumentMgr->AddRef();
+        pDocMgr = m_focusDocumentMgr;
+    }
+    if (!pDocMgr && m_pCompositionContext) {
+        m_pCompositionContext->GetDocumentMgr(&pDocMgr);
+    }
     std::optional<DWORD> flags;
     if (updatedFlags != 0) flags = updatedFlags;
     m_pCandidateUI->UpdateSnapshot(
@@ -4181,6 +4428,43 @@ void CPinyinTextService::refreshCandidateUIElement(DWORD updatedFlags) {
     }
 }
 
+void CPinyinTextService::ensureCandidateWindow() {
+    if (m_candidateWin.m_hwnd) return;
+    if (m_consoleMode) return;
+
+    if (!m_gdiplusToken) {
+        Gdiplus::GdiplusStartupInput gdiSI;
+        Gdiplus::GdiplusStartup(&m_gdiplusToken, &gdiSI, nullptr);
+    }
+
+    // The window must live on the TSF activation thread and be driven by the
+    // host's message pump. Creating it lazily is important for UI-less game
+    // hosts: they may never allow the TIP's own candidate window.
+    m_candidateWin.m_pEngine = &m_engine;
+    m_candidateWin.m_pSettings = &m_settings;
+    m_candidateWin.m_convertForDisplay = [this](const std::wstring& text) {
+        if (m_engine.isVModeCandidatesActive()) return text;
+        return convertForDisplay(text);
+    };
+    m_candidateWin.create(g_hDllInst);
+    m_candidateWin.m_onCandidateClick = [this](int index) {
+        handleKeyCommit(index);
+    };
+    m_candidateWin.m_onThemeChanged = [this]() {
+        updateLangBarIcon();
+        m_candidateWin.refresh();
+        refreshCandidateUIElement(0);
+    };
+    m_candidateWin.m_onSettingsChanged = [this]() {
+        handleSettingsChanged();
+    };
+    PINYIN_TSF_TRACE("ensureCandidateWindow hwnd=%p uiLess=%d",
+                     m_candidateWin.m_hwnd, m_uiLessMode ? 1 : 0);
+    if (m_candidateWin.m_hwnd) {
+        OutputDebugStringA("[PinyinIME] Candidate window created\n");
+    }
+}
+
 void CPinyinTextService::showCandidateWindow() {
     if (!m_engine.hasInput() || m_engine.m_candidates.empty()) {
         hideCandidateWindow();
@@ -4194,6 +4478,9 @@ void CPinyinTextService::showCandidateWindow() {
             DWORD elementId = 0;
             const HRESULT hr = m_pUIElementMgr->BeginUIElement(
                 m_pCandidateUI, &allowTipUi, &elementId);
+            PINYIN_TSF_TRACE("BeginUIElement hr=0x%08lX allowTipUi=%d id=%lu uiLess=%d",
+                             static_cast<unsigned long>(hr), allowTipUi ? 1 : 0,
+                             static_cast<unsigned long>(elementId), m_uiLessMode ? 1 : 0);
             if (SUCCEEDED(hr)) {
                 m_candidateUIElementActive = true;
                 m_candidateUIElementId = elementId;
@@ -4207,6 +4494,11 @@ void CPinyinTextService::showCandidateWindow() {
                     m_pUIElementMgr->UpdateUIElement(m_candidateUIElementId);
                     return;
                 }
+            } else if (m_uiLessMode) {
+                // UI-less hosts must not receive a topmost HWND fallback when
+                // the candidate element cannot be registered.
+                hideCandidateWindow();
+                return;
             }
         } else if (m_hostDrawsCandidates) {
             syncCandidateUIShownState(false);
@@ -4214,8 +4506,14 @@ void CPinyinTextService::showCandidateWindow() {
             m_pUIElementMgr->UpdateUIElement(m_candidateUIElementId);
             return;
         }
+    } else if (m_uiLessMode) {
+        // No ITfUIElementMgr on a UI-less thread: there is no legal way to
+        // show a visible UI. Never fall back to a topmost candidate window.
+        hideCandidateWindow();
+        return;
     }
 
+    ensureCandidateWindow();
     if (!m_candidateWin.m_hwnd) return;
     m_candidateWin.show(m_engine.getPageCandidates());
     if (m_candidateUIElementActive) {
@@ -4228,6 +4526,9 @@ void CPinyinTextService::hideCandidateWindow() {
         m_candidateWin.hide();
     }
     if (m_candidateUIElementActive && m_pUIElementMgr) {
+        PINYIN_TSF_TRACE("EndUIElement id=%lu hostDraws=%d",
+                         static_cast<unsigned long>(m_candidateUIElementId),
+                         m_hostDrawsCandidates ? 1 : 0);
         syncCandidateUIShownState(false);
         m_pUIElementMgr->EndUIElement(m_candidateUIElementId);
     }
@@ -4241,21 +4542,22 @@ void CPinyinTextService::requestCompositionUpdate(
     if (!m_bComposing && !allowStart) return;
 
     auto showFallback = [this]() {
-        if (m_engine.hasInput()) showCandidateWindow();
+        // A candidate window without a live composition is only a desktop
+        // fallback. A UI-less host must never receive a phantom candidate UI.
+        if (m_engine.hasInput() && !m_uiLessMode) showCandidateWindow();
     };
-    if (!pContext || !m_pThreadMgr) {
-        showFallback();
-        return;
-    }
 
-    ITfDocumentMgr* pDocMgr = nullptr;
-    if (FAILED(m_pThreadMgr->GetFocus(&pDocMgr)) || !pDocMgr) {
-        showFallback();
-        return;
+    // Prefer the exact ITfContext supplied by OnKeyDown. In legacy
+    // IMM32/CUAS hosts GetFocus() may be NULL at this point even though the
+    // key event carries a perfectly valid context.
+    ITfContext* target = nullptr;
+    if (pContext) {
+        pContext->AddRef();
+        target = pContext;
+    } else {
+        target = resolveEditContext(nullptr);
     }
-    ITfContext* pCtx = nullptr;
-    if (FAILED(pDocMgr->GetTop(&pCtx)) || !pCtx) {
-        pDocMgr->Release();
+    if (!target) {
         showFallback();
         return;
     }
@@ -4263,13 +4565,16 @@ void CPinyinTextService::requestCompositionUpdate(
     const PendingAction requested = m_bComposing ? ACT_UPDATE : ACT_START;
     m_pendingAction = requested;
     HRESULT hrSession = S_OK;
-    const HRESULT hrRequest = pCtx->RequestEditSession(
+    const HRESULT hrRequest = target->RequestEditSession(
         m_clientId,
-        new CPinyinEditSession(this),
+        new CPinyinEditSession(this, target),
         TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
         &hrSession);
-    pCtx->Release();
-    pDocMgr->Release();
+    PINYIN_TSF_TRACE("requestCompositionUpdate action=%d ctx=%p request=0x%08lX session=0x%08lX",
+                     static_cast<int>(requested), target,
+                     static_cast<unsigned long>(hrRequest),
+                     static_cast<unsigned long>(hrSession));
+    target->Release();
 
     if (FAILED(hrRequest) || FAILED(hrSession)) {
         if (m_pendingAction == requested) m_pendingAction = ACT_NONE;
@@ -4292,24 +4597,27 @@ void CPinyinTextService::appendInputCharacter(
 bool CPinyinTextService::requestPartialCommit(const CommitPlan& plan) {
     if (!m_bComposing || !m_pComposition) return false;
 
-    ITfDocumentMgr* pDocMgr = nullptr;
-    if (FAILED(m_pThreadMgr->GetFocus(&pDocMgr)) || !pDocMgr) return false;
     ITfContext* pContext = nullptr;
-    if (FAILED(pDocMgr->GetTop(&pContext)) || !pContext) {
-        pDocMgr->Release();
-        return false;
+    if (m_pCompositionContext) {
+        m_pCompositionContext->AddRef();
+        pContext = m_pCompositionContext;
+    } else {
+        pContext = resolveEditContext(nullptr);
     }
+    if (!pContext) return false;
 
     m_pendingPartialCommit = plan;
     m_pendingAction = ACT_PARTIAL_COMMIT;
     HRESULT hrSession = S_OK;
     const HRESULT hrRequest = pContext->RequestEditSession(
         m_clientId,
-        new CPinyinEditSession(this),
+        new CPinyinEditSession(this, pContext),
         TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
         &hrSession);
+    PINYIN_TSF_TRACE("requestPartialCommit ctx=%p request=0x%08lX session=0x%08lX",
+                     pContext, static_cast<unsigned long>(hrRequest),
+                     static_cast<unsigned long>(hrSession));
     pContext->Release();
-    pDocMgr->Release();
     const bool accepted = SUCCEEDED(hrRequest) && SUCCEEDED(hrSession);
     if (!accepted && m_pendingAction == ACT_PARTIAL_COMMIT) {
         m_pendingAction = ACT_NONE;

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <utility>
 
 #include "../shared/runtime_paths.h"
@@ -732,6 +733,7 @@ inline bool IsPathSameOrWithinDirectory(const std::wstring& path,
     return next == L'\\' || next == L'/';
 }
 
+
 inline bool IsOwnImeExecutableName(const std::wstring& name) {
     return _wcsicmp(name.c_str(), L"PinyinIME.exe") == 0 ||
            _wcsicmp(name.c_str(), L"PinyinIMEDictService.exe") == 0 ||
@@ -1307,7 +1309,7 @@ inline bool StopServiceBestEffort(const std::wstring& installDirectory) {
     const std::wstring pinyinExe = pinyin_paths::JoinPath(dir, L"PinyinIME.exe");
     if (FileExists(pinyinExe)) {
         RunHiddenAndWait(pinyinExe,
-            L"--maintenance-stop-service --install-dir \"" + dir + L"\"",
+            L"--maintenance-stop-service --install-dir " + pinyin_paths::QuoteCommandLineArgument(dir),
             dir, 12000);
     }
     SignalServiceStopEvent();
@@ -1514,10 +1516,14 @@ public:
 
     Resolution Resolve(HWND owner, const wchar_t* actionName = L"安装",
                        bool uninstallMode = false,
-                       const AutoCloseOptions* autoClose = nullptr) {
+                       const AutoCloseOptions* autoClose = nullptr,
+                       bool replacementMode = false,
+                       bool silentForce = false) {
         if (registeredFiles_.empty()) return Resolution::Proceed;
 
         std::wstring forceFailureNotice;
+        int silentForceFailures = 0;
+        bool forceReplacementApproved = false;
         for (;;) {
             DWORD session = 0;
             std::vector<RM_PROCESS_INFO> processes;
@@ -1564,6 +1570,111 @@ public:
 
             const bool explorerPresent = ContainsExplorerProcess(relevant);
             const std::wstring list = BuildOccupiedProcessList(relevant);
+
+            // Replacement installation always performs a real uninstall before
+            // copying the new tree. Never enter the legacy mixed-file pending
+            // reboot path from here.
+            if (silentForce || replacementMode) {
+                std::wstring content =
+                    L"以下程序正在使用旧版本的极简拼音输入法：\n\n" + list;
+                if (!forceFailureNotice.empty()) {
+                    content = forceFailureNotice + content;
+                    forceFailureNotice.clear();
+                }
+                content +=
+                    L"\n\n替换安装会先显式卸载旧版本，再在干净目录中安装新版本；\n"
+                    L"settings.json 和 user.dict 会自动保留。\n\n"
+                    L"关闭占用程序并卸载后安装(无需重启)：\n"
+                    L"立即强制关闭上述程序；点击前请先保存并处理好所有尚未保存的内容，\n"
+                    L"未保存的数据可能丢失。\n"
+                    L"取消：保持当前安装不变。";
+                if (explorerPresent) {
+                    content +=
+                        L"\n若占用列表包含 explorer.exe，文件清理完成后会按原用户重新启动。";
+                }
+
+                if (silentForce || (replacementMode && forceReplacementApproved)) {
+                    std::vector<RM_PROCESS_INFO> explorerProcesses;
+                    std::vector<ExplorerRestartTarget> capturedTargets;
+                    std::wstring captureError;
+                    if (explorerPresent &&
+                        !CaptureExplorerRestartTargets(relevant, &explorerProcesses,
+                                                       &capturedTargets, &captureError)) {
+                        CloseRestartManagerSession(session);
+                        const std::wstring message =
+                            L"[Installer] " + captureError + L"\n";
+                        OutputDebugStringW(message.c_str());
+                        return Resolution::Failed;
+                    }
+                    CloseRestartManagerSession(session);
+                    const ProcessTerminationResult termination =
+                        ForceTerminateOccupiedProcesses(relevant);
+                    for (auto& target : capturedTargets) {
+                        if (QueryProcessIdentity(target.sourceProcessId,
+                                target.sourceStartTime) == ProcessIdentityState::Gone) {
+                            RememberExplorerRestartTarget(std::move(target));
+                        }
+                    }
+                    Sleep(termination.terminated > 0 ? 800 : 200);
+                    if (termination.failed > 0) {
+                        ++silentForceFailures;
+                        if (silentForceFailures >= 3) return Resolution::Failed;
+                    }
+                    continue;
+                }
+
+                TASKDIALOG_BUTTON replacementButtons[] = {
+                    { 1002, L"关闭占用程序并卸载后安装(无需重启)" }
+                };
+                const std::wstring windowTitle =
+                    std::wstring(L"极简拼音输入法") + actionName + L"程序";
+                TASKDIALOGCONFIG config = {};
+                config.cbSize = sizeof(config);
+                config.hwndParent = owner;
+                config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+                config.pszWindowTitle = windowTitle.c_str();
+                config.pszMainIcon = TD_WARNING_ICON;
+                config.pszMainInstruction = L"部分文件正在被使用";
+                config.pszContent = content.c_str();
+                config.pButtons = replacementButtons;
+                config.cButtons = static_cast<UINT>(ARRAYSIZE(replacementButtons));
+                config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+                config.nDefaultButton = 1002;
+                int selected = IDCANCEL;
+                if (FAILED(TaskDialogIndirect(&config, &selected, nullptr, nullptr))) {
+                    CloseRestartManagerSession(session);
+                    return Resolution::Failed;
+                }
+                if (selected != 1002) {
+                    CloseRestartManagerSession(session);
+                    return Resolution::Cancelled;
+                }
+                if (replacementMode) forceReplacementApproved = true;
+
+                std::vector<RM_PROCESS_INFO> explorerProcesses;
+                std::vector<ExplorerRestartTarget> capturedTargets;
+                std::wstring captureError;
+                if (explorerPresent &&
+                    !CaptureExplorerRestartTargets(relevant, &explorerProcesses,
+                                                   &capturedTargets, &captureError)) {
+                    CloseRestartManagerSession(session);
+                    forceFailureNotice = captureError + L"\n\n";
+                    Sleep(200);
+                    continue;
+                }
+                CloseRestartManagerSession(session);
+                const ProcessTerminationResult termination =
+                    ForceTerminateOccupiedProcesses(relevant);
+                for (auto& target : capturedTargets) {
+                    if (QueryProcessIdentity(target.sourceProcessId,
+                            target.sourceStartTime) == ProcessIdentityState::Gone) {
+                        RememberExplorerRestartTarget(std::move(target));
+                    }
+                }
+                forceFailureNotice = BuildForceEndFailureNotice(termination);
+                Sleep(termination.terminated > 0 ? 1000 : 200);
+                continue;
+            }
             TASKDIALOG_BUTTON installButtons[] = {
                 { 1004, L"延后生效(需要重启)" },
                 { 1001, L"关闭应用并强行替换(无需重启)" }
@@ -1807,6 +1918,16 @@ public:
         return true;
     }
 
+    void DisableRestart() {
+        for (DWORD& session : restartSessions_) {
+            CloseRestartManagerSession(session);
+        }
+        restartSessions_.clear();
+        explorerRestarts_.clear();
+        explorerRestartDone_ = true;
+        restarted_ = true;
+    }
+
     void End() {
         for (DWORD& session : restartSessions_) {
             CloseRestartManagerSession(session);
@@ -1841,6 +1962,7 @@ inline bool IsCoreRuntimeFile(const std::wstring& relativePath) {
     return _wcsicmp(name.c_str(), L"PinyinIME.exe") == 0 ||
            _wcsicmp(name.c_str(), L"PinyinIMETSF.dll") == 0 ||
            _wcsicmp(name.c_str(), L"PinyinIMETSF32.dll") == 0 ||
+           _wcsicmp(name.c_str(), L"PinyinIMEIMM32.ime") == 0 ||
            _wcsicmp(name.c_str(), L"PinyinIMEDictService.exe") == 0 ||
            _wcsicmp(name.c_str(), L"dict_compiler.exe") == 0 ||
            _wcsicmp(name.c_str(), L"uninstaller.exe") == 0;
@@ -1909,17 +2031,14 @@ inline bool CopyFileWithRebootFallback(
     if (!deferForReboot) {
         EnsureDirectory(target.substr(0, target.find_last_of(L"\\/")));
         SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_NORMAL);
-        if (CopyFileW(source.c_str(), target.c_str(), FALSE)) return true;
-
-        const DWORD copyError = GetLastError();
-        if (copyError != ERROR_SHARING_VIOLATION && copyError != ERROR_LOCK_VIOLATION &&
-            copyError != ERROR_ACCESS_DENIED) return false;
+        // A direct replacement is an all-or-nothing contract. Never silently
+        // turn a sharing violation into a pending-reboot installation.
+        return CopyFileW(source.c_str(), target.c_str(), FALSE) != FALSE;
     }
 
     return StageFileForReboot(source, target, pendingRoot, relativePath,
                               renameAlreadyRegistered, rebootRequired, pendingFiles);
 }
-
 inline bool DirectoryScheduleFailureIsFatal(bool hasPendingDescendant) {
     return !hasPendingDescendant;
 }
@@ -1999,6 +2118,128 @@ inline size_t DeleteTreeWithRebootFallback(const std::wstring& directory,
     return DeleteTreeWithRebootFallbackImpl(
         directory, rebootRequired, failed, &hasPendingDeletion);
 }
+inline bool DeleteTreeImmediatelyImpl(const std::wstring& directory,
+                                      size_t* failed) {
+    bool ok = true;
+    if (!DirectoryExists(directory)) return true;
+    WIN32_FIND_DATAW data = {};
+    HANDLE find = FindFirstFileW(pinyin_paths::JoinPath(directory, L"*").c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(data.cFileName, L".") == 0 ||
+                wcscmp(data.cFileName, L"..") == 0) {
+                continue;
+            }
+            const std::wstring child = pinyin_paths::JoinPath(directory, data.cFileName);
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                    if (!RemoveDirectoryW(child.c_str())) {
+                        ok = false;
+                        if (failed) ++*failed;
+                    }
+                } else if (!DeleteTreeImmediatelyImpl(child, failed)) {
+                    ok = false;
+                }
+            } else {
+                SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (!DeleteFileW(child.c_str())) {
+                    ok = false;
+                    if (failed) ++*failed;
+                }
+            }
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    if (!RemoveDirectoryW(directory.c_str())) {
+        ok = false;
+        if (failed) ++*failed;
+    }
+    return ok;
+}
+
+inline bool DeleteTreeImmediately(const std::wstring& directory,
+                                  size_t* failed = nullptr) {
+    size_t localFailures = 0;
+    const bool ok = DeleteTreeImmediatelyImpl(directory, &localFailures);
+    if (failed) *failed = localFailures;
+    return ok;
+}
+
+inline std::wstring NormalizePendingOperationPath(std::wstring path) {
+    if (path.rfind(L"\\??\\", 0) == 0) {
+        path.erase(0, 4);
+    } else if (path.rfind(L"\\\\?\\", 0) == 0) {
+        path.erase(0, 4);
+    }
+    return path;
+}
+
+// PendingFileRenameOperations survives across reboots and can delete or
+// overwrite a newly installed file later. Before reusing an installation
+// directory, refuse to continue if Windows still has a delayed operation that
+// targets any path below it.
+inline bool HasPendingFileRenameOperationsForDirectory(
+        const std::wstring& directory) {
+    const std::wstring normalizedDir = Lower(NormalizeDir(directory));
+    if (normalizedDir.empty()) return false;
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+                      0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD bytes = 0;
+    LONG query = RegQueryValueExW(key, L"PendingFileRenameOperations", nullptr,
+                                  &type, nullptr, &bytes);
+    if (query != ERROR_SUCCESS ||
+        (type != REG_MULTI_SZ && type != REG_SZ) ||
+        bytes < sizeof(wchar_t)) {
+        RegCloseKey(key);
+        return false;
+    }
+
+    std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 2, L'\0');
+    DWORD actualBytes = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
+    query = RegQueryValueExW(key, L"PendingFileRenameOperations", nullptr,
+                             &type, reinterpret_cast<BYTE*>(buffer.data()),
+                             &actualBytes);
+    RegCloseKey(key);
+    if (query != ERROR_SUCCESS) return false;
+
+    const size_t chars = std::min<size_t>(
+        buffer.size(), static_cast<size_t>(actualBytes / sizeof(wchar_t)));
+    std::vector<std::wstring> entries;
+    size_t offset = 0;
+    while (offset < chars && buffer[offset] != L'\0') {
+        size_t length = 0;
+        while (offset + length < chars && buffer[offset + length] != L'\0') {
+            ++length;
+        }
+        entries.emplace_back(buffer.data() + offset, length);
+        offset += length + 1;
+    }
+
+    auto matchesDirectory = [&](const std::wstring& raw) {
+        if (raw.empty()) return false;
+        const std::wstring path = Lower(NormalizeDir(
+            NormalizePendingOperationPath(raw)));
+        if (path.size() < normalizedDir.size()) return false;
+        if (path.compare(0, normalizedDir.size(), normalizedDir) != 0) return false;
+        if (path.size() == normalizedDir.size()) return true;
+        const wchar_t next = path[normalizedDir.size()];
+        return next == L'\\' || next == L'/';
+    };
+
+    for (size_t i = 0; i + 1 < entries.size(); i += 2) {
+        if (matchesDirectory(entries[i]) || matchesDirectory(entries[i + 1])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline bool PathIsSafeRelative(const std::string& utf8Path) {
     if (utf8Path.empty() || utf8Path[0] == '/' || utf8Path[0] == '\\') return false;
     if (utf8Path.find(':') != std::string::npos || utf8Path.find('\0') != std::string::npos)
