@@ -255,6 +255,8 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
         imm32/imm32_ime.cpp
         imm32/imm32_candidate.cpp
         imm32/imm32_composition.cpp
+        imm32/legacy_editor_compat.h
+        imm32/legacy_editor_compat.cpp
         dll/input_session.cpp
         dll/syllable_graph.cpp
         dll/lattice_decoder.cpp
@@ -265,6 +267,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
         dll/opencc_converter.cpp
         dll/smart_candidate_decorator.cpp
         dll/symbols_v_repository.cpp
+        imm32/PinyinIMEIMM32.rc
         imm32/PinyinIMEIMM32.def
     )
     add_library(PinyinIMEIMM32 SHARED ${IMM32_SOURCES})

@@ -18,6 +18,7 @@
 #include "imm32_context.h"
 #include "imm32_ime.h"
 #include "imm32_trace.h"
+#include "legacy_editor_compat.h"
 
 HINSTANCE g_hDllInst = nullptr;
 
@@ -29,11 +30,40 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID /*reserved*/) {
     return TRUE;
 }
 
+namespace {
+
+LRESULT CALLBACK Imm32UiWindowProc(HWND hwnd, UINT message, WPARAM wParam,
+                                   LPARAM lParam) {
+    // PinyinIME provides composition and candidate data through HIMC buffers;
+    // this window class only exists because Windows' IMM32 loader requires a
+    // registered UI class with at least two pointer-sized extra bytes.
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+bool EnsureImm32UiClassRegistered() {
+    if (!g_hDllInst) return false;
+    WNDCLASSW windowClass{};
+    windowClass.lpfnWndProc = Imm32UiWindowProc;
+    windowClass.hInstance = g_hDllInst;
+    windowClass.lpszClassName = pinyin_imm32::kImm32UiClassName;
+    windowClass.cbWndExtra = static_cast<int>(2 * sizeof(LONG_PTR));
+    if (RegisterClassW(&windowClass) != 0) return true;
+    const DWORD error = GetLastError();
+    if (error == ERROR_CLASS_ALREADY_EXISTS) return true;
+    pinyin_imm32::Imm32Trace("RegisterClassW(%ls) failed err=%lu",
+                             pinyin_imm32::kImm32UiClassName, error);
+    return false;
+}
+
+} // namespace
+
 extern "C" {
 
 BOOL WINAPI ImeInquire(LPIMEINFO info, LPTSTR uiClass, DWORD systemInfoFlags) {
     (void)systemInfoFlags;
     if (!info || !uiClass) return FALSE;
+    if (!EnsureImm32UiClassRegistered()) return FALSE;
+    pinyin_imm32::EnsureLegacyEditorCompatibility();
 
     std::memset(info, 0, sizeof(*info));
     info->dwPrivateDataSize = 0;
@@ -79,11 +109,19 @@ LRESULT WINAPI ImeEscape(HIMC /*himc*/, UINT subFunc, LPVOID data) {
 
 BOOL WINAPI ImeProcessKey(HIMC himc, UINT vKey, LPARAM lKeyData,
                           CONST LPBYTE keyState) {
-    if (!himc || !keyState) return FALSE;
-    return pinyin_imm32::Imm32Manager::Instance().WantsKey(
-               himc, vKey, lKeyData, keyState)
-               ? TRUE
-               : FALSE;
+    if (!himc || !keyState) {
+        pinyin_imm32::Imm32Trace(
+            "IMM32 ImeProcessKey rejected himc=%p keyState=%p vk=0x%02X",
+            himc, keyState, static_cast<unsigned>(vKey));
+        return FALSE;
+    }
+    const bool wants = pinyin_imm32::Imm32Manager::Instance().WantsKey(
+        himc, vKey, lKeyData, keyState);
+    pinyin_imm32::Imm32Trace(
+        "IMM32 ImeProcessKey himc=%p vk=0x%02X lParam=0x%08lX -> %d",
+        himc, static_cast<unsigned>(vKey), static_cast<unsigned long>(lKeyData),
+        wants ? 1 : 0);
+    return wants ? TRUE : FALSE;
 }
 
 BOOL WINAPI ImeSelect(HIMC himc, BOOL select) {
@@ -111,10 +149,14 @@ UINT WINAPI ImeToAsciiEx(UINT vKey, UINT scanCode, CONST LPBYTE keyState,
 
 BOOL WINAPI NotifyIME(HIMC himc, DWORD action, DWORD index, DWORD value) {
     if (!himc) return FALSE;
-    return pinyin_imm32::Imm32Manager::Instance().Notify(
-               himc, action, index, value)
-               ? TRUE
-               : FALSE;
+    const bool result = pinyin_imm32::Imm32Manager::Instance().Notify(
+        himc, action, index, value);
+    pinyin_imm32::Imm32Trace(
+        "IMM32 NotifyIME himc=%p action=0x%lX index=0x%lX value=0x%lX -> %d",
+        himc, static_cast<unsigned long>(action),
+        static_cast<unsigned long>(index), static_cast<unsigned long>(value),
+        result ? 1 : 0);
+    return result ? TRUE : FALSE;
 }
 
 BOOL WINAPI ImeRegisterWord(LPCTSTR /*reading*/, DWORD /*style*/,
