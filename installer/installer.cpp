@@ -1131,11 +1131,19 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
         finish = state->finishMessage;
         LeaveCriticalSection(&state->lock);
         if (success) {
+            std::wstring activationWarning;
+            if (!reboot &&
+                FAILED(pinyin_tsf::ActivateLegacyImeForCurrentSession(dialog))) {
+                activationWarning =
+                    L"\r\n\r\n未能自动切换当前输入法，请按 Win+Space 选择"
+                    L"“极简拼音输入法（IMM32 32位）”。";
+            }
             g_page = Page::Finish;
             ShowProgress(dialog, false);
             ShowFinish(dialog, true);
             SetDlgItemTextW(dialog, IDC_FINISH_TITLE, reboot ? L"安装完成，需要重启" : L"安装完成");
-            SetDlgItemTextW(dialog, IDC_FINISH_MESSAGE, finish.c_str());
+            SetDlgItemTextW(dialog, IDC_FINISH_MESSAGE,
+                            (finish + activationWarning).c_str());
             installer_theme::SetCheckState(dialog, IDC_LAUNCH_SETTINGS, !(reboot || warning));
             EnableWindow(GetDlgItem(dialog, IDC_LAUNCH_SETTINGS), reboot || warning ? FALSE : TRUE);
             if (reboot) {

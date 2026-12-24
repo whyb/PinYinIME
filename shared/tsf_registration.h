@@ -512,7 +512,6 @@ inline constexpr DWORD kLegacyImeFirstSafeKlid = 0xE02B0804u;
 inline constexpr DWORD kLegacyImePreferredKlid = 0xE02D0804u;
 inline constexpr DWORD kLegacyImeLastKlid = 0xE0FF0804u;
 inline constexpr DWORD kIlotUninstall = 0x00000001u;
-inline constexpr DWORD kIlotDefaultProfile = 0x00000002u;
 
 inline std::wstring BaseNameOf(const std::wstring& path) {
     const size_t slash = path.find_last_of(L"\\/");
@@ -632,24 +631,39 @@ inline HRESULT EnsurePreloadEntry(const std::wstring& klid) {
                                  REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE,
                                  nullptr, &key, nullptr);
     if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
-    std::wstring chosen;
-    for (DWORD index = 1; index < 4096; ++index) {
-        wchar_t name[32] = {};
-        swprintf_s(name, L"%lu", static_cast<unsigned long>(index));
-        wchar_t existing[64] = {};
-        DWORD bytes = sizeof(existing);
+
+    DWORD highest = 0;
+    for (DWORD index = 0;; ++index) {
+        wchar_t name[64] = {};
+        DWORD nameLength = static_cast<DWORD>(std::size(name));
         DWORD type = 0;
-        error = RegQueryValueExW(key, name, nullptr, &type,
-                                 reinterpret_cast<BYTE*>(existing), &bytes);
-        if (error == ERROR_FILE_NOT_FOUND) {
-            chosen = name;
-            break;
+        BYTE data[512] = {};
+        DWORD bytes = sizeof(data);
+        error = RegEnumValueW(key, index, name, &nameLength, nullptr, &type,
+                              data, &bytes);
+        if (error == ERROR_NO_MORE_ITEMS) break;
+        if (error != ERROR_SUCCESS) continue;
+
+        DWORD number = 0;
+        bool numeric = name[0] != L'\0';
+        for (const wchar_t* cursor = name; numeric && *cursor; ++cursor) {
+            if (*cursor < L'0' || *cursor > L'9') {
+                numeric = false;
+                break;
+            }
+            number = number * 10 + static_cast<DWORD>(*cursor - L'0');
+            if (number > 4095) {
+                numeric = false;
+                break;
+            }
         }
+        if (numeric && number > highest) highest = number;
     }
-    if (chosen.empty()) {
+    if (highest >= 4095) {
         RegCloseKey(key);
         return E_FAIL;
     }
+    const std::wstring chosen = std::to_wstring(highest + 1);
     error = RegSetValueExW(
         key, chosen.c_str(), 0, REG_SZ,
         reinterpret_cast<const BYTE*>(klid.c_str()),
@@ -789,25 +803,109 @@ inline bool UserProfileContainsLegacyLayout(const std::wstring& klid) {
     return found;
 }
 
-inline HRESULT InvokeInstallLayoutOrTip(const std::wstring& klid, DWORD flags) {
-    HMODULE input = LoadLibraryW(L"input.dll");
-    if (!input) return HRESULT_FROM_WIN32(GetLastError());
-    using InstallFn = BOOL (WINAPI*)(LPCWSTR, DWORD);
-    auto fn = reinterpret_cast<InstallFn>(
-        GetProcAddress(input, "InstallLayoutOrTip"));
-    if (!fn) {
-        const DWORD error = GetLastError();
-        FreeLibrary(input);
-        return HRESULT_FROM_WIN32(error != ERROR_SUCCESS ? error
-                                                         : ERROR_PROC_NOT_FOUND);
+inline std::wstring FindLegacyImeUserProfileSubkey(
+        const std::wstring& klid) {
+    HKEY root = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLegacyImeUserProfileKey, 0,
+                      KEY_READ, &root) != ERROR_SUCCESS) {
+        return {};
     }
-    const std::wstring value = LegacyImeUserValueName(klid);
-    SetLastError(ERROR_SUCCESS);
-    const BOOL installed = fn(value.c_str(), flags);
-    const DWORD error = GetLastError();
-    FreeLibrary(input);
-    if (installed) return S_OK;
-    return error != ERROR_SUCCESS ? HRESULT_FROM_WIN32(error) : E_FAIL;
+    const std::wstring valueName = LegacyImeUserValueName(klid);
+    std::wstring found;
+    for (DWORD index = 0; found.empty(); ++index) {
+        wchar_t name[128] = {};
+        DWORD nameLength = static_cast<DWORD>(std::size(name));
+        const LONG error = RegEnumKeyExW(root, index, name, &nameLength,
+                                         nullptr, nullptr, nullptr, nullptr);
+        if (error == ERROR_NO_MORE_ITEMS) break;
+        if (error != ERROR_SUCCESS) continue;
+        HKEY profile = nullptr;
+        if (RegOpenKeyExW(root, name, 0, KEY_READ, &profile) != ERROR_SUCCESS) {
+            continue;
+        }
+        DWORD type = 0;
+        DWORD value = 0;
+        DWORD bytes = sizeof(value);
+        if (RegQueryValueExW(profile, valueName.c_str(), nullptr, &type,
+                             reinterpret_cast<BYTE*>(&value), &bytes) ==
+                ERROR_SUCCESS &&
+            type == REG_DWORD && value != 0) {
+            found = name;
+        }
+        RegCloseKey(profile);
+    }
+    RegCloseKey(root);
+    return found;
+}
+
+inline bool PromoteLegacyImeUserProfile(const std::wstring& klid) {
+    const std::wstring subkey = FindLegacyImeUserProfileSubkey(klid);
+    if (subkey.empty()) return false;
+    const std::wstring keyPath =
+        std::wstring(kLegacyImeUserProfileKey) + L"\\" + subkey;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, keyPath.c_str(), 0,
+                      KEY_READ | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    const std::wstring ourName = LegacyImeUserValueName(klid);
+    DWORD ourType = 0;
+    DWORD ourValue = 0;
+    DWORD ourBytes = sizeof(ourValue);
+    const bool hasOurEntry =
+        RegQueryValueExW(key, ourName.c_str(), nullptr, &ourType,
+                         reinterpret_cast<BYTE*>(&ourValue), &ourBytes) ==
+            ERROR_SUCCESS &&
+        ourType == REG_DWORD && ourValue != 0;
+    if (hasOurEntry && ourValue == 1) {
+        RegCloseKey(key);
+        return true;
+    }
+
+    std::vector<std::pair<std::wstring, DWORD>> updates;
+    for (DWORD index = 0;; ++index) {
+        wchar_t name[512] = {};
+        DWORD nameLength = static_cast<DWORD>(std::size(name));
+        DWORD type = 0;
+        BYTE data[2048] = {};
+        DWORD bytes = sizeof(data);
+        const LONG error = RegEnumValueW(key, index, name, &nameLength, nullptr,
+                                         &type, data, &bytes);
+        if (error == ERROR_NO_MORE_ITEMS) break;
+        if (error != ERROR_SUCCESS || type != REG_DWORD ||
+            bytes < sizeof(DWORD)) {
+            continue;
+        }
+        if (_wcsnicmp(name, L"0804:", 5) != 0 ||
+            _wcsicmp(name, ourName.c_str()) == 0) {
+            continue;
+        }
+        const DWORD current = *reinterpret_cast<const DWORD*>(data);
+        if (current == 0) continue;
+        if (!hasOurEntry || current < ourValue) {
+            updates.emplace_back(name, current + 1);
+        }
+    }
+    for (const auto& update : updates) {
+        (void)RegSetValueExW(
+            key, update.first.c_str(), 0, REG_DWORD,
+            reinterpret_cast<const BYTE*>(&update.second), sizeof(DWORD));
+    }
+    const DWORD one = 1;
+    const LONG setError = RegSetValueExW(
+        key, ourName.c_str(), 0, REG_DWORD,
+        reinterpret_cast<const BYTE*>(&one), sizeof(one));
+    RegCloseKey(key);
+    return setError == ERROR_SUCCESS;
+}
+
+inline bool SetLegacyImeAsUserDefault(const std::wstring& klid) {
+    const bool promoted = PromoteLegacyImeUserProfile(klid);
+    const HRESULT overrideResult = WriteRegistryStringValue(
+        HKEY_CURRENT_USER, kLegacyImeUserProfileKey, kLegacyImeOverrideValue,
+        LegacyImeUserValueName(klid));
+    return promoted && SUCCEEDED(overrideResult);
 }
 
 inline std::wstring SystemWow64Directory() {
@@ -879,6 +977,48 @@ inline std::vector<std::wstring> FindLegacyImeKeys() {
     }
     RegCloseKey(root);
     return result;
+}
+
+inline HRESULT ActivateLegacyImeForCurrentSession(
+        HWND owner, std::wstring* activatedKlid = nullptr) {
+    const auto keys = FindLegacyImeKeys();
+    std::wstring klid;
+    for (const auto& key : keys) {
+        if (IsSafeLegacyImeKlid(key)) {
+            klid = key;
+            break;
+        }
+    }
+    if (klid.empty()) return E_FAIL;
+    if (owner && IsWindow(owner)) {
+        SetForegroundWindow(owner);
+    }
+    const HKL hkl = LoadKeyboardLayoutW(
+        klid.c_str(), KLF_ACTIVATE | KLF_SUBSTITUTE_OK | KLF_REORDER);
+    if (!hkl) return HRESULT_FROM_WIN32(GetLastError());
+    if (activatedKlid) *activatedKlid = klid;
+    return S_OK;
+}
+
+inline HRESULT InvokeInstallLayoutOrTip(const std::wstring& klid, DWORD flags) {
+    HMODULE input = LoadLibraryW(L"input.dll");
+    if (!input) return HRESULT_FROM_WIN32(GetLastError());
+    using InstallFn = BOOL (WINAPI*)(LPCWSTR, DWORD);
+    auto fn = reinterpret_cast<InstallFn>(
+        GetProcAddress(input, "InstallLayoutOrTip"));
+    if (!fn) {
+        const DWORD error = GetLastError();
+        FreeLibrary(input);
+        return HRESULT_FROM_WIN32(error != ERROR_SUCCESS ? error
+                                                         : ERROR_PROC_NOT_FOUND);
+    }
+    const std::wstring value = LegacyImeUserValueName(klid);
+    SetLastError(ERROR_SUCCESS);
+    const BOOL installed = fn(value.c_str(), flags);
+    const DWORD error = GetLastError();
+    FreeLibrary(input);
+    if (installed) return S_OK;
+    return error != ERROR_SUCCESS ? HRESULT_FROM_WIN32(error) : E_FAIL;
 }
 
 inline std::vector<HKL> LoadedLegacyImeLayouts() {
@@ -1047,38 +1187,10 @@ inline HRESULT RegisterLegacyIme32(const std::wstring& imePathOrDirectory) {
         Sleep(100);
     }
     if (!UserProfileContainsLegacyLayout(klid)) return E_FAIL;
-    if (firstSafeRegistration) {
-        // Best effort: make the new legacy layout the default zh-CN entry.
-        // The Win+Space entry above is already verified even if this optional
-        // default-profile update is rejected by an older Windows build.
-        (void)InvokeInstallLayoutOrTip(klid, kIlotDefaultProfile);
-    }
-
-    std::wstring overrideValue;
-    if (QueryInputMethodOverride(&overrideValue)) {
-        bool retarget = false;
-        for (const auto& old : existing) {
-            if (_wcsicmp(old.c_str(), klid.c_str()) != 0 &&
-                InputMethodOverrideMatchesKlid(overrideValue, old)) {
-                retarget = true;
-                break;
-            }
-        }
-        if (!retarget) {
-            for (const auto& old : loadedBefore) {
-                if (_wcsicmp(old.c_str(), klid.c_str()) != 0 &&
-                    InputMethodOverrideMatchesKlid(overrideValue, old)) {
-                    retarget = true;
-                    break;
-                }
-            }
-        }
-        if (retarget) {
-            (void)WriteRegistryStringValue(
-                HKEY_CURRENT_USER, kLegacyImeUserProfileKey,
-                kLegacyImeOverrideValue, LegacyImeUserValueName(klid));
-        }
-    }
+    // ILOT_DEFPROFILE returns TRUE on current Windows 11 builds without
+    // changing the User Profile order. Persist the zh-CN priority explicitly
+    // and select this layout as the user's current input method.
+    if (!SetLegacyImeAsUserDefault(klid)) return E_FAIL;
 
     std::vector<std::wstring> obsolete;
     auto addObsolete = [&](const std::wstring& id) {
