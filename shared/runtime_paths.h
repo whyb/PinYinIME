@@ -39,7 +39,10 @@ inline std::wstring GetProgramDataRoot() {
 }
 
 inline std::wstring GetProgramFilesRoot() {
-    std::wstring path = GetEnvironmentPath(L"ProgramFiles");
+    // ProgramW6432 resolves the native Program Files directory even from a
+    // 32-bit process under WOW64, where ProgramFiles is redirected to x86.
+    std::wstring path = GetEnvironmentPath(L"ProgramW6432");
+    if (path.empty()) path = GetEnvironmentPath(L"ProgramFiles");
     if (path.empty()) path = L"C:\\Program Files";
     return path;
 }

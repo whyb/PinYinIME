@@ -475,6 +475,15 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
             return false;
         }
     }
+    const std::wstring legacyImeInstalled = pinyin_tsf::LegacyImeInstalledPath();
+    if (HasPendingFileRenameOperationsForPath(legacyImeInstalled)) {
+        error = L"Windows 已安排在下次重启时替换或删除 "
+                L"“" + legacyImeInstalled + L"”。\n\n"
+                L"为避免旧的重启任务删除新版本 IMM32 输入法，安装已停止；"
+                L"请先重启 Windows，再重新运行安装程序。";
+        CleanupStaging(staging);
+        return false;
+    }
 
     RestartManagerSession restartManager;
     if (!upgradeDirectories.empty()) {
@@ -494,6 +503,12 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
             AddUniqueDirectory(&autoCloseDirectories, directory);
         }
         AddUniqueDirectory(&autoCloseDirectories, installDir);
+        // War3 and other 32-bit legacy hosts load the IME from SysWOW64, not
+        // from the Program Files copy. Track that path too so a running game
+        // cannot leave the replacement file locked or pending reboot deletion.
+        if (FileExists(legacyImeInstalled)) {
+            lockedResources.push_back(legacyImeInstalled);
+        }
 
         if (!restartManager.Open(lockedResources)) {
             error = L"无法检查旧版本文件占用，安装已停止";

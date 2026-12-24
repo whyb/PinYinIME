@@ -2178,10 +2178,10 @@ inline std::wstring NormalizePendingOperationPath(std::wstring path) {
 // overwrite a newly installed file later. Before reusing an installation
 // directory, refuse to continue if Windows still has a delayed operation that
 // targets any path below it.
-inline bool HasPendingFileRenameOperationsForDirectory(
-        const std::wstring& directory) {
-    const std::wstring normalizedDir = Lower(NormalizeDir(directory));
-    if (normalizedDir.empty()) return false;
+inline bool HasPendingFileRenameOperationsMatching(
+        const std::wstring& targetPath, bool directoryPrefix) {
+    const std::wstring normalized = Lower(NormalizeDir(targetPath));
+    if (normalized.empty()) return false;
 
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
@@ -2221,23 +2221,33 @@ inline bool HasPendingFileRenameOperationsForDirectory(
         offset += length + 1;
     }
 
-    auto matchesDirectory = [&](const std::wstring& raw) {
+    auto matches = [&](const std::wstring& raw) {
         if (raw.empty()) return false;
         const std::wstring path = Lower(NormalizeDir(
             NormalizePendingOperationPath(raw)));
-        if (path.size() < normalizedDir.size()) return false;
-        if (path.compare(0, normalizedDir.size(), normalizedDir) != 0) return false;
-        if (path.size() == normalizedDir.size()) return true;
-        const wchar_t next = path[normalizedDir.size()];
+        if (!directoryPrefix) return path == normalized;
+        if (path.size() < normalized.size()) return false;
+        if (path.compare(0, normalized.size(), normalized) != 0) return false;
+        if (path.size() == normalized.size()) return true;
+        const wchar_t next = path[normalized.size()];
         return next == L'\\' || next == L'/';
     };
 
     for (size_t i = 0; i + 1 < entries.size(); i += 2) {
-        if (matchesDirectory(entries[i]) || matchesDirectory(entries[i + 1])) {
+        if (matches(entries[i]) || matches(entries[i + 1])) {
             return true;
         }
     }
     return false;
+}
+
+inline bool HasPendingFileRenameOperationsForDirectory(
+        const std::wstring& directory) {
+    return HasPendingFileRenameOperationsMatching(directory, true);
+}
+
+inline bool HasPendingFileRenameOperationsForPath(const std::wstring& path) {
+    return HasPendingFileRenameOperationsMatching(path, false);
 }
 
 inline bool PathIsSafeRelative(const std::string& utf8Path) {

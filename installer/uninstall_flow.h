@@ -143,6 +143,7 @@ inline bool PerformUninstallCore(const std::wstring& requestedDirectory,
         pinyin_paths::JoinPath(installDir, L"PinyinIMETSF.dll"),
         pinyin_paths::JoinPath(installDir, L"PinyinIMETSF32.dll"),
         pinyin_paths::JoinPath(installDir, L"PinyinIMEIMM32.ime"),
+        pinyin_tsf::LegacyImeInstalledPath(),
         pinyin_paths::JoinPath(installDir, L"uninstaller.exe")
     };
     RestartManagerSession restartManager;
