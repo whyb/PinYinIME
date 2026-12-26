@@ -64,6 +64,7 @@ BOOL WINAPI ImeInquire(LPIMEINFO info, LPTSTR uiClass, DWORD systemInfoFlags) {
     if (!info || !uiClass) return FALSE;
     if (!EnsureImm32UiClassRegistered()) return FALSE;
     pinyin_imm32::EnsureLegacyEditorCompatibility();
+    pinyin_imm32::RepairLegacyEditorIfPresent();
 
     std::memset(info, 0, sizeof(*info));
     info->dwPrivateDataSize = 0;

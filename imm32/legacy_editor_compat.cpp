@@ -4,11 +4,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <imm.h>
 #include <tlhelp32.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <mutex>
 #include <unordered_set>
 #include <vector>
@@ -25,6 +27,11 @@ struct LegacyEditorProfile {
     DWORD editBufferOffset;
     DWORD editLengthOffset;
     DWORD ownerFieldOffset;
+    DWORD primaryVtableRva;
+    DWORD secondaryVtableOffset;
+    DWORD secondaryVtableRva;
+    DWORD focusControlGlobalRva;
+    DWORD setImeActiveRva;
 };
 
 // A legacy host identifies its self-drawn edit control by this marker and
@@ -33,14 +40,23 @@ struct LegacyEditorProfile {
 // independent from a particular executable or module name.
 constexpr char kLegacyEditorMarker[] = "PlayerNameEditBox";
 constexpr LegacyEditorProfile kLegacyEditorProfile{
-    kLegacyEditorMarker, 0x204, 0x1E4, 0x1E8, 0x1C4};
+    kLegacyEditorMarker, 0x204, 0x1E4, 0x1E8, 0x1C4,
+    0x95BCBC, 0xB4, 0x95BDD4, 0xBB9D98, 0x153280};
 
 constexpr std::uint8_t kCursorCallPrefix[] = {
     0x0F, 0x45, 0xCF, 0x51, 0x8B, 0xCE, 0xE8};
 constexpr std::uint8_t kCursorCallSuffix[] = {0x3B, 0xFB, 0x75, 0x17};
 constexpr std::uint8_t kSetCursorOffsetPrologue[] = {
     0x55, 0x8B, 0xEC, 0x8B, 0x91, 0xE8, 0x01, 0x00, 0x00};
+constexpr std::uint8_t kFindNamedWidgetPrefix[] = {
+    0x55, 0x8B, 0xEC, 0x51, 0x8D, 0x45, 0xFC, 0x50, 0x6A, 0x00, 0xE8};
+constexpr std::uint8_t kFindNamedWidgetSuffix[] = {
+    0x85, 0xC0, 0x74, 0x07, 0x8B, 0x40, 0x18, 0x8B, 0xE5,
+    0x5D, 0xC3, 0x33, 0xC0, 0x8B, 0xE5, 0x5D, 0xC3};
+constexpr std::uint8_t kSetImeActivePrefix[] = {
+    0x56, 0x8B, 0xF1, 0x33, 0xC9, 0x89, 0x35};
 
+constexpr UINT_PTR kLegacyEditorRepairTimerId = 0x50494D45;
 constexpr int kMaxEditBufferBytes = 4096;
 
 struct SectionSpan {
@@ -54,6 +70,8 @@ struct LoadedModule {
 };
 
 using OriginalSetCursorOffsetFn = void (*)();
+using FindNamedWidgetFn = void* (__fastcall *)(const char*, int);
+using SetImeActiveFn = void (__fastcall *)(int);
 
 std::mutex g_mutex;
 bool g_compatDisabled = false;
@@ -62,6 +80,9 @@ bool g_cursorPatched = false;
 bool g_profileNotFoundLogged = false;
 std::unordered_set<std::uintptr_t> g_scannedModuleBases;
 OriginalSetCursorOffsetFn g_originalSetCursorOffset = nullptr;
+FindNamedWidgetFn g_findNamedWidget = nullptr;
+std::uintptr_t g_legacyEditorModuleBase = 0;
+bool g_liveLookupUnavailableLogged = false;
 
 void CompatibilityModuleAnchor() {}
 
@@ -150,6 +171,83 @@ bool WriteCodeBytes(void* address, const void* data, std::size_t size) {
     return true;
 }
 
+bool IsMemoryRangeAccessible(const void* address, std::size_t size,
+                             bool writable) {
+    if (!address || size == 0) return false;
+    std::uintptr_t cursor = reinterpret_cast<std::uintptr_t>(address);
+    const std::uintptr_t end = cursor + size;
+    if (end < cursor) return false;
+
+    while (cursor < end) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info,
+                         sizeof(info)) != sizeof(info)) {
+            return false;
+        }
+        if (info.State != MEM_COMMIT ||
+            (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+            return false;
+        }
+        const DWORD protection = info.Protect & 0xFF;
+        const bool readable =
+            protection == PAGE_READONLY || protection == PAGE_READWRITE ||
+            protection == PAGE_WRITECOPY ||
+            protection == PAGE_EXECUTE_READ ||
+            protection == PAGE_EXECUTE_READWRITE ||
+            protection == PAGE_EXECUTE_WRITECOPY;
+        const bool isWritable =
+            protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+            protection == PAGE_EXECUTE_READWRITE ||
+            protection == PAGE_EXECUTE_WRITECOPY;
+        if (!readable || (writable && !isWritable)) return false;
+
+        const std::uintptr_t regionBase =
+            reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+        const std::uintptr_t regionEnd =
+            regionBase + static_cast<std::uintptr_t>(info.RegionSize);
+        if (regionEnd <= cursor || regionBase > cursor) return false;
+        cursor = std::min(end, regionEnd);
+    }
+    return true;
+}
+
+const std::uint8_t* FindSectionBytes(const std::vector<SectionSpan>& sections,
+                                     std::uintptr_t address,
+                                     std::size_t size) {
+    if (size == 0) return nullptr;
+    for (const SectionSpan& section : sections) {
+        const std::uintptr_t begin =
+            reinterpret_cast<std::uintptr_t>(section.data);
+        const std::uintptr_t end = begin + section.size;
+        if (address >= begin && address < end &&
+            size <= end - address) {
+            return reinterpret_cast<const std::uint8_t*>(address);
+        }
+    }
+    return nullptr;
+}
+
+bool MatchesWidgetLookupFunction(const std::uint8_t* function) {
+    if (!function) return false;
+    constexpr std::size_t kPrefixSize = sizeof(kFindNamedWidgetPrefix);
+    constexpr std::size_t kRelCallSize = 4;
+    if (std::memcmp(function, kFindNamedWidgetPrefix, kPrefixSize) != 0) {
+        return false;
+    }
+    return std::memcmp(function + kPrefixSize + kRelCallSize,
+                       kFindNamedWidgetSuffix,
+                       sizeof(kFindNamedWidgetSuffix)) == 0;
+}
+
+bool MatchesSetImeActiveFunction(const std::uint8_t* function) {
+    if (!function) return false;
+    constexpr std::size_t kPrefixSize = sizeof(kSetImeActivePrefix);
+    if (std::memcmp(function, kSetImeActivePrefix, kPrefixSize) != 0) {
+        return false;
+    }
+    return function[kPrefixSize + sizeof(std::uint32_t)] == 0xE8;
+}
+
 bool GetImageSections(HMODULE module, std::vector<SectionSpan>& codeSections,
                       std::vector<SectionSpan>& readableSections) {
     if (!module) return false;
@@ -218,7 +316,8 @@ bool HasFieldLoadIntoRegister(const std::uint8_t* begin,
     return false;
 }
 
-bool PatchEditBoxImeFlag(const std::vector<SectionSpan>& codeSections,
+bool PatchEditBoxImeFlag(std::uintptr_t moduleBase,
+                         const std::vector<SectionSpan>& codeSections,
                          const std::vector<SectionSpan>& readableSections) {
     const auto* needle = reinterpret_cast<const std::uint8_t*>(
         kLegacyEditorProfile.marker);
@@ -238,6 +337,7 @@ bool PatchEditBoxImeFlag(const std::vector<SectionSpan>& codeSections,
     const std::uintptr_t markerVa =
         reinterpret_cast<std::uintptr_t>(markerAddress);
     std::uint8_t* matchedPatch = nullptr;
+    const std::uint8_t* matchedMarkerReference = nullptr;
 
     for (const SectionSpan& section : codeSections) {
         for (std::size_t i = 0; i + 5 <= section.size; ++i) {
@@ -273,12 +373,56 @@ bool PatchEditBoxImeFlag(const std::vector<SectionSpan>& codeSections,
                         "IMM32 legacy editor compat: ambiguous edit-box IME flag pattern");
                     return false;
                 }
+                if (!matchedPatch) {
+                    matchedMarkerReference = p;
+                }
                 matchedPatch = candidate;
             }
         }
     }
 
     if (!matchedPatch) return false;
+
+    // The constructors release builds look up the edit control by the marker
+    // name and then overwrite its IME flag. Capture that lookup function so an
+    // object created before this IME was selected can also be repaired.
+    FindNamedWidgetFn findNamedWidget = nullptr;
+    if (matchedMarkerReference && matchedMarkerReference[5] == 0xE8) {
+        const std::intptr_t delta = static_cast<std::intptr_t>(
+            ReadI32(matchedMarkerReference + 6));
+        const std::uintptr_t lookupAddress =
+            reinterpret_cast<std::uintptr_t>(matchedMarkerReference + 10) +
+            delta;
+        const std::size_t lookupSize =
+            sizeof(kFindNamedWidgetPrefix) + sizeof(std::uint32_t) +
+            sizeof(kFindNamedWidgetSuffix);
+        const std::uint8_t* lookup = FindSectionBytes(
+            codeSections, lookupAddress, lookupSize);
+        if (MatchesWidgetLookupFunction(lookup)) {
+            findNamedWidget = reinterpret_cast<FindNamedWidgetFn>(
+                const_cast<std::uint8_t*>(lookup));
+        }
+    }
+
+    SetImeActiveFn setImeActive = nullptr;
+    const std::uint8_t* setImeActiveCode = FindSectionBytes(
+        codeSections,
+        moduleBase + kLegacyEditorProfile.setImeActiveRva, 16);
+    if (MatchesSetImeActiveFunction(setImeActiveCode)) {
+        setImeActive = reinterpret_cast<SetImeActiveFn>(
+            const_cast<std::uint8_t*>(setImeActiveCode));
+    }
+    if (!findNamedWidget || !setImeActive) {
+        if (!g_liveLookupUnavailableLogged) {
+            g_liveLookupUnavailableLogged = true;
+            Imm32Trace(
+                "IMM32 legacy editor compat: live edit-box lookup unavailable");
+        }
+    } else {
+        g_legacyEditorModuleBase = moduleBase;
+        g_findNamedWidget = findNamedWidget;
+    }
+
     if (ReadU32(matchedPatch + 6) != 0) {
         g_flagPatched = true;
         Imm32Trace(
@@ -421,7 +565,199 @@ bool PatchUtf8CursorMapping(const std::vector<SectionSpan>& codeSections) {
     return true;
 }
 
+struct LegacyEditorSnapshot {
+    FindNamedWidgetFn findNamedWidget = nullptr;
+    std::uintptr_t moduleBase = 0;
+};
+
+LegacyEditorSnapshot GetLegacyEditorSnapshot() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    LegacyEditorSnapshot snapshot;
+    snapshot.moduleBase = g_legacyEditorModuleBase;
+    snapshot.findNamedWidget = g_findNamedWidget;
+    return snapshot;
+}
+
+bool IsCurrentThreadForegroundOwner() {
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground) return false;
+    DWORD processId = 0;
+    const DWORD threadId = GetWindowThreadProcessId(foreground, &processId);
+    return processId == GetCurrentProcessId() &&
+           threadId == GetCurrentThreadId();
+}
+
+bool CurrentThreadUsesThisIme() {
+    const HKL layout = GetKeyboardLayout(0);
+    if (!layout) return false;
+
+    wchar_t imePath[MAX_PATH] = {};
+    if (ImmGetIMEFileNameW(layout, imePath, _countof(imePath)) == 0) {
+        return false;
+    }
+    const wchar_t* imeName = std::wcsrchr(imePath, L'\\');
+    imeName = imeName ? imeName + 1 : imePath;
+
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&CompatibilityModuleAnchor), &self)) {
+        return false;
+    }
+    wchar_t selfPath[MAX_PATH] = {};
+    if (GetModuleFileNameW(self, selfPath, _countof(selfPath)) == 0) {
+        return false;
+    }
+    const wchar_t* selfName = std::wcsrchr(selfPath, L'\\');
+    selfName = selfName ? selfName + 1 : selfPath;
+    return _wcsicmp(imeName, selfName) == 0;
+}
+
+void* LookupLegacyEditorObject(const LegacyEditorSnapshot& snapshot) {
+    if (!snapshot.findNamedWidget || !snapshot.moduleBase) return nullptr;
+    return snapshot.findNamedWidget(kLegacyEditorMarker, 0);
+}
+
+bool ValidateLegacyEditorObject(void* object, std::uintptr_t moduleBase) {
+    if (!object || !moduleBase) return false;
+    const std::size_t requiredSize = std::max<std::size_t>(
+        kLegacyEditorProfile.imeFlagOffset + sizeof(std::uint32_t),
+        std::max<std::size_t>(
+            kLegacyEditorProfile.secondaryVtableOffset + sizeof(std::uint32_t),
+            sizeof(std::uint32_t)));
+    if (!IsMemoryRangeAccessible(object, requiredSize, false)) return false;
+
+    const auto* bytes = static_cast<const std::uint8_t*>(object);
+    if (!IsMemoryRangeAccessible(
+            bytes + kLegacyEditorProfile.imeFlagOffset,
+            sizeof(std::uint32_t), true)) {
+        return false;
+    }
+    const std::uint32_t expectedPrimary = static_cast<std::uint32_t>(
+        moduleBase + kLegacyEditorProfile.primaryVtableRva);
+    const std::uint32_t expectedSecondary = static_cast<std::uint32_t>(
+        moduleBase + kLegacyEditorProfile.secondaryVtableRva);
+    return ReadU32(bytes) == expectedPrimary &&
+           ReadU32(bytes + kLegacyEditorProfile.secondaryVtableOffset) ==
+               expectedSecondary;
+}
+
+std::uint32_t ReadLegacyEditorFocusControl(
+    const LegacyEditorSnapshot& snapshot) {
+    if (!snapshot.moduleBase) return 0;
+    const void* focusAddress = reinterpret_cast<const void*>(
+        snapshot.moduleBase + kLegacyEditorProfile.focusControlGlobalRva);
+    if (!IsMemoryRangeAccessible(focusAddress, sizeof(std::uint32_t), false)) {
+        return 0;
+    }
+    std::uint32_t focused = 0;
+    std::memcpy(&focused, focusAddress, sizeof(focused));
+    return focused;
+}
+
+bool IsLegacyEditorFocused(const LegacyEditorSnapshot& snapshot,
+                           void* object) {
+    if (!snapshot.moduleBase || !object) return false;
+    return ReadLegacyEditorFocusControl(snapshot) ==
+           static_cast<std::uint32_t>(
+               reinterpret_cast<std::uintptr_t>(object));
+}
+
+void ActivateFocusedLegacyEditor() {
+    const LegacyEditorSnapshot snapshot = GetLegacyEditorSnapshot();
+    if (!snapshot.findNamedWidget || !snapshot.moduleBase) return;
+    if (!IsCurrentThreadForegroundOwner()) {
+        Imm32Trace(
+            "IMM32 legacy editor compat: delayed activation skipped (not foreground UI thread)");
+        return;
+    }
+    if (!CurrentThreadUsesThisIme()) {
+        Imm32Trace(
+            "IMM32 legacy editor compat: delayed activation skipped (layout changed)");
+        return;
+    }
+
+    void* object = LookupLegacyEditorObject(snapshot);
+    if (!object || !ValidateLegacyEditorObject(object, snapshot.moduleBase)) {
+        Imm32Trace(
+            "IMM32 legacy editor compat: delayed activation skipped (no matching edit box)");
+        return;
+    }
+    if (!IsLegacyEditorFocused(snapshot, object)) {
+        Imm32Trace(
+            "IMM32 legacy editor compat: delayed activation skipped (edit box not focused)");
+        return;
+    }
+
+    auto* flag = reinterpret_cast<volatile LONG*>(
+        static_cast<std::uint8_t*>(object) +
+        kLegacyEditorProfile.imeFlagOffset);
+    const LONG previous = InterlockedCompareExchange(flag, 1, 0);
+    if (previous != 0 && previous != 1) return;
+
+    auto setImeActive = reinterpret_cast<SetImeActiveFn>(
+        snapshot.moduleBase + kLegacyEditorProfile.setImeActiveRva);
+    setImeActive(1);
+    Imm32Trace(
+        "IMM32 legacy editor compat: restored IME association for focused edit box %p",
+        object);
+}
+
+void CALLBACK LegacyEditorRepairTimerProc(HWND, UINT, UINT_PTR timerId, DWORD) {
+    KillTimer(nullptr, timerId);
+    ActivateFocusedLegacyEditor();
+}
+
+void RepairLegacyEditorIfPresentImpl() {
+    const LegacyEditorSnapshot snapshot = GetLegacyEditorSnapshot();
+    if (!snapshot.findNamedWidget || !snapshot.moduleBase) return;
+    if (!IsCurrentThreadForegroundOwner()) return;
+
+    void* object = LookupLegacyEditorObject(snapshot);
+    if (!object || !ValidateLegacyEditorObject(object, snapshot.moduleBase)) {
+        return;
+    }
+
+    auto* flag = reinterpret_cast<volatile LONG*>(
+        static_cast<std::uint8_t*>(object) +
+        kLegacyEditorProfile.imeFlagOffset);
+    const LONG previous = InterlockedCompareExchange(flag, 1, 0);
+    if (previous == 0) {
+        Imm32Trace(
+            "IMM32 legacy editor compat: enabled existing edit-box IME flag at %p",
+            object);
+    } else if (previous != 1) {
+        Imm32Trace(
+            "IMM32 legacy editor compat: unexpected existing edit-box IME flag=%ld at %p",
+            previous, object);
+        return;
+    }
+
+    const bool focused = IsLegacyEditorFocused(snapshot, object);
+    const std::uint32_t focusControl = ReadLegacyEditorFocusControl(snapshot);
+    Imm32Trace(
+        "IMM32 legacy editor compat: existing edit box=%p focus=0x%08lX focused=%d",
+        object, static_cast<unsigned long>(focusControl), focused ? 1 : 0);
+    if (!focused) return;
+
+    if (SetTimer(nullptr, kLegacyEditorRepairTimerId, USER_TIMER_MINIMUM,
+                 LegacyEditorRepairTimerProc) == 0) {
+        Imm32Trace(
+            "IMM32 legacy editor compat: failed to schedule IME re-association err=%lu",
+            GetLastError());
+    } else {
+        Imm32Trace(
+            "IMM32 legacy editor compat: scheduled IME re-association for focused edit box %p",
+            object);
+    }
+}
+
 } // namespace
+
+void RepairLegacyEditorIfPresent() {
+    pinyin_imm32::RepairLegacyEditorIfPresentImpl();
+}
 
 void EnsureLegacyEditorCompatibility() {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -452,7 +788,7 @@ void EnsureLegacyEditorCompatibility() {
         }
 
         if (!g_flagPatched) {
-            PatchEditBoxImeFlag(codeSections, readableSections);
+            PatchEditBoxImeFlag(module.base, codeSections, readableSections);
         }
         if (!g_cursorPatched) {
             PatchUtf8CursorMapping(codeSections);
