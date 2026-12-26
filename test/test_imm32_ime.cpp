@@ -22,6 +22,8 @@
 #include <string>
 #include <vector>
 
+#include "../shared/utf_utils.h"
+
 namespace {
 
 constexpr wchar_t kTestServiceReadyEvent[] = L"Local\\TestPinyinIME_ServiceReady";
@@ -595,6 +597,34 @@ int wmain(int argc, wchar_t** argv) {
     Expect((info.fdwProperty & IME_PROP_SPECIAL_UI) == 0,
            "ImeInquire leaves candidate UI optional (no SPECIAL_UI)");
     Expect(uiClass[0] != L'\0', "ImeInquire returns a UI class name");
+
+    {
+        const unsigned char ascii[] = {'a', 'b', 'c'};
+        Expect(utf8CharacterIndexToByteOffset(
+                   ascii, 3, 0) == 0 &&
+                   utf8CharacterIndexToByteOffset(
+                       ascii, 3, 1) == 1 &&
+                   utf8CharacterIndexToByteOffset(
+                       ascii, 3, 3) == 3,
+               "UTF-8 cursor conversion preserves ASCII byte offsets");
+        const unsigned char chinese[] = {0xE6, 0x8A, 0x93, 0xE5, 0x9D, 0x91};
+        Expect(utf8CharacterIndexToByteOffset(
+                   chinese, 6, 1) == 3 &&
+                   utf8CharacterIndexToByteOffset(
+                       chinese, 6, 2) == 6 &&
+                   utf8CharacterIndexToByteOffset(
+                       chinese, 6, 99) == 6,
+               "UTF-8 cursor conversion maps Chinese character indices to UTF-8 bytes");
+        const unsigned char mixed[] = {
+            'a', 0xE6, 0x8A, 0x93, 'b'};
+        Expect(utf8CharacterIndexToByteOffset(
+                   mixed, 5, 1) == 1 &&
+                   utf8CharacterIndexToByteOffset(
+                       mixed, 5, 2) == 4 &&
+                   utf8CharacterIndexToByteOffset(
+                       mixed, 5, 3) == 5,
+               "UTF-8 cursor conversion handles mixed ASCII and CJK text");
+    }
 
     ImeHost host;
     const bool hostCreated = CreateHost(api, host, L"imm32 test host A");

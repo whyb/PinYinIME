@@ -9,6 +9,7 @@
 #include "../shared/utf_utils.h"
 #include "imm32_ime.h"
 #include "imm32_trace.h"
+#include "legacy_editor_compat.h"
 
 namespace pinyin_imm32 {
 namespace {
@@ -183,6 +184,7 @@ bool Imm32Context::InitializeLocked() {
     if (initialized_) return true;
     if (!himc_) return false;
 
+    EnsureLegacyEditorCompatibility();
     pinyin_paths::EnsurePinyinDataDirectoriesW();
     settings_ = PinyinSettings{};
     engine_.setSettings(&settings_);
@@ -702,57 +704,117 @@ bool Imm32Context::HandlePageKeyLocked(UINT vKey, bool shift,
 }
 bool Imm32Context::WantsKey(UINT vKey, LPARAM lKeyData,
                             const BYTE* keyState) const {
-    if (!himc_ || !keyState || IsKeyUpEvent(lKeyData)) return false;
-
     bool open = false;
     DWORD conversion = 0;
+    bool initialized = false;
+    bool hasInput = false;
+    bool hasCandidates = false;
+    bool shift = false;
+    bool ctrl = false;
+    bool alt = false;
+    bool win = false;
+    const char* reason = "none";
+
+    const auto finish = [&](bool result) {
+        Imm32Trace(
+            "IMM32 WantsKey vk=0x%02X lParam=0x%08lX open=%d conversion=0x%lX "
+            "initialized=%d input=%d candidates=%d shift=%d ctrl=%d alt=%d "
+            "win=%d -> %d (%s)",
+            static_cast<unsigned>(vKey), static_cast<unsigned long>(lKeyData),
+            open ? 1 : 0, static_cast<unsigned long>(conversion),
+            initialized ? 1 : 0, hasInput ? 1 : 0, hasCandidates ? 1 : 0,
+            shift ? 1 : 0, ctrl ? 1 : 0, alt ? 1 : 0, win ? 1 : 0,
+            result ? 1 : 0, reason);
+        return result;
+    };
+
+    if (!himc_ || !keyState) {
+        reason = "invalid";
+        return finish(false);
+    }
+    // Key-up must be rejected before touching IME state, and tracing it adds
+    // only noise to the keyboard chain.
+    if (IsKeyUpEvent(lKeyData)) return false;
+
     if (LPINPUTCONTEXT imc = ImmLockIMC(himc_)) {
         open = imc->fOpen != FALSE;
         conversion = imc->fdwConversion;
         ImmUnlockIMC(himc_);
     } else {
-        return false;
+        reason = "imm-lock-failed";
+        return finish(false);
     }
 
-    const bool shift = ShiftDown(keyState);
-    const bool ctrl = CtrlDown(keyState);
-    const bool alt = AltDown(keyState);
-    const bool win = WinDown(keyState);
+    shift = ShiftDown(keyState);
+    ctrl = CtrlDown(keyState);
+    alt = AltDown(keyState);
+    win = WinDown(keyState);
 
-    if (open && vKey == VK_SPACE && ctrl && !alt && !win) return true;
-    if (!open || ctrl || alt || win) return false;
+    if (open && vKey == VK_SPACE && ctrl && !alt && !win) {
+        reason = "toggle-chinese-mode";
+        return finish(true);
+    }
+    if (!open) {
+        reason = "closed";
+        return finish(false);
+    }
+    if (ctrl || alt || win) {
+        reason = "modifier";
+        return finish(false);
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!initialized_) return false;
+    initialized = initialized_;
+    hasInput = engine_.hasInput();
+    hasCandidates = !engine_.m_candidates.empty();
+    if (!initialized) {
+        reason = "not-initialized";
+        return finish(false);
+    }
 
     const bool chinese = (conversion & IME_CMODE_NATIVE) != 0;
-    const bool hasInput = engine_.hasInput();
-    const bool hasCandidates = !engine_.m_candidates.empty();
-
     if (hasInput) {
         if (vKey >= 'A' && vKey <= 'Z') {
-            return !shift && !CapsLockOn(keyState);
+            reason = "letter-during-composition";
+            return finish(!shift && !CapsLockOn(keyState));
         }
-        if (vKey == VK_OEM_7) return true;
+        if (vKey == VK_OEM_7) {
+            reason = "apostrophe-during-composition";
+            return finish(true);
+        }
         if (vKey == VK_BACK || vKey == VK_DELETE || vKey == VK_ESCAPE ||
             vKey == VK_SPACE || vKey == VK_RETURN ||
             vKey == VK_LEFT || vKey == VK_RIGHT) {
-            return true;
+            reason = "edit-or-commit-during-composition";
+            return finish(true);
         }
         if (vKey == VK_PRIOR || vKey == VK_NEXT || vKey == VK_TAB ||
             vKey == VK_UP || vKey == VK_DOWN) {
-            return hasCandidates;
+            reason = "navigation-during-composition";
+            return finish(hasCandidates);
         }
-        if (vKey >= '1' && vKey <= '9') return hasCandidates;
-        if (IsPageKey(vKey, settings_)) return hasCandidates;
-        return false;
+        if (vKey >= '1' && vKey <= '9') {
+            reason = "digit-during-composition";
+            return finish(hasCandidates);
+        }
+        if (IsPageKey(vKey, settings_)) {
+            reason = "page-during-composition";
+            return finish(hasCandidates);
+        }
+        reason = "unhandled-during-composition";
+        return finish(false);
     }
 
-    if (!chinese) return false;
-    if (vKey >= 'A' && vKey <= 'Z') {
-        return !shift && !CapsLockOn(keyState);
+    if (!chinese) {
+        reason = "native-mode-off";
+        return finish(false);
     }
-    return false;
+    if (vKey >= 'A' && vKey <= 'Z') {
+        reason = "letter-start-composition";
+        return finish(!shift && !CapsLockOn(keyState));
+    }
+    reason = "unhandled-idle";
+    return finish(false);
 }
 
 UINT Imm32Context::TranslateKey(UINT vKey, UINT /*scanCode*/,

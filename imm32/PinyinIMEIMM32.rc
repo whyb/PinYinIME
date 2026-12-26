@@ -1,0 +1,42 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include <winver.h>
+#include "pinyin_version_numbers.h"
+
+#define IDI_PINYINIME_APP_ICON 102
+
+// Traditional IMEs are validated and displayed by Windows' legacy layout
+// loader. Keep a real icon and VERSIONINFO resource in the .ime; without the
+// version resource ImmInstallIMEW fails with ERROR_RESOURCE_TYPE_NOT_FOUND
+// and newly registered KLIDs are rejected by LoadKeyboardLayout.
+IDI_PINYINIME_APP_ICON ICON "../assets/PinyinIME.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION PINYINIME_VERSION_QUAD
+ PRODUCTVERSION PINYINIME_VERSION_QUAD
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DRV
+ FILESUBTYPE VFT2_DRV_INPUTMETHOD
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "PinyinIME Project"
+            VALUE "FileDescription", "极简拼音输入法 IMM32 兼容模块"
+            VALUE "FileVersion", PINYINIME_VERSION_STRING
+            VALUE "InternalName", "PinyinIMEIMM32"
+            VALUE "LegalCopyright", "https://github.com/whyb/PinYinIME"
+            VALUE "OriginalFilename", "PinyinIMEIMM32.ime"
+            VALUE "ProductName", "极简拼音输入法"
+            VALUE "ProductVersion", PINYINIME_VERSION_STRING
+            VALUE "Comments", "极简、开源、无需联网的 Windows 拼音输入法"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

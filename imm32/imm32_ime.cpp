@@ -1,12 +1,44 @@
 #include "imm32_ime.h"
 
 #include <mutex>
+#include <vector>
 
 #include "../shared/pinyin_settings.h"
 #include "../shared/runtime_paths.h"
 
 namespace pinyin_imm32 {
 namespace {
+
+std::wstring InstalledDirectoryFromRegistry() {
+    HKEY key = nullptr;
+    const wchar_t* subkey =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PinyinIME";
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0,
+                      KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+        return {};
+    }
+    DWORD type = 0;
+    DWORD bytes = 0;
+    LONG error = RegQueryValueExW(key, L"InstallLocation", nullptr, &type,
+                                  nullptr, &bytes);
+    if (error != ERROR_SUCCESS || type != REG_SZ ||
+        bytes < sizeof(wchar_t) || bytes > 32768 * sizeof(wchar_t)) {
+        RegCloseKey(key);
+        return {};
+    }
+    std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 1, L'\0');
+    DWORD actual = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
+    error = RegQueryValueExW(key, L"InstallLocation", nullptr, &type,
+                             reinterpret_cast<BYTE*>(buffer.data()), &actual);
+    RegCloseKey(key);
+    if (error != ERROR_SUCCESS || type != REG_SZ) return {};
+    buffer.back() = L'\0';
+    std::wstring value(buffer.data());
+    while (!value.empty() && (value.back() == L'\\' || value.back() == L'/')) {
+        value.pop_back();
+    }
+    return value;
+}
 
 bool DirectoryHasResources(const std::wstring& directory) {
     if (directory.empty()) return false;
@@ -39,7 +71,11 @@ std::wstring ResolveResourceDirectory() {
     if (DirectoryHasResources(moduleDir)) return moduleDir;
 
     // The .ime is installed into SysWOW64 for 32-bit IMM32 hosts, while its
-    // OpenCC/symbol resources remain in the normal Program Files installation.
+    // OpenCC/symbol resources remain in the actual (possibly custom) install
+    // directory recorded by the x64 installer.
+    const std::wstring registeredDir = InstalledDirectoryFromRegistry();
+    if (DirectoryHasResources(registeredDir)) return registeredDir;
+
     const std::wstring installDir = pinyin_paths::GetPinyinInstallDirectoryW();
     if (DirectoryHasResources(installDir)) return installDir;
 

@@ -37,8 +37,9 @@ public:
     bool Select(bool select);
     bool SetActiveContext(bool focus);
 
-    // Read-only predicate called from ImeProcessKey. It must never mutate
-    // composition state, query the dictionary service, or touch the disk.
+    // Read-only predicate called from ImeProcessKey. It never mutates
+    // composition state or queries the dictionary service; optional
+    // environment-gated tracing may be emitted.
     bool WantsKey(UINT vKey, LPARAM lKeyData, const BYTE* keyState) const;
 
     // Core translation entry point. Fills lpTransBuf with standard IMM32
