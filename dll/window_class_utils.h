@@ -7,7 +7,9 @@ inline bool RegisterModuleWindowClass(
     WNDPROC wndProc,
     UINT style = 0,
     HCURSOR cursor = nullptr,
-    HBRUSH background = nullptr) {
+    HBRUSH background = nullptr,
+    ATOM* atomOut = nullptr) {
+    if (atomOut) *atomOut = 0;
     if (!instance || !className || !wndProc) return false;
 
     WNDCLASSEXW wc{};
@@ -18,7 +20,11 @@ inline bool RegisterModuleWindowClass(
     wc.hCursor = cursor;
     wc.hbrBackground = background;
     wc.lpszClassName = className;
-    if (RegisterClassExW(&wc)) return true;
+    const ATOM atom = RegisterClassExW(&wc);
+    if (atom != 0) {
+        if (atomOut) *atomOut = atom;
+        return true;
+    }
     if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
 
     WNDCLASSEXW existing{};

@@ -115,12 +115,23 @@ inline bool EnsureDirectory(const std::wstring& path) {
 }
 
 inline bool ApplyProgramDataAcl(const std::wstring& path) {
-    // SYSTEM/Administrators retain full control. Authenticated users get the
-    // standard modify rights required by every installed user and AppContainer
-    // hosts to update settings and the shared learning dictionary.
+    // SYSTEM/Administrators retain full control. Authenticated users and
+    // AppContainer hosts (notably SearchHost) need access to settings and the
+    // shared learning dictionary.
     PSECURITY_DESCRIPTOR sd = nullptr;
     const wchar_t* sddl =
-        L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)";
+        L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)(A;OICI;0x1301bf;;;AC)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, SDDL_REVISION_1, &sd, nullptr)) return false;
+    BOOL ok = SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, sd);
+    LocalFree(sd);
+    return ok != FALSE;
+}
+
+inline bool ApplyProgramDataFileAcl(const std::wstring& path) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const wchar_t* sddl =
+        L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;AU)(A;;0x1301bf;;;AC)";
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl, SDDL_REVISION_1, &sd, nullptr)) return false;
     BOOL ok = SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, sd);
@@ -145,6 +156,16 @@ inline bool PrepareProgramData(std::wstring* detail = nullptr) {
     if (!ApplyProgramDataAcl(pinyin_paths::GetPinyinLogsDirectoryW()) ||
         !ApplyProgramDataAcl(pinyin_paths::GetPinyinCacheDirectoryW())) {
         if (detail) *detail = L"无法设置运行时子目录权限";
+        return false;
+    }
+    const std::wstring settings = pinyin_paths::GetPinyinSettingsPathW();
+    if (FileExists(settings) && !ApplyProgramDataFileAcl(settings)) {
+        if (detail) *detail = L"无法设置 settings.json 权限";
+        return false;
+    }
+    const std::wstring userDict = pinyin_paths::GetPinyinUserDictPathW();
+    if (FileExists(userDict) && !ApplyProgramDataFileAcl(userDict)) {
+        if (detail) *detail = L"无法设置 user.dict 权限";
         return false;
     }
     return true;

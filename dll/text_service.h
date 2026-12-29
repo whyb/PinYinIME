@@ -229,6 +229,7 @@ private:
     bool m_comLessMode;
     bool m_secureMode;
     bool m_consoleMode;
+    bool m_hostBandMode;
     DWORD m_dwKeyEventCookie;
     DWORD m_dwCompositionCookie;
     DWORD m_dwDisplayAttrCookie;

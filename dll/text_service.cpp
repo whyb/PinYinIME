@@ -14,6 +14,19 @@
 
 // 中文标点映射与引号开闭状态由 shared/chinese_punctuation.h 统一维护。
 
+static bool IsSearchBoxHostProcess() {
+    wchar_t path[32768] = {};
+    const DWORD length = GetModuleFileNameW(
+        nullptr, path, static_cast<DWORD>(std::size(path)));
+    if (length == 0 || length >= std::size(path)) return false;
+    const wchar_t* base = path;
+    for (DWORD i = 0; i < length; ++i) {
+        if (path[i] == L'\\' || path[i] == L'/') base = path + i + 1;
+    }
+    return _wcsicmp(base, L"SearchHost.exe") == 0 ||
+           _wcsicmp(base, L"searchapp.exe") == 0;
+}
+
 static bool isChinesePunctVK(DWORD vk) {
     return vk == VK_OEM_1 || vk == VK_OEM_2 || vk == VK_OEM_3 ||
            vk == VK_OEM_4 || vk == VK_OEM_5 || vk == VK_OEM_6 ||
@@ -197,7 +210,7 @@ static ITfRange* acquireInsertionRange(ITfContext* pContext, TfEditCookie ec) {
 CPinyinTextService::CPinyinTextService()
     : m_cRef(1), m_pThreadMgr(nullptr), m_clientId(0), m_activateFlags(0),
       m_focusDocumentMgr(nullptr), m_uiLessMode(false), m_comLessMode(false),
-      m_secureMode(false), m_consoleMode(false),
+      m_secureMode(false), m_consoleMode(false), m_hostBandMode(false),
       m_dwKeyEventCookie(0), m_dwCompositionCookie(0), m_dwDisplayAttrCookie(0),
       m_dwCompartmentKeyboardCookie(0), m_dwCompartmentConversionCookie(0),
       m_dwThreadMgrEventCookie(0), m_dwThreadFocusCookie(0),
@@ -2108,10 +2121,16 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     m_comLessMode = (activeFlags & TF_TMAE_COMLESS) != 0;
     m_secureMode = (activeFlags & TF_TMAE_SECUREMODE) != 0;
     m_consoleMode = (activeFlags & TF_TMAE_CONSOLE) != 0;
-    PINYIN_TSF_TRACE("ActivateEx tid=%u flags=0x%lX activeFlags=0x%lX uiLess=%d comLess=%d secure=%d console=%d",
+    // Only the Windows 10/11 search hosts use CreateWindowInBand. Generic
+    // TF_TMF_IMMERSIVEMODE apps keep the normal candidate path; the flag is
+    // still logged for diagnostics.
+    m_hostBandMode = IsSearchBoxHostProcess();
+    PINYIN_TSF_TRACE("ActivateEx tid=%u flags=0x%lX activeFlags=0x%lX uiLess=%d comLess=%d secure=%d console=%d immersive=%d hostBand=%d",
                      static_cast<unsigned>(m_clientId), static_cast<unsigned long>(dwFlags),
                      static_cast<unsigned long>(activeFlags), m_uiLessMode ? 1 : 0,
-                     m_comLessMode ? 1 : 0, m_secureMode ? 1 : 0, m_consoleMode ? 1 : 0);
+                     m_comLessMode ? 1 : 0, m_secureMode ? 1 : 0, m_consoleMode ? 1 : 0,
+                     (activeFlags & TF_TMF_IMMERSIVEMODE) != 0 ? 1 : 0,
+                     m_hostBandMode ? 1 : 0);
 
     // 加载设置并初始化长期复用的 OpenCC 服务。
     loadSettings();
@@ -2246,14 +2265,16 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
         pSourceSingle->Release();
     }
 
-    // In normal hosts create the window eagerly; in UI-less mode defer it until
-    // the host explicitly returns pbShow=TRUE from BeginUIElement.
-    if (!m_uiLessMode && !m_consoleMode) {
+    // Normal desktop hosts create the window eagerly. UI-less hosts and the
+    // search hosts defer creation until the first candidate display, when the
+    // SearchHost window and its band are available.
+    if (!m_uiLessMode && !m_consoleMode && !m_hostBandMode) {
         ensureCandidateWindow();
     }
 
-    PINYIN_TSF_TRACE("ActivateEx complete uiLess=%d candidateWindow=%p",
-                     m_uiLessMode ? 1 : 0, m_candidateWin.m_hwnd);
+    PINYIN_TSF_TRACE("ActivateEx complete uiLess=%d hostBand=%d candidateWindow=%p",
+                     m_uiLessMode ? 1 : 0, m_hostBandMode ? 1 : 0,
+                     m_candidateWin.m_hwnd);
     return S_OK;
 }
 
@@ -4454,7 +4475,7 @@ void CPinyinTextService::ensureCandidateWindow() {
         if (m_engine.isVModeCandidatesActive()) return text;
         return convertForDisplay(text);
     };
-    m_candidateWin.create(g_hDllInst);
+    m_candidateWin.create(g_hDllInst, m_hostBandMode);
     m_candidateWin.m_onCandidateClick = [this](int index) {
         handleKeyCommit(index);
     };
@@ -4466,8 +4487,9 @@ void CPinyinTextService::ensureCandidateWindow() {
     m_candidateWin.m_onSettingsChanged = [this]() {
         handleSettingsChanged();
     };
-    PINYIN_TSF_TRACE("ensureCandidateWindow hwnd=%p uiLess=%d",
-                     m_candidateWin.m_hwnd, m_uiLessMode ? 1 : 0);
+    PINYIN_TSF_TRACE("ensureCandidateWindow hwnd=%p uiLess=%d hostBand=%d",
+                     m_candidateWin.m_hwnd, m_uiLessMode ? 1 : 0,
+                     m_hostBandMode ? 1 : 0);
     if (m_candidateWin.m_hwnd) {
         OutputDebugStringA("[PinyinIME] Candidate window created\n");
     }

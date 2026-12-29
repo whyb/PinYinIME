@@ -11,6 +11,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -24,6 +25,7 @@
 #include "pinyin_engine.h"
 #include "window_class_utils.h"
 #include "candidate_position.h"
+#include "tsf_trace.h"
 
 extern HINSTANCE g_hDllInst;
 extern PinyinEngine* g_pSharedEngine;  // 指向 CPinyinTextService::m_engine
@@ -74,6 +76,16 @@ public:
     HWND m_viewHwnd = nullptr;
     HWND m_lastForegroundWindow = nullptr;
 
+    using CreateWindowInBandFn = HWND (WINAPI*)(
+        DWORD, ATOM, LPCWSTR, DWORD, int, int, int, int,
+        HWND, HMENU, HINSTANCE, LPVOID, DWORD);
+    using GetWindowBandFn = BOOL (WINAPI*)(HWND, DWORD*);
+
+    inline static std::mutex s_windowClassMutex;
+    inline static ATOM s_windowClassAtom = 0;
+    ATOM m_classAtom = 0;
+    bool m_bandWindow = false;
+
     COLORREF getBgColor()     { return m_resolvedSettings.bgColor; }
     COLORREF getBorderColor() { return m_resolvedSettings.borderColor; }
     COLORREF getTextColor()   { return m_resolvedSettings.textColor; }
@@ -111,14 +123,87 @@ public:
         if (!candidate_position::IsUsableTextExtRect(rc)) return false;
         const POINT pt = candidate_position::AnchorPointFromRect(rc);
         if (!candidate_position::IsPointOnDisplay(pt)) return false;
-        return preComposition
+        const bool recorded = preComposition
             ? m_tsfAnchors.RecordPreCompositionRect(rc)
             : m_tsfAnchors.RecordCompositionRect(rc);
+        if (recorded) m_lastForegroundWindow = GetForegroundWindow();
+        return recorded;
     }
 
     ~CandidateWindow() { destroy(); }
 
-    void create(HINSTANCE hInst) {
+    static bool SameProcessWindow(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return false;
+        DWORD processId = 0;
+        GetWindowThreadProcessId(hwnd, &processId);
+        return processId == GetCurrentProcessId();
+    }
+
+    static bool ResolveBandApis(CreateWindowInBandFn* createInBand,
+                                GetWindowBandFn* getWindowBand) {
+        if (!createInBand || !getWindowBand) return false;
+        *createInBand = nullptr;
+        *getWindowBand = nullptr;
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        if (!user32) return false;
+        *createInBand = reinterpret_cast<CreateWindowInBandFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "CreateWindowInBand")));
+        *getWindowBand = reinterpret_cast<GetWindowBandFn>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "GetWindowBand")));
+        return *createInBand != nullptr && *getWindowBand != nullptr;
+    }
+
+    static HWND FindSearchBoxHostOwner() {
+        const HWND foreground = GetForegroundWindow();
+        if (SameProcessWindow(foreground)) return foreground;
+
+        GUITHREADINFO guiThreadInfo{};
+        guiThreadInfo.cbSize = sizeof(guiThreadInfo);
+        if (GetGUIThreadInfo(GetCurrentThreadId(), &guiThreadInfo)) {
+            HWND focused = guiThreadInfo.hwndFocus ? guiThreadInfo.hwndFocus
+                                                   : guiThreadInfo.hwndActive;
+            HWND root = focused ? GetAncestor(focused, GA_ROOT) : nullptr;
+            if (SameProcessWindow(root)) return root;
+        }
+        return nullptr;
+    }
+
+    HWND createNativeWindow(bool useSearchBoxBand) {
+        const DWORD exStyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE |
+                              WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        if (useSearchBoxBand && m_classAtom != 0) {
+            CreateWindowInBandFn createInBand = nullptr;
+            GetWindowBandFn getWindowBand = nullptr;
+            if (ResolveBandApis(&createInBand, &getWindowBand)) {
+                HWND owner = FindSearchBoxHostOwner();
+                DWORD band = 0;
+                if (owner && getWindowBand(owner, &band) && band > 1) {
+                    HWND hwnd = createInBand(
+                        exStyle, m_classAtom, L"", WS_POPUP,
+                        0, 0, 400, 30, owner, nullptr,
+                        m_instance, nullptr, band);
+                    if (hwnd) {
+                        m_bandWindow = true;
+                        PINYIN_TSF_TRACE(
+                            "CandidateWindow CreateWindowInBand band=%lu owner=%p",
+                            static_cast<unsigned long>(band), owner);
+                        return hwnd;
+                    }
+                    PINYIN_TSF_TRACE(
+                        "CandidateWindow CreateWindowInBand failed band=%lu err=%lu",
+                        static_cast<unsigned long>(band),
+                        static_cast<unsigned long>(GetLastError()));
+                }
+            }
+        }
+
+        m_bandWindow = false;
+        return CreateWindowExW(
+            exStyle, kWindowClassName, L"", WS_POPUP,
+            0, 0, 400, 30, nullptr, nullptr, m_instance, nullptr);
+    }
+
+    void create(HINSTANCE hInst, bool useSearchBoxBand = false) {
         m_instance = hInst;
 
         // 获取主显示器 DPI 缩放比例
@@ -127,24 +212,34 @@ public:
         if (hdcScreen) ReleaseDC(nullptr, hdcScreen);
         m_dpiScale = dpi / 96.0f;
 
-        if (!RegisterModuleWindowClass(hInst, kWindowClassName, wndProc, 0,
-                                       LoadCursorW(nullptr, IDC_ARROW), nullptr)) {
-            m_instance = nullptr;
-            return;
+        {
+            std::lock_guard<std::mutex> lock(s_windowClassMutex);
+            ATOM atom = 0;
+            if (!RegisterModuleWindowClass(
+                    hInst, kWindowClassName, wndProc, 0,
+                    LoadCursorW(nullptr, IDC_ARROW), nullptr, &atom)) {
+                m_instance = nullptr;
+                return;
+            }
+            if (atom != 0) s_windowClassAtom = atom;
+            else atom = s_windowClassAtom;
+            m_classAtom = atom;
         }
 
         const DPI_AWARENESS_CONTEXT previousDpiContext =
             DpiHelper::SetThreadDpiAwarenessContextCompat(
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        m_hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-            kWindowClassName, L"", WS_POPUP,
-            0, 0, 400, 30, nullptr, nullptr, hInst, nullptr);
+        m_hwnd = createNativeWindow(useSearchBoxBand);
         if (previousDpiContext) {
             DpiHelper::SetThreadDpiAwarenessContextCompat(previousDpiContext);
         }
         if (!m_hwnd) {
-            UnregisterModuleWindowClass(m_instance, kWindowClassName);
+            if (UnregisterModuleWindowClass(m_instance, kWindowClassName)) {
+                std::lock_guard<std::mutex> lock(s_windowClassMutex);
+                s_windowClassAtom = 0;
+            }
+            m_classAtom = 0;
+            m_bandWindow = false;
             m_instance = nullptr;
             return;
         }
@@ -184,9 +279,14 @@ public:
             m_hwnd = nullptr;
         }
         if (m_instance) {
-            UnregisterModuleWindowClass(m_instance, kWindowClassName);
+            if (UnregisterModuleWindowClass(m_instance, kWindowClassName)) {
+                std::lock_guard<std::mutex> lock(s_windowClassMutex);
+                s_windowClassAtom = 0;
+            }
             m_instance = nullptr;
         }
+        m_classAtom = 0;
+        m_bandWindow = false;
         m_onCandidateClick = nullptr;
         m_visible = false;
         m_settingsBtnRect = {};
@@ -538,6 +638,8 @@ public:
             if (frameOrigin.x < m_workArea.left) frameOrigin.x = m_workArea.left;
             if (frameOrigin.y + layout.height > m_workArea.bottom)
                 frameOrigin.y = m_anchor.y - layout.height - caretGap;
+            if (frameOrigin.y + layout.height > m_workArea.bottom)
+                frameOrigin.y = m_workArea.bottom - layout.height - padding;
             if (frameOrigin.y < m_workArea.top) frameOrigin.y = m_workArea.top;
         } else {
             if (frameOrigin.x + layout.width > m_workArea.right)
