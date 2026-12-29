@@ -11,6 +11,7 @@
 #include "../dll/opencc_converter.h"
 #include "../dll/smart_candidate_decorator.h"
 #include "../dll/symbols_v_repository.h"
+#include "../shared/pinyin_typo_map.h"
 
 extern HINSTANCE g_hDllInst;
 
@@ -26,6 +27,7 @@ struct Imm32SharedResources {
     OpenCCConverter opencc;
     SymbolsVRepository symbols_v;
     SmartCandidateDecorator smart_candidates;
+    pinyin_typo::PinyinTypoMap typo_map;
     std::wstring resource_directory;
     bool initialized = false;
 };

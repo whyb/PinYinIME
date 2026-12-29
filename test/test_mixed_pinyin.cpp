@@ -24,6 +24,7 @@
 #include "../dll/learned_mixed_recall.h"
 #include "../dll/pinyin_engine.h"
 #include "../shared/ipc_protocol.h"
+#include "../shared/pinyin_typo_map.h"
 #include "../shared/mixed_input.h"
 #include "../shared/unique_handle.h"
 #include "test_common.h"
@@ -134,7 +135,7 @@ std::string M4TestWord(int index) {
 }
 
 bool WriteFixture(const std::wstring& inputDir, int variant,
-                  bool includeM4 = false) {
+                  bool includeM4 = false, bool includeTypoWords = false) {
     const std::string header =
         "---\nname: test\nversion: test\nsort: by_weight\n...\n";
     const std::string charMain = header +
@@ -144,6 +145,10 @@ bool WriteFixture(const std::wstring& inputDir, int variant,
         "王\twang\t1000\n为\twei\t1000\n什\tshen\t1000\n么\tme\t1000\n"
         "喜\txi\t1000\n欢\thuan\t1000\n来\tlai\t1000\n昨\tzuo\t1000\n"
         "每\tmei\t1000\n色\tse\t1000\n";
+    std::string charMainWithTypo = charMain;
+    if (includeTypoWords) {
+        charMainWithTypo += "长\tchang\t1000\n成\tcheng\t900\n重\tchong\t800\n";
+    }
     const std::string charExtra = header + "安\tan\t1000\n";
     std::string base = header +
         "方案\tfang an\t1000\n"
@@ -160,6 +165,9 @@ bool WriteFixture(const std::wstring& inputDir, int variant,
         "老王\tlao wang\t800\n"
         "为什么\twei shen me\t800\n"
         "喜欢\txi huan\t800\n";
+    if (includeTypoWords) {
+        base += "长\tchang\t1000\n成\tcheng\t900\n重\tchong\t800\n";
+    }
     if (includeM4) {
         for (int i = 0; i < 49; ++i) {
             const int frequency = (i == 48) ? 1 : 100;
@@ -170,7 +178,7 @@ bool WriteFixture(const std::wstring& inputDir, int variant,
     const std::string ext = header + "额外\te wai\t1000\n";
     const std::string others = header + "其他\tqi ta\t1000\n";
     const std::string tencent = header + "天安门\ttian an men\t1000\n";
-    return WriteUtf8(inputDir + L"\\8105.dict.yaml", charMain) &&
+    return WriteUtf8(inputDir + L"\\8105.dict.yaml", charMainWithTypo) &&
            WriteUtf8(inputDir + L"\\41448.dict.yaml", charExtra) &&
            WriteUtf8(inputDir + L"\\base.dict.yaml", base) &&
            WriteUtf8(inputDir + L"\\ext.dict.yaml", ext) &&
@@ -180,11 +188,12 @@ bool WriteFixture(const std::wstring& inputDir, int variant,
 
 bool BuildFixture(const std::wstring& root, int variant,
                   std::wstring* dictDir, uint64_t* fingerprint,
-                  bool includeM4 = false) {
+                  bool includeM4 = false, bool includeTypoWords = false) {
     const std::wstring inputDir = root + L"\\input";
     const std::wstring outputDir = root + L"\\output";
     if (!EnsureDirectory(root) || !EnsureDirectory(inputDir) ||
-        !EnsureDirectory(outputDir) || !WriteFixture(inputDir, variant, includeM4)) {
+        !EnsureDirectory(outputDir) ||
+        !WriteFixture(inputDir, variant, includeM4, includeTypoWords)) {
         return false;
     }
     const std::wstring dictPath = outputDir + L"\\dict.bin";
@@ -1837,6 +1846,121 @@ void RunM4RecallIntegration(PinyinSettings* settings) {
     DeleteDirectoryFiles(root);
 }
 
+bool RunAutoCorrectionIntegration() {
+    wchar_t tempRoot[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, tempRoot) == 0) {
+        return Expect(false, "GetTempPathW failed for typo correction test");
+    }
+    const std::wstring root = std::wstring(tempRoot) +
+        L"pinyinime_typo_correction_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" +
+        std::to_wstring(GetTickCount64());
+    if (!EnsureDirectory(root)) {
+        Expect(false, "created typo correction test root");
+        return false;
+    }
+    const std::wstring fixture = root + L"\\fixture";
+    std::wstring dictDir;
+    if (!BuildFixture(fixture, 0, &dictDir, nullptr, false, true)) {
+        Expect(false, "built typo correction fixture dictionary");
+        DeleteDirectoryFiles(root);
+        return false;
+    }
+
+    pinyin_typo::PinyinTypoMap typoMap;
+    std::string typoError;
+    if (!typoMap.loadFromFile(PINYINIME_TYPO_TSV_PATH, &typoError)) {
+        Expect(false, ("loaded pinyin_typo.tsv: " + typoError).c_str());
+        DeleteDirectoryFiles(root);
+        return false;
+    }
+
+    ServiceProcess service;
+    if (!service.Start(dictDir + L"\\dict.bin")) {
+        Expect(false, "typo correction fixture service started");
+        DeleteDirectoryFiles(root);
+        return false;
+    }
+
+    PinyinSettings settings;
+    settings.inputMode = InputMode::FullPinyin;
+    settings.candidateCount = 9;
+    settings.autoPinyinCorrection = true;
+    settings.mixedChineseEnglishInput = false;
+
+    {
+        auto engine = MakeEngine(&settings, false);
+        engine->setPinyinTypoMap(&typoMap);
+        TypeInput(engine.get(), "chng");
+        const size_t changIndex = IndexOfText(engine->m_candidates, "长");
+        const size_t chengIndex = IndexOfText(engine->m_candidates, "成");
+        const size_t chongIndex = IndexOfText(engine->m_candidates, "重");
+        Expect(changIndex < engine->m_candidates.size() &&
+               chengIndex < engine->m_candidates.size() &&
+               chongIndex < engine->m_candidates.size(),
+               "ambiguous chng correction exposes all dictionary-backed syllables");
+        Expect(changIndex < chengIndex && chengIndex < chongIndex,
+               "ambiguous typo corrections are ranked by dictionary frequency");
+        Expect(changIndex < engine->m_candidates.size() &&
+               engine->m_candidates[changIndex].canonical_key == "chang" &&
+               engine->m_candidates[changIndex].canonical_syllables == "chang",
+               "typo correction carries the corrected canonical learning key");
+    }
+    {
+        auto engine = MakeEngine(&settings, false);
+        engine->setPinyinTypoMap(&typoMap);
+        TypeInput(engine.get(), "mngtian");
+        Expect(IndexOfText(engine->m_candidates, "明天") <
+                   engine->m_candidates.size(),
+               "multi-syllable typo expansion uses the normal dictionary to choose 明天");
+    }
+    {
+        auto engine = MakeEngine(&settings, false);
+        engine->setPinyinTypoMap(&typoMap);
+        TypeInput(engine.get(), "nihoa");
+        Expect(IndexOfText(engine->m_candidates, "你好") <
+                   engine->m_candidates.size(),
+               "typo correction maps nihoa through hao to 你好");
+    }
+
+    PinyinSettings offSettings = settings;
+    offSettings.autoPinyinCorrection = false;
+    auto baseline = MakeEngine(&offSettings, false);
+    auto mappedOff = MakeEngine(&offSettings, false);
+    mappedOff->setPinyinTypoMap(&typoMap);
+    TypeInput(baseline.get(), "chng");
+    TypeInput(mappedOff.get(), "chng");
+    bool identical = baseline->m_candidates.size() == mappedOff->m_candidates.size();
+    if (identical) {
+        for (std::size_t i = 0; i < baseline->m_candidates.size(); ++i) {
+            if (baseline->m_candidates[i].text != mappedOff->m_candidates[i].text) {
+                identical = false;
+                break;
+            }
+        }
+    }
+    Expect(identical, "disabled auto correction preserves baseline candidate behavior");
+
+    {
+        PinyinSettings liveSettings = settings;
+        auto engine = MakeEngine(&liveSettings, false);
+        engine->setPinyinTypoMap(&typoMap);
+        TypeInput(engine.get(), "chng");
+        const bool correctedBefore =
+            IndexOfText(engine->m_candidates, "长") < engine->m_candidates.size();
+        liveSettings.autoPinyinCorrection = false;
+        engine->setSettings(&liveSettings);
+        const bool correctedAfter =
+            IndexOfText(engine->m_candidates, "长") < engine->m_candidates.size();
+        Expect(correctedBefore && !correctedAfter,
+               "toggling auto correction invalidates and recomputes live candidates");
+    }
+
+    service.Stop();
+    DeleteDirectoryFiles(root);
+    return g_failures == 0;
+}
+
 bool RunFixtureIntegration() {
     wchar_t tempRoot[MAX_PATH] = {};
     if (GetTempPathW(MAX_PATH, tempRoot) == 0) {
@@ -2381,6 +2505,7 @@ int main() {
     TestMixedCandidateAssemblerUnit();
     TestM4LearnedRecallUnit();
     RunFixtureIntegration();
+    RunAutoCorrectionIntegration();
     if (g_failures == 0) {
         LOG("Mixed pinyin DLL scheduling/gating tests passed\n");
         return 0;

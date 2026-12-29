@@ -22,6 +22,7 @@ REQUIRED = {
     "cn_dicts/emoji.txt",
     "cn_dicts/others.txt",
     "cn_dicts/Twemoji.Mozilla.ttf",
+    "cn_dicts/pinyin_typo.tsv",
     "professional_dicts/README.md",
     "professional_dicts/LICENSE",
     "professional_dicts/Game.tsv",

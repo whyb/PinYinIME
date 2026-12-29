@@ -39,6 +39,7 @@
 #include "../shared/double_pinyin.h"
 #include "../shared/utf_utils.h"
 #include "../shared/pinyin_syllables.h"
+#include "../shared/pinyin_typo_map.h"
 #include "../shared/runtime_paths.h"
 
 extern HINSTANCE g_hDllInst;
@@ -63,6 +64,7 @@ public:
     int m_pageIndex = 0;
     const SymbolsVRepository* m_symbolsV = nullptr;
     const SmartCandidateDecorator* m_smartCandidates = nullptr;
+    const pinyin_typo::PinyinTypoMap* m_pinyinTypoMap = nullptr;
     bool m_vModeCandidates = false;
     bool m_userDictDirty = false;
     static constexpr int USER_WEIGHT_INITIAL = 1000;
@@ -172,6 +174,7 @@ public:
         policy |= settings->enableVMode ? (1u << 11) : 0u;
         policy |= settings->smartCandidateEmoji ? (1u << 12) : 0u;
         policy |= settings->smartCandidateOthers ? (1u << 13) : 0u;
+        policy |= settings->autoPinyinCorrection ? (1u << 14) : 0u;
         return policy;
     }
 
@@ -314,6 +317,11 @@ public:
     void setSmartCandidates(const SmartCandidateDecorator* smartCandidates) {
         m_smartCandidates = smartCandidates;
         if (m_smartCandidates && m_session.hasInput()) UpdateCandidatesFromEdit();
+    }
+    void setPinyinTypoMap(const pinyin_typo::PinyinTypoMap* typoMap) {
+        m_pinyinTypoMap = typoMap;
+        clearCandidateCache();
+        if (m_session.hasInput()) UpdateCandidatesFromEdit();
     }
     size_t rawCursor() const { return m_session.rawCursor(); }
     size_t displayCursorOffset() const { return m_session.displayCursorOffset(); }
@@ -1747,6 +1755,7 @@ public:
         std::unordered_set<std::string> seen;
         std::vector<std::pair<std::string,int>> dictVec;
         std::vector<std::pair<std::string,int>> fuzzyVec;
+        std::vector<CandidateMeta> typoCompletions;
         std::unordered_set<std::string> exactWords;
         std::unordered_set<std::string> evidenceExactWords;
         std::unordered_map<std::string, int> learnedWeights;
@@ -1857,6 +1866,121 @@ public:
         }
         for (const auto& entry : exactWords) {
             evidenceExactWords.insert(entry);
+        }
+
+        // 3b. Automatic full-pinyin typo correction. Expand each wrong token
+        // through pinyin_typo.tsv, then reuse the normal legacy dictionary
+        // query/scoring path for every corrected key. Ambiguous wrong spellings
+        // deliberately fan out to all corrected syllables; dictionary frequency
+        // and the existing context model decide which words are shown.
+        if (fullPinyinMode && m_pSettings &&
+            m_pSettings->autoPinyinCorrection && m_pinyinTypoMap &&
+            !m_pinyinTypoMap->empty()) {
+            constexpr std::size_t kMaxTypoVariants = 32;
+            constexpr double kAutoCorrectionPenalty = 0.25;
+            struct TypoWordChoice {
+                std::string word;
+                int system_frequency = 0;
+                int user_frequency = 0;
+                bool exact = false;
+                std::string canonical_key;
+                std::string canonical_syllables;
+                std::size_t syllable_count = 0;
+            };
+            std::unordered_map<std::string, TypoWordChoice> typoChoices;
+            auto consider = [&](const std::string& word,
+                                int systemFrequency,
+                                int userFrequency,
+                                bool exact,
+                                const pinyin_typo::Expansion& variant) {
+                if (word.empty() || seen.find(word) != seen.end()) return;
+                TypoWordChoice& current = typoChoices[word];
+                const bool first = current.word.empty();
+                const int previousSystem = current.system_frequency;
+                const int previousUser = current.user_frequency;
+                if (first) current.word = word;
+                current.system_frequency =
+                    (std::max)(current.system_frequency, systemFrequency);
+                current.user_frequency =
+                    (std::max)(current.user_frequency, userFrequency);
+                bool preferMetadata = first;
+                if (!preferMetadata) {
+                    if (exact != current.exact) {
+                        preferMetadata = exact;
+                    } else if (systemFrequency != previousSystem) {
+                        preferMetadata = systemFrequency > previousSystem;
+                    } else if (userFrequency != previousUser) {
+                        preferMetadata = userFrequency > previousUser;
+                    } else {
+                        preferMetadata = variant.key < current.canonical_key;
+                    }
+                }
+                if (preferMetadata) {
+                    current.exact = exact;
+                    current.canonical_key =
+                        variant.complete ? variant.key : std::string();
+                    current.canonical_syllables =
+                        variant.complete ? variant.canonical_syllables : std::string();
+                    current.syllable_count = variant.syllable_count;
+                } else {
+                    current.exact = current.exact || exact;
+                }
+            };
+
+            const auto variants =
+                m_pinyinTypoMap->expand(lookup, kMaxTypoVariants);
+            for (const auto& variant : variants) {
+                if (variant.key.empty() || variant.syllable_count == 0) continue;
+                auto variantEntries = m_dict.find(variant.key);
+                const bool variantQueryOk = recordLegacyQuery();
+                m_dictQueriesSucceeded = m_dictQueriesSucceeded && variantQueryOk;
+                if (!variantQueryOk) break;
+
+                std::unordered_set<std::string> exactForVariant;
+                if (variant.complete && !variantEntries.empty()) {
+                    auto exactEntries = m_dict.findExact(variant.key);
+                    const bool exactQueryOk = recordLegacyQuery();
+                    m_dictQueriesSucceeded = m_dictQueriesSucceeded && exactQueryOk;
+                    if (!exactQueryOk) break;
+                    for (const auto& exact : exactEntries) {
+                        exactForVariant.insert(exact.word);
+                    }
+                }
+                for (const auto& entry : variantEntries) {
+                    const bool exactWord = variant.complete &&
+                        exactForVariant.find(entry.word) != exactForVariant.end();
+                    consider(entry.word, entry.freq, 0, exactWord, variant);
+                }
+                auto userIt = m_userDict.find(variant.key);
+                if (userIt != m_userDict.end()) {
+                    for (const auto& learned : userIt->second) {
+                        consider(learned.first, 0, learned.second,
+                                 variant.complete, variant);
+                    }
+                }
+            }
+
+            for (auto& kv : typoChoices) {
+                TypoWordChoice& choice = kv.second;
+                const bool continuationMatch =
+                    !continuationAnchor.empty() &&
+                    choice.word.rfind(continuationAnchor, 0) == 0;
+                CandidateMeta candidate = CandidateAssembler::MakeInputCompletion(
+                    choice.word, choice.system_frequency, rawLength,
+                    choice.syllable_count, choice.exact, continuationMatch,
+                    choice.user_frequency);
+                // Keep the original spelling ahead without suppressing a real
+                // correction. Corrections remain exact words in their own tier.
+                candidate.score.path_score -= kAutoCorrectionPenalty;
+                candidate.score.total_score = candidate.score.path_score;
+                candidate.score.continuation_exact =
+                    !continuationAnchor.empty() &&
+                    choice.word == continuationAnchor;
+                candidate.canonical_key = choice.canonical_key;
+                candidate.canonical_syllables = choice.canonical_syllables;
+                typoCompletions.push_back(std::move(candidate));
+                seen.insert(choice.word);
+            }
         }
 
         bool hasPrefixEntries = false;
@@ -1987,6 +2111,10 @@ public:
             lattice.full_sentence.end(),
             std::make_move_iterator(inputCompletions.begin()),
             std::make_move_iterator(inputCompletions.end()));
+        lattice.full_sentence.insert(
+            lattice.full_sentence.end(),
+            std::make_move_iterator(typoCompletions.begin()),
+            std::make_move_iterator(typoCompletions.end()));
 
         // 7. Legacy DP segmentation remains in the candidate union. Until
         // the lattice is proven to be a strict superset of every legacy

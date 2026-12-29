@@ -62,13 +62,14 @@ inline CandidateCompactness candidateCompactnessFromConfig(const std::string& va
 // ==================== 设置数据结构 ====================
 struct PinyinSettings {
     // === 输入方式 ===
-    int configVersion = 10;
+    int configVersion = 11;
     InputMode inputMode = InputMode::FullPinyin;
     DoublePinyinScheme doublePinyinScheme = DoublePinyinScheme::Natural;
 
     // === 语言 ===
     ChineseConversion conversion = ChineseConversion::None;
     bool mixedChineseEnglishInput = false;
+    bool autoPinyinCorrection = true;
     // === 专业词库 ===
     std::uint64_t professionalDictionaryMask = kDefaultProfessionalDictionaryMask;
 
@@ -148,11 +149,12 @@ struct PinyinSettings {
         // New fields must fall back safely when a file, key, or value is
         // missing. Other existing settings keep their prior in-memory values
         // when a key is absent.
-        configVersion = 10;
+        configVersion = 11;
         inputMode = InputMode::FullPinyin;
         doublePinyinScheme = DoublePinyinScheme::Natural;
         conversion = ChineseConversion::None;
         mixedChineseEnglishInput = false;
+        autoPinyinCorrection = true;
         professionalDictionaryMask = kDefaultProfessionalDictionaryMask;
         followSystemTheme = false;
         compactness = CandidateCompactness::Medium;
@@ -198,12 +200,13 @@ struct PinyinSettings {
             val.erase(0, val.find_first_not_of(" \t"));
             val.erase(val.find_last_not_of(" \t") + 1);
 
-            if (key == "configVersion") configVersion = safeStoi(val, 10);
+            if (key == "configVersion") configVersion = safeStoi(val, 11);
             else if (key == "inputMode") inputMode = inputModeFromConfig(val);
             else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
             else if (key == "conversion") conversion = chineseConversionFromConfig(val);
             else if (key == "useTraditional") conversion = val == "1" ? ChineseConversion::OpenCCStandard : ChineseConversion::None;
             else if (key == "mixedChineseEnglishInput") mixedChineseEnglishInput = (val == "1" || val == "true");
+            else if (key == "autoPinyinCorrection") autoPinyinCorrection = (val == "1" || val == "true");
             else if (key == "professionalDictionaryMask") professionalDictionaryMask = NormalizeProfessionalDictionaryMask(safeStoull(val, kDefaultProfessionalDictionaryMask));
             else if (key == "bgColor") bgColor = (COLORREF)safeStoul(val, RGB(0xF0,0xF5,0xF0));
             else if (key == "borderColor") borderColor = (COLORREF)safeStoul(val, RGB(0x96,0xC6,0x96));
@@ -264,7 +267,7 @@ struct PinyinSettings {
             conversionHotkeyTarget = ChineseConversion::OpenCCStandard;
         }
         professionalDictionaryMask = NormalizeProfessionalDictionaryMask(professionalDictionaryMask);
-        configVersion = 10;
+        configVersion = 11;
         return true;
     }
 
@@ -282,6 +285,7 @@ struct PinyinSettings {
             fout << "doublePinyinScheme=" << doublePinyinSchemeToConfig(doublePinyinScheme) << "\n";
             fout << "conversion=" << chineseConversionToConfig(conversion) << "\n";
             fout << "mixedChineseEnglishInput=" << (mixedChineseEnglishInput ? 1 : 0) << "\n";
+            fout << "autoPinyinCorrection=" << (autoPinyinCorrection ? 1 : 0) << "\n";
             fout << "professionalDictionaryMask=" << (unsigned long long)professionalDictionaryMask << "\n";
             fout << "bgColor=" << (unsigned long)bgColor << "\n";
             fout << "borderColor=" << (unsigned long)borderColor << "\n";
@@ -412,12 +416,13 @@ struct PinyinSettings {
             } catch (...) { return def; }
         };
 
-        if (key == "configVersion") configVersion = safeStoi(val, 10);
+        if (key == "configVersion") configVersion = safeStoi(val, 11);
         else if (key == "inputMode") inputMode = inputModeFromConfig(val);
         else if (key == "doublePinyinScheme") doublePinyinScheme = doublePinyinSchemeFromConfig(val);
         else if (key == "conversion") conversion = chineseConversionFromConfig(val);
         else if (key == "useTraditional") conversion = boolValue(val) ? ChineseConversion::OpenCCStandard : ChineseConversion::None;
         else if (key == "mixedChineseEnglishInput") mixedChineseEnglishInput = boolValue(val);
+        else if (key == "autoPinyinCorrection") autoPinyinCorrection = boolValue(val);
         else if (key == "professionalDictionaryMask") professionalDictionaryMask = NormalizeProfessionalDictionaryMask(safeStoull(val, kDefaultProfessionalDictionaryMask));
         else if (key == "bgColor") bgColor = (COLORREF)safeStoul(val, RGB(0xF0,0xF5,0xF0));
         else if (key == "borderColor") borderColor = (COLORREF)safeStoul(val, RGB(0x96,0xC6,0x96));
@@ -462,11 +467,12 @@ struct PinyinSettings {
     }
 
     bool loadFromJsonFile(const std::string& path) {
-        configVersion = 10;
+        configVersion = 11;
         inputMode = InputMode::FullPinyin;
         doublePinyinScheme = DoublePinyinScheme::Natural;
         conversion = ChineseConversion::None;
         mixedChineseEnglishInput = false;
+        autoPinyinCorrection = true;
         professionalDictionaryMask = kDefaultProfessionalDictionaryMask;
         followSystemTheme = false;
         compactness = CandidateCompactness::Medium;
@@ -523,7 +529,7 @@ struct PinyinSettings {
             conversionHotkeyTarget = ChineseConversion::OpenCCStandard;
         }
         professionalDictionaryMask = NormalizeProfessionalDictionaryMask(professionalDictionaryMask);
-        configVersion = 10;
+        configVersion = 11;
         return true;
     }
 
@@ -541,6 +547,7 @@ struct PinyinSettings {
             fout << "  \"doublePinyinScheme\": \"" << jsonEscape(doublePinyinSchemeToConfig(doublePinyinScheme)) << "\",\n";
             fout << "  \"conversion\": \"" << chineseConversionToConfig(conversion) << "\",\n";
             fout << "  \"mixedChineseEnglishInput\": " << (mixedChineseEnglishInput ? "true" : "false") << ",\n";
+            fout << "  \"autoPinyinCorrection\": " << (autoPinyinCorrection ? "true" : "false") << ",\n";
             fout << "  \"professionalDictionaryMask\": " << (unsigned long long)professionalDictionaryMask << ",\n";
             fout << "  \"bgColor\": " << (unsigned long)bgColor << ",\n";
             fout << "  \"borderColor\": " << (unsigned long)borderColor << ",\n";

@@ -197,6 +197,7 @@ bool Imm32Context::InitializeLocked() {
     auto& resources = SharedResources();
     engine_.setSymbolsV(&resources.symbols_v);
     engine_.setSmartCandidates(&resources.smart_candidates);
+    engine_.setPinyinTypoMap(&resources.typo_map);
     PrewarmConversion(settings_.conversion);
 
     ResetStateLocked();

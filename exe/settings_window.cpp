@@ -47,8 +47,8 @@ constexpr int kContentViewportLeft = 188;
 constexpr int kContentViewportTop = 108;
 constexpr int kContentViewportRight = 704;
 constexpr int kContentViewportBottom = 472;
-constexpr int kProfessionalCardTop = 436;
-constexpr int kProfessionalRowsStart = 492;
+constexpr int kProfessionalCardTop = 468;
+constexpr int kProfessionalRowsStart = 524;
 constexpr int kProfessionalRowHeight = 29;
 constexpr int kProfessionalControlHeight = 27;
 constexpr int kProfessionalColumns = 2;
@@ -72,6 +72,7 @@ enum UiId : int {
     TraditionalLetterControl,
     ConversionControl,
     MixedChineseEnglishControl,
+    AutoPinyinCorrectionControl,
     VerticalLayoutControl,
     ChinesePunctuationControl,
     SmartCandidateEmojiControl,
@@ -688,9 +689,11 @@ struct SettingsWindow::Impl {
             AddControl(FuzzyHuangWangControl, UiKind::Switch,
                        ContentRect(386, 260, 530, 288), panel);
             AddControl(ManageDictionaryControl, UiKind::Button,
-                       ContentRect(224, 356, 336, 386), panel);
+                       ContentRect(224, 342, 336, 372), panel);
             AddControl(MixedChineseEnglishControl, UiKind::Switch,
-                       ContentRect(366, 356, 650, 386), panel);
+                       ContentRect(366, 342, 650, 372), panel);
+            AddControl(AutoPinyinCorrectionControl, UiKind::Switch,
+                       ContentRect(224, 378, 650, 406), panel);
             for (std::size_t i = 0; i < kProfessionalDictionaryCount; ++i) {
                 const int column = static_cast<int>(i) % kProfessionalColumns;
                 const int row = static_cast<int>(i) / kProfessionalColumns;
@@ -914,6 +917,7 @@ struct SettingsWindow::Impl {
         case SmartCandidateOthersControl: return settings.smartCandidateOthers;
         case EnableVModeControl: return settings.enableVMode;
         case MixedChineseEnglishControl: return settings.mixedChineseEnglishInput;
+        case AutoPinyinCorrectionControl: return settings.autoPinyinCorrection;
         case ShowGearControl: return settings.showSettingsGear;
         case RoundedCornerControl: return settings.roundedCorner;
         case FollowSystemThemeControl: return settings.followSystemTheme;
@@ -963,6 +967,7 @@ struct SettingsWindow::Impl {
         case SmartCandidateOthersControl: settings.smartCandidateOthers = value; break;
         case EnableVModeControl: settings.enableVMode = value; break;
         case MixedChineseEnglishControl: settings.mixedChineseEnglishInput = value; break;
+        case AutoPinyinCorrectionControl: settings.autoPinyinCorrection = value; break;
         case ShowGearControl: settings.showSettingsGear = value; break;
         case RoundedCornerControl: settings.roundedCorner = value; break;
         case FollowSystemThemeControl: settings.followSystemTheme = value; break;
@@ -1002,6 +1007,7 @@ struct SettingsWindow::Impl {
         case SmartCandidateOthersControl: return L"智能候选月份偏旁叠字等";
         case EnableVModeControl: return L"开启V模式";
         case MixedChineseEnglishControl: return L"中英文混合输入";
+        case AutoPinyinCorrectionControl: return L"自动拼音纠错";
         case ShowGearControl: return L"显示设置齿轮";
         case RoundedCornerControl: return L"圆角候选框";
         case FollowSystemThemeControl: return L"跟随系统深浅色";
@@ -1420,11 +1426,11 @@ struct SettingsWindow::Impl {
         DrawTextLine(hdc, L"快捷操作", MakeRect(410, 114 - y, 500, 138 - y, dpi),
                      fontSmall, theme.muted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-        DrawCard(hdc, MakeRect(208, 300 - y, 684, 424 - y, dpi));
+        DrawCard(hdc, MakeRect(208, 300 - y, 684, 456 - y, dpi));
         DrawTextLine(hdc, L"词库与输入", MakeRect(224, 308 - y, 420, 332 - y, dpi),
                      fontBold, theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DrawTextLine(hdc, L"用户词典使用制表符分隔：拼音、词语、频率",
-                     MakeRect(224, 388 - y, 650, 410 - y, dpi), fontTiny, theme.muted,
+                     MakeRect(224, 416 - y, 650, 440 - y, dpi), fontTiny, theme.muted,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         const int professionalTop = kProfessionalCardTop - y;
@@ -1962,6 +1968,7 @@ struct SettingsWindow::Impl {
         case SmartCandidateOthersControl:
         case EnableVModeControl:
         case MixedChineseEnglishControl:
+        case AutoPinyinCorrectionControl:
         case ShowGearControl:
         case RoundedCornerControl:
         case FollowSystemThemeControl:

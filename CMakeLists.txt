@@ -72,18 +72,25 @@ set(USE_SYSTEM_RAPIDJSON OFF CACHE BOOL "" FORCE)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_subdirectory(opencc EXCLUDE_FROM_ALL)
 
-# WhybPinyinDict is vendored as a submodule. Exactly 49 TSV dictionaries are
-# compiled at install time into immutable ProgramData generations.
+# WhybPinyinDict is vendored as a submodule. Exactly 49 professional TSV
+# dictionaries are compiled at install time into immutable ProgramData
+# generations. pinyin_typo.tsv is a small runtime correction rule table, not
+# a professional dictionary.
 if(NOT EXISTS "${CMAKE_SOURCE_DIR}/WhybPinyinDict/README.md")
     message(FATAL_ERROR "WhybPinyinDict submodule is missing. Run: git submodule update --init --recursive")
+endif()
+set(PINYINIME_TYPO_DICT_SOURCE "${CMAKE_SOURCE_DIR}/WhybPinyinDict/pinyin_typo.tsv")
+if(NOT EXISTS "${PINYINIME_TYPO_DICT_SOURCE}")
+    message(FATAL_ERROR "WhybPinyinDict pinyin_typo.tsv is missing")
 endif()
 file(GLOB PINYINIME_PROFESSIONAL_DICT_TSV_FILES CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/WhybPinyinDict/*.tsv"
 )
+list(FILTER PINYINIME_PROFESSIONAL_DICT_TSV_FILES EXCLUDE REGEX "/pinyin_typo[.]tsv$")
 list(SORT PINYINIME_PROFESSIONAL_DICT_TSV_FILES)
 list(LENGTH PINYINIME_PROFESSIONAL_DICT_TSV_FILES PINYINIME_PROFESSIONAL_DICT_COUNT)
 if(NOT PINYINIME_PROFESSIONAL_DICT_COUNT EQUAL 49)
-    message(FATAL_ERROR "WhybPinyinDict must contain exactly 49 TSV dictionaries (found ${PINYINIME_PROFESSIONAL_DICT_COUNT})")
+    message(FATAL_ERROR "WhybPinyinDict must contain exactly 49 professional TSV dictionaries (found ${PINYINIME_PROFESSIONAL_DICT_COUNT})")
 endif()
 set(PINYINIME_PROFESSIONAL_DICT_RESOURCE_FILES
     ${PINYINIME_PROFESSIONAL_DICT_TSV_FILES}
@@ -100,6 +107,8 @@ set(SHARED_HEADERS
     shared/pinyin_settings.h
     shared/professional_dictionaries.h
     shared/professional_dictionary_store.h
+    shared/whyb_tsv.h
+    shared/pinyin_typo_map.h
     shared/tsf_guids.h
     shared/tsf_registration.h
     shared/utf_utils.h
@@ -125,6 +134,7 @@ set(PINYINIME_CN_DICT_RESOURCE_FILES
     "${CMAKE_SOURCE_DIR}/rime-ice/opencc/emoji.txt"
     "${CMAKE_SOURCE_DIR}/rime-ice/opencc/others.txt"
     "${CMAKE_SOURCE_DIR}/assets/Twemoji.Mozilla.ttf"
+    "${PINYINIME_TYPO_DICT_SOURCE}"
 )
 
 # ==================== DLL: PinyinIMETSF.dll ====================
@@ -1008,6 +1018,27 @@ set_target_properties(test_double_pinyin PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
+# Automatic pinyin typo correction rule parser/expander
+add_executable(test_pinyin_typo
+    test/test_pinyin_typo.cpp
+    shared/whyb_tsv.h
+    shared/pinyin_typo_map.h
+    shared/pinyin_syllables.h
+)
+
+target_include_directories(test_pinyin_typo PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+target_compile_definitions(test_pinyin_typo PRIVATE
+    PINYINIME_TYPO_TSV_PATH="${PINYINIME_TYPO_DICT_SOURCE}"
+)
+set_target_properties(test_pinyin_typo PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 # InputSession raw/cursor/explicit-boundary/display-projection tests
 add_executable(test_input_session
     test/test_input_session.cpp
@@ -1499,6 +1530,9 @@ target_include_directories(test_mixed_pinyin PRIVATE
 )
 
 target_link_libraries(test_mixed_pinyin PRIVATE kernel32)
+target_compile_definitions(test_mixed_pinyin PRIVATE
+    PINYINIME_TYPO_TSV_PATH="${PINYINIME_TYPO_DICT_SOURCE}"
+)
 
 set_target_properties(test_mixed_pinyin PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"

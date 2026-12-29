@@ -59,6 +59,20 @@ int main() {
         std::fprintf(stderr, "FAIL: default compactness must be medium\n");
         ++failures;
     }
+    if (defaultSettings.configVersion != 11 ||
+        !defaultSettings.autoPinyinCorrection) {
+        std::fprintf(stderr, "FAIL: default auto pinyin correction/config version are incorrect\n");
+        ++failures;
+    }
+    PinyinSettings resetSettings;
+    resetSettings.configVersion = 10;
+    resetSettings.autoPinyinCorrection = false;
+    resetSettings.resetToDefaults();
+    if (resetSettings.configVersion != 11 ||
+        !resetSettings.autoPinyinCorrection) {
+        std::fprintf(stderr, "FAIL: reset auto pinyin correction/config version are incorrect\n");
+        ++failures;
+    }
     if (!WriteFile(oldPath,
                    "# old config without new keys\n"
                    "configVersion=9\n"
@@ -71,6 +85,8 @@ int main() {
     }
 
     PinyinSettings oldSettings;
+    oldSettings.configVersion = 10;
+    oldSettings.autoPinyinCorrection = false;
     if (!oldSettings.loadFromFile(oldPath)) {
         std::fprintf(stderr, "FAIL: load old config\n");
         ++failures;
@@ -114,7 +130,8 @@ int main() {
             !oldSettings.smartCandidateEmoji ||
             !oldSettings.smartCandidateOthers ||
             !oldSettings.enableVMode ||
-            oldSettings.configVersion != 10) {
+            !oldSettings.autoPinyinCorrection ||
+            oldSettings.configVersion != 11) {
             std::fprintf(stderr, "FAIL: new hotkey defaults are incorrect\n");
             ++failures;
         }
@@ -131,6 +148,7 @@ int main() {
     saved.fuzzyHuang_Wang = true;
     saved.enablePageUpDown = false;
     saved.mixedChineseEnglishInput = true;
+    saved.autoPinyinCorrection = false;
     saved.followSystemTheme = true;
     saved.chineseEnglishShiftHotkey = false;
     saved.chineseEnglishCtrlHotkey = true;
@@ -165,7 +183,8 @@ int main() {
                    loaded.enableVMode ||
                    loaded.professionalDictionaryMask !=
                        ((std::uint64_t{1} << 0) | (std::uint64_t{1} << 48)) ||
-                   loaded.conversionHotkeyTarget != ChineseConversion::Taiwan) {
+                   loaded.conversionHotkeyTarget != ChineseConversion::Taiwan ||
+                   loaded.autoPinyinCorrection) {
             std::fprintf(stderr, "FAIL: new settings round-trip\n");
             ++failures;
         }
@@ -175,6 +194,10 @@ int main() {
         }
         if (!loaded.mixedChineseEnglishInput) {
             std::fprintf(stderr, "FAIL: mixed input INI round-trip\n");
+            ++failures;
+        }
+        if (loaded.autoPinyinCorrection) {
+            std::fprintf(stderr, "FAIL: auto pinyin correction INI round-trip\n");
             ++failures;
         }
     }
@@ -191,6 +214,7 @@ int main() {
     jsonSettings.fuzzyHuang_Wang = true;
     jsonSettings.enablePageUpDown = false;
     jsonSettings.mixedChineseEnglishInput = true;
+    jsonSettings.autoPinyinCorrection = false;
     jsonSettings.followSystemTheme = true;
     jsonSettings.chineseEnglishShiftHotkey = false;
     jsonSettings.chineseEnglishCtrlHotkey = true;
@@ -227,12 +251,17 @@ int main() {
                    loaded.enableVMode ||
                    loaded.professionalDictionaryMask !=
                        ((std::uint64_t{1} << 3) | (std::uint64_t{1} << 47)) ||
-                   loaded.conversionHotkeyTarget != ChineseConversion::HongKong) {
+                   loaded.conversionHotkeyTarget != ChineseConversion::HongKong ||
+                   loaded.autoPinyinCorrection) {
             std::fprintf(stderr, "FAIL: JSON settings round-trip\n");
             ++failures;
         }
         if (!loaded.mixedChineseEnglishInput) {
             std::fprintf(stderr, "FAIL: mixed input JSON round-trip\n");
+            ++failures;
+        }
+        if (loaded.autoPinyinCorrection) {
+            std::fprintf(stderr, "FAIL: auto pinyin correction JSON round-trip\n");
             ++failures;
         }
     }
@@ -246,6 +275,8 @@ int main() {
         ++failures;
     } else {
         PinyinSettings loaded;
+        loaded.configVersion = 10;
+        loaded.autoPinyinCorrection = false;
         if (!loaded.loadFromFile(oldJsonPath)) {
             std::fprintf(stderr, "FAIL: load old JSON config\n");
             ++failures;
@@ -256,7 +287,8 @@ int main() {
                    !loaded.enableFullWidthHotkey || !loaded.enableTraditionalHotkey ||
                    loaded.traditionalHotkeyLetter != 'H' ||
                    !loaded.smartCandidateEmoji || !loaded.smartCandidateOthers ||
-                   !loaded.enableVMode || loaded.configVersion != 10 ||
+                   !loaded.enableVMode || !loaded.autoPinyinCorrection ||
+                   loaded.configVersion != 11 ||
                    loaded.professionalDictionaryMask !=
                        kDefaultProfessionalDictionaryMask) {
             std::fprintf(stderr, "FAIL: old JSON defaults\n");

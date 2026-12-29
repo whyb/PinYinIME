@@ -23,6 +23,7 @@
 #include "../shared/dictionary_build.h"
 #include "../shared/pinyin_syllables.h"
 #include "../shared/professional_dictionaries.h"
+#include "../shared/whyb_tsv.h"
 #include "mixed_index_builder.h"
 
 inline int utf8CharCount(const std::string& s) {
@@ -217,57 +218,27 @@ static bool ParseProfessionalPinyin(const std::string& raw,
 // The second column is space-separated untoned pinyin with no frequency field.
 static int loadProfessionalTsvFile(const std::string& path,
                                    std::vector<RawEntry>& out) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file.is_open()) {
-        fprintf(stderr, "ERROR: cannot open professional dictionary %s\n", path.c_str());
-        return 0;
-    }
-    std::string line;
-    if (!std::getline(file, line)) {
-        fprintf(stderr, "ERROR: empty professional dictionary %s\n", path.c_str());
-        return 0;
-    }
-    if (line.size() >= 3 &&
-        static_cast<unsigned char>(line[0]) == 0xEF &&
-        static_cast<unsigned char>(line[1]) == 0xBB &&
-        static_cast<unsigned char>(line[2]) == 0xBF) {
-        line.erase(0, 3);
-    }
-    line = trimAscii(std::move(line));
-    if (asciiLower(line) != "word\tpinyin") {
-        fprintf(stderr, "ERROR: invalid header in %s (expected word<TAB>pinyin)\n",
-                path.c_str());
+    std::vector<whyb_tsv::Row> rows;
+    std::string parseError;
+    if (!whyb_tsv::ParseTwoColumnFile(path, "word\tpinyin", rows, &parseError)) {
+        fprintf(stderr, "ERROR: %s\n", parseError.c_str());
         return 0;
     }
 
     int count = 0;
-    int lineNumber = 1;
-    while (std::getline(file, line)) {
-        ++lineNumber;
-        line = trimAscii(std::move(line));
-        if (line.empty()) continue;
-        const size_t tab = line.find('\t');
-        if (tab == std::string::npos || line.find('\t', tab + 1) != std::string::npos) {
-            fprintf(stderr, "ERROR: %s:%d expected exactly two TSV fields\n",
-                    path.c_str(), lineNumber);
-            return 0;
-        }
-        const std::string word = trimAscii(line.substr(0, tab));
-        const std::string pinyin = trimAscii(line.substr(tab + 1));
-        if (word.empty() || pinyin.empty()) {
-            fprintf(stderr, "ERROR: %s:%d empty word or pinyin\n", path.c_str(), lineNumber);
-            return 0;
-        }
+    for (const whyb_tsv::Row& row : rows) {
+        const std::string& word = row.first;
+        const std::string& pinyin = row.second;
         if (utf8CharCount(word) > g_maxChars) {
             fprintf(stderr, "ERROR: %s:%d word exceeds max-chars=%d\n",
-                    path.c_str(), lineNumber, g_maxChars);
+                    path.c_str(), row.line_number, g_maxChars);
             return 0;
         }
         std::string canonicalKey;
         std::string originalKey;
         if (!ParseProfessionalPinyin(pinyin, &canonicalKey, &originalKey)) {
             fprintf(stderr, "ERROR: %s:%d invalid pinyin '%s'\n",
-                    path.c_str(), lineNumber, pinyin.c_str());
+                    path.c_str(), row.line_number, pinyin.c_str());
             return 0;
         }
         constexpr int32_t kProfessionalBaseFrequency = 500;

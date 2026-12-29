@@ -2124,6 +2124,13 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     m_opencc.initialize(openccDirectory);
     m_smartCandidates.initialize(cnDictDirectory);
     m_symbolsV.initialize(cnDictDirectory);
+    std::string typoError;
+    if (!m_typoMap.loadFromFile(pinyin_paths::Utf8FromWide(
+            pinyin_paths::JoinPath(cnDictDirectory, L"pinyin_typo.tsv")),
+            &typoError)) {
+        OutputDebugStringA(("[PinyinIME] pinyin_typo.tsv unavailable: " +
+                            typoError + "\n").c_str());
+    }
     pinyin_emoji::initialize(
         pinyin_paths::JoinPath(cnDictDirectory, L"Twemoji.Mozilla.ttf"));
 
@@ -2131,6 +2138,7 @@ STDMETHODIMP CPinyinTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, 
     m_engine.init();
     m_engine.setSymbolsV(&m_symbolsV);
     m_engine.setSmartCandidates(&m_smartCandidates);
+    m_engine.setPinyinTypoMap(&m_typoMap);
     g_pSharedEngine = &m_engine;  // 候选窗口需要通过全局指针访问引擎
 
     // UI-less / candidate-list data channel. BeginUIElement tells us whether

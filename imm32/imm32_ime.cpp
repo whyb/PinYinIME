@@ -92,6 +92,8 @@ Imm32SharedResources& SharedResources() {
             pinyin_paths::JoinPath(value->resource_directory, L"cn_dicts");
         value->symbols_v.initialize(cnDicts);
         value->smart_candidates.initialize(cnDicts);
+        (void)value->typo_map.loadFromFile(pinyin_paths::Utf8FromWide(
+            pinyin_paths::JoinPath(cnDicts, L"pinyin_typo.tsv")));
         value->initialized = true;
         return value;
     }();

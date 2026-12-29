@@ -165,7 +165,8 @@ private:
             L"opencc\\HKVariantsPhrases.ocd2",
             L"cn_dicts\\symbols_v.yaml", L"cn_dicts\\symbols_caps_v.yaml",
             L"cn_dicts\\emoji.txt", L"cn_dicts\\others.txt",
-            L"cn_dicts\\Twemoji.Mozilla.ttf", L"TWEMOJI_LICENSE.md"
+            L"cn_dicts\\Twemoji.Mozilla.ttf", L"cn_dicts\\pinyin_typo.tsv",
+            L"TWEMOJI_LICENSE.md"
         };
         for (const wchar_t* name : required) {
             if (!FileExists(pinyin_paths::JoinPath(directory, name))) return false;

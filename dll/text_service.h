@@ -250,6 +250,7 @@ private:
     OpenCCConverter m_opencc;
     SmartCandidateDecorator m_smartCandidates;
     SymbolsVRepository m_symbolsV;
+    pinyin_typo::PinyinTypoMap m_typoMap;
     ULONG_PTR m_gdiplusToken;
     ITfLangBarItemSink* m_pLangBarItemSink;
     DWORD m_dwLangBarSinkCookie;
