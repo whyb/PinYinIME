@@ -215,13 +215,11 @@ jobs:
               "$buildDir\Release\test\Release\test_double_pinyin.exe",
               "$buildDir\Release\test\Release\test_double_pinyin_dict.exe",
               "$buildDir\Release\test\Release\test_pinyin_settings.exe",
-              "$buildDir\Release\test\Release\test_opencc_conversion.exe",
               "$buildDir\Release\test\Release\test_compose.exe",
               "$buildDir\Release\test\Release\test_user_dict.exe",
               "$buildDir\Release\test\Release\test_candidate_policy.exe",
               "$buildDir\Release\test\Release\test_composition_dict.exe",
               "$buildDir\Release\test\Release\test_dictionary_compile_policy.exe",
-              "$buildDir\Release\test\Release\test_symbols_v.exe",
               "$buildDir\Release\test\Release\test_professional_dictionaries.exe",
               "$buildDir\Release\test\Release\test_windows_architecture.exe"
             )
@@ -229,6 +227,15 @@ jobs:
               & $test
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
+
+            $openccRuntime = (Resolve-Path "$buildDir\opencc_runtime").Path
+            $cnDictRuntime = (Resolve-Path "$buildDir\cn_dicts_runtime").Path
+            & "$buildDir\Release\test\Release\test_opencc_conversion.exe" `
+              $openccRuntime $cnDictRuntime
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            & "$buildDir\Release\test\Release\test_symbols_v.exe" $cnDictRuntime
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             & "$buildDir\Release\test\Release\test_partial.exe" xianz $dict
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
