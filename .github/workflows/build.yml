@@ -120,9 +120,17 @@ jobs:
           $buildDir = '${{ matrix.build_dir }}'
           $platform = '${{ matrix.platform }}'
           $stageDir = (Join-Path $PWD '${{ matrix.stage_dir }}').Replace('\','/')
+          $defaultGeneratorLine = cmake --help |
+            Select-String -Pattern '^\*\s+(Visual Studio .+?)\s+=' |
+            Select-Object -First 1
+          if (-not $defaultGeneratorLine) {
+            throw "CMake did not report a default Visual Studio generator"
+          }
+          $generator = $defaultGeneratorLine.Matches[0].Groups[1].Value.Trim()
+          Write-Host "Using CMake generator: $generator"
           $cmakeArgs = @(
             "-S", ".", "-B", $buildDir,
-            "-G", "Visual Studio 17 2022", "-A", $platform,
+            "-G", $generator, "-A", $platform,
             "-DCMAKE_BUILD_TYPE=Release",
             "-DPINYINIME_DISPLAY_VERSION=$version",
             "-DPINYINIME_ARCH_STAGE=$stageDir"
@@ -147,7 +155,7 @@ jobs:
             $arm64ecBuild = 'build/arch/arm64ec'
             $arm64xStage = (Join-Path $PWD 'build/package/stages/arm64x').Replace('\','/')
             cmake -S . -B $arm64ecBuild `
-              -G "Visual Studio 17 2022" -A ARM64EC `
+              -G $generator -A ARM64EC `
               -DCMAKE_BUILD_TYPE=Release `
               "-DPINYINIME_DISPLAY_VERSION=$version" `
               "-DPINYINIME_ARM64X_REPRO_DIR=$reproDir" `
