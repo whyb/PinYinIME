@@ -143,10 +143,18 @@ bool ThreadHasCandidateWindow() {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    const std::wstring dllPath =
-        argc > 1 ? std::wstring(argv[1]) : ModuleDirectory() + L"\\PinyinIMETSF.dll";
+#if defined(_M_IX86)
+    constexpr wchar_t kDefaultDllName[] = L"PinyinIMETSFx86.dll";
+#elif defined(_M_ARM64)
+    constexpr wchar_t kDefaultDllName[] = L"PinyinIMETSFarm64.dll";
+#else
+    constexpr wchar_t kDefaultDllName[] = L"PinyinIMETSFx64.dll";
+#endif
+    const std::wstring dllPath = argc > 1
+        ? std::wstring(argv[1])
+        : ModuleDirectory() + L"\\" + kDefaultDllName;
     HMODULE module = LoadLibraryW(dllPath.c_str());
-    Expect(module != nullptr, "LoadLibraryW(PinyinIMETSF.dll)");
+    Expect(module != nullptr, "LoadLibraryW(architecture TSF DLL)");
     if (!module) {
         std::fprintf(stderr, "LoadLibraryW failed: %lu\n", GetLastError());
         return 1;

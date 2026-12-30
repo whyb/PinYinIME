@@ -2,14 +2,22 @@
 chcp 65001 >nul 2>&1
 
 echo ==========================================
-echo   PinyinIME Build Script (CMake + MSVC)
+echo   PinyinIME Unified Multi-Architecture Build
 echo ==========================================
 echo.
 
 where cmake.exe >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] cmake.exe not found!
-    echo Please install CMake and run this in VS2022 Developer Command Prompt.
+    echo Please install CMake and VS2022 with x86/x64/ARM64/ARM64EC C++ tools.
+    pause
+    exit /b 1
+)
+
+where python.exe >nul 2>&1
+if %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] python.exe not found!
+    echo Python 3 is required for payload validation and packaging.
     pause
     exit /b 1
 )
@@ -28,67 +36,59 @@ if not exist "WhybPinyinDict\Game.tsv" (
     exit /b 1
 )
 
-echo [1/2] Configuring CMake...
-cmake -B build -G "Visual Studio 17 2022" -A x64
+echo [1/1] Cross-building x86, x64, ARM64 and ARM64X...
+echo       (x86 setup + x86/x64/ARM64 control-plane executables)
+python tools\build_matrix.py
 if %ERRORLEVEL% NEQ 0 (
-    echo [ERROR] CMake configure failed!
-    pause
-    exit /b 1
-)
-
-echo.
-echo [2/2] Building Release (x64 + x86 TSF/IMM32) and packaging installer...
-cmake --build build --config Release --target package_installer
-if %ERRORLEVEL% NEQ 0 (
-    echo [ERROR] Build failed!
+    echo [ERROR] Cross-build or packaging failed!
+    echo Ensure Visual Studio 2022 has the ARM64 and ARM64EC C++ build tools.
     pause
     exit /b 1
 )
 
 for %%F in (
-    "build\Release\PinyinIMETSF.dll"
-    "build\x86_tsf\Release\PinyinIMETSF32.dll"
-    "build\x86_tsf\Release\PinyinIMEIMM32.ime"
-    "build\Release\cn_dicts\symbols_v.yaml"
-    "build\Release\cn_dicts\symbols_caps_v.yaml"
-    "build\Release\cn_dicts\emoji.txt"
-    "build\Release\cn_dicts\others.txt"
-    "build\Release\cn_dicts\Twemoji.Mozilla.ttf"
-    "build\Release\cn_dicts\pinyin_typo.tsv"
-    "build\package\PinyinIME\PinyinIMETSF.dll"
-    "build\package\PinyinIME\PinyinIMETSF32.dll"
-    "build\package\PinyinIME\PinyinIMEIMM32.ime"
-    "build\package\PinyinIME\cn_dicts\symbols_v.yaml"
-    "build\package\PinyinIME\cn_dicts\symbols_caps_v.yaml"
-    "build\package\PinyinIME\cn_dicts\emoji.txt"
-    "build\package\PinyinIME\cn_dicts\others.txt"
-    "build\package\PinyinIME\cn_dicts\Twemoji.Mozilla.ttf"
-    "build\package\PinyinIME\cn_dicts\pinyin_typo.tsv"
-    "build\Release\professional_dicts\Game.tsv"
-    "build\Release\professional_dicts\ComputerScience.tsv"
-    "build\package\PinyinIME\professional_dicts\Game.tsv"
-    "build\package\PinyinIME\professional_dicts\ComputerScience.tsv"
-    "build\package\PinyinIME\TWEMOJI_LICENSE.md"
+    "build\arch\x86\Release\PinyinIME.exe"
+    "build\arch\x86\Release\PinyinIMETSFx86.dll"
+    "build\arch\x86\Release\PinyinIMEIMMx86.ime"
+    "build\arch\x64\Release\PinyinIME.exe"
+    "build\arch\x64\Release\PinyinIMETSFx64.dll"
+    "build\arch\arm64\Release\PinyinIME.exe"
+    "build\arch\arm64\Release\PinyinIMETSFarm64.dll"
+    "build\arch\arm64ec\Release\PinyinIMETSFarm64x.dll"
+    "build\package\stages\x86\PinyinIMETSFx86.dll"
+    "build\package\stages\x64\PinyinIMETSFx64.dll"
+    "build\package\stages\arm64\PinyinIMETSFarm64.dll"
+    "build\package\stages\arm64x\PinyinIMETSFarm64x.dll"
+    "build\package\unified_stage\cn_dicts\symbols_v.yaml"
+    "build\package\unified_stage\professional_dicts\Game.tsv"
+    "build\package\unified_stage\TWEMOJI_LICENSE.md"
 ) do (
     if not exist %%F (
-        echo [ERROR] Missing runtime dictionary: %%F
+        echo [ERROR] Missing build artifact: %%F
         pause
         exit /b 1
     )
 )
 
+dir /b "build\package\PinyinIME-Setup-*.exe" >nul 2>&1
+if %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] Unified setup installer was not produced.
+    pause
+    exit /b 1
+)
+
 echo.
 echo ==========================================
 echo   Build OK ^^!
-echo   DLL x64:     build\Release\PinyinIMETSF.dll
-echo   DLL x86:     build\x86_tsf\Release\PinyinIMETSF32.dll (TSF)
-echo   IME x86:     build\x86_tsf\Release\PinyinIMEIMM32.ime (传统 IMM32)
-echo   Settings:    build\Release\PinyinIME.exe
-echo   Service:     build\Release\PinyinIMEDictService.exe
-echo   Uninstaller: build\Release\uninstaller.exe
-echo   Installer:   build\package\PinyinIME-Setup-*.exe
+echo   Setup x86:        build\package\PinyinIME-Setup-*.exe
+echo   TSF x86:          build\arch\x86\Release\PinyinIMETSFx86.dll
+echo   TSF x64:          build\arch\x64\Release\PinyinIMETSFx64.dll
+echo   TSF ARM64:        build\arch\arm64\Release\PinyinIMETSFarm64.dll
+echo   TSF ARM64X:       build\arch\arm64ec\Release\PinyinIMETSFarm64x.dll
+echo   IMM32 x86:        build\arch\x86\Release\PinyinIMEIMMx86.ime
 echo ==========================================
 echo.
-echo Run the installer to register PinyinIME for all users.
+echo The x86 setup detects the target OS and deploys only the matching
+echo control-plane executables and TSF/IMM components.
 echo Runtime data is stored in %%ProgramData%%\PinyinIME.
 echo.

@@ -160,7 +160,7 @@ int RunTests() {
     }
 
     const std::wstring appDir = root + L"\\app";
-    const std::wstring payloadPath = appDir + L"\\PinyinIMETSF.dll";
+    const std::wstring payloadPath = appDir + L"\\PinyinIMETSFx64.dll";
     const std::wstring stateDir = root + L"\\PinyinIME";
     const std::wstring statePath = stateDir + L"\\install-state.ini";
 
@@ -208,7 +208,7 @@ int RunTests() {
     record.pending_root = ".pending\\1.2.3-test";
     record.rename_registered = true;
     record.detail = "等待重启后替换正在使用的组件";
-    fingerprint.relative_path = "PinyinIMETSF.dll";
+    fingerprint.relative_path = "PinyinIMETSFx64.dll";
     record.pending_files.push_back(fingerprint);
 
     Check(install_state::Save(record, statePath, &error),

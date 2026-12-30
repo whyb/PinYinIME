@@ -1,9 +1,14 @@
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $repo 'build'
-$release = Join-Path $build 'Release'
-$preview = Join-Path $build 'ui_preview'
-$installerBase = Join-Path $build 'installer_base\installer_base.exe'
+$x64Build = Join-Path $build 'arch\x64'
+if (-not (Test-Path $x64Build)) { $x64Build = $build }
+$release = Join-Path $x64Build 'Release'
+$preview = Join-Path $x64Build 'ui_preview'
+$installerBase = Join-Path $build 'arch\x86\installer_base\installer_base.exe'
+if (-not (Test-Path $installerBase)) {
+    $installerBase = Join-Path $build 'installer_base\installer_base.exe'
+}
 $version = (Get-Content (Join-Path $repo 'VERSION') -Raw).Trim()
 $setup = Join-Path $build ("package\PinyinIME-Setup-$version.exe")
 
@@ -22,7 +27,7 @@ function Wait-MainWindow([System.Diagnostics.Process]$process) {
 }
 
 Write-Host 'Building UI preview and production binaries...' -ForegroundColor Cyan
-& cmake --build $build --config Release --target PinyinIMEInstallerUiPreview PinyinIMEUninstallerUiPreview PinyinIMEInstaller PinyinIMEUninstaller | Out-Host
+& cmake --build $x64Build --config Release --target PinyinIMEInstallerUiPreview PinyinIMEUninstallerUiPreview PinyinIMEInstaller PinyinIMEUninstaller | Out-Host
 Assert-Test ($LASTEXITCODE -eq 0) 'Release targets build successfully'
 
 Add-Type -AssemblyName System.IO.Compression
@@ -126,7 +131,7 @@ try {
     $uninstallerProcess = $null
     $expectedProperties = @(
         @{ File='PinyinIME.exe'; Description='极简拼音输入法设置向导' },
-        @{ File='PinyinIMETSF.dll'; Description='极简拼音输入法 TSF 文本服务模块' },
+        @{ File='PinyinIMETSFx64.dll'; Description='极简拼音输入法 TSF 文本服务模块' },
         @{ File='PinyinIMEDictService.exe'; Description='极简拼音输入法服务程序' },
         @{ File='dict_compiler.exe'; Description='极简拼音输入法词库编译工具' },
         @{ File='uninstaller.exe'; Description='极简拼音输入法卸载程序' }
@@ -207,11 +212,19 @@ try {
     $stream = New-Object IO.MemoryStream(,$archive)
     $zip = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Read)
     $names = @($zip.Entries | ForEach-Object { $_.FullName })
-    foreach ($required in 'PinyinIME.exe','PinyinIMETSF.dll','PinyinIMETSF32.dll','PinyinIMEIMM32.ime','PinyinIMEDictService.exe','dict_compiler.exe','uninstaller.exe') {
+    foreach ($required in @(
+        'bin/x86/PinyinIME.exe', 'bin/x64/PinyinIME.exe', 'bin/arm64/PinyinIME.exe',
+        'bin/x86/PinyinIMEDictService.exe', 'bin/x64/PinyinIMEDictService.exe', 'bin/arm64/PinyinIMEDictService.exe',
+        'bin/x86/dict_compiler.exe', 'bin/x64/dict_compiler.exe', 'bin/arm64/dict_compiler.exe',
+        'bin/x86/uninstaller.exe', 'bin/x64/uninstaller.exe', 'bin/arm64/uninstaller.exe',
+        'PinyinIMETSFx86.dll', 'PinyinIMETSFx64.dll',
+        'PinyinIMETSFarm64.dll', 'PinyinIMETSFarm64x.dll',
+        'PinyinIMEIMMx86.ime'
+    )) {
         Assert-Test ($names -contains $required) "Setup payload contains $required"
     }
-    $zipUninstaller = $zip.GetEntry('uninstaller.exe')
-    Assert-Test ($zipUninstaller.Length -eq (Get-Item (Join-Path $release 'uninstaller.exe')).Length) 'Setup payload contains current uninstaller'
+    $zipUninstaller = $zip.GetEntry('bin/x64/uninstaller.exe')
+    Assert-Test ($zipUninstaller.Length -eq (Get-Item (Join-Path $release 'uninstaller.exe')).Length) 'Setup payload contains current x64 uninstaller'
     $zip.Dispose()
     $stream.Dispose()
 

@@ -68,34 +68,24 @@ inline std::wstring UnregisterInputMethodComponents(
         }
     }
     const TsfRegistrationResult registration = UnregisterTsfInstallation(installDir);
-    if (FAILED(registration.x64)) {
-        appendWarning(L"64 位 TSF / COM 注册未能完全注销");
+    if (registration.primaryRequired && FAILED(registration.primary)) {
+        appendWarning(L"原生架构 TSF / COM 注册未能完全注销");
     }
-    if (FAILED(registration.x86)) {
-        appendWarning(L"32 位 TSF / COM 注册未能完全注销");
+    if (registration.wow32Required && FAILED(registration.wow32)) {
+        appendWarning(L"32 位 WOW64 TSF / COM 注册未能完全注销");
     }
-    if (FAILED(registration.legacy)) {
+    if (registration.legacyRequired && FAILED(registration.legacy)) {
         appendWarning(L"32 位 IMM32 输入法注册未能完全注销");
     }
 
-    wchar_t clsid[64] = {};
-    if (StringFromGUID2(CLSID_PinyinIME, clsid, ARRAYSIZE(clsid)) > 0) {
-        const std::wstring className = std::wstring(L"CLSID\\") + clsid;
-        const std::wstring inproc = className + L"\\InprocServer32";
-        const std::wstring wow64 = L"Wow6432Node\\" + className;
-        const LONG results[] = {
-            RegDeleteTreeW(HKEY_CLASSES_ROOT, inproc.c_str()),
-            RegDeleteTreeW(HKEY_CLASSES_ROOT, className.c_str()),
-            RegDeleteTreeW(HKEY_CLASSES_ROOT, (L"Wow6432Node\\" + inproc).c_str()),
-            RegDeleteTreeW(HKEY_CLASSES_ROOT, wow64.c_str())
-        };
-        for (LONG result : results) {
-            if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND &&
-                result != ERROR_PATH_NOT_FOUND) {
-                appendWarning(L"COM 类注册信息未能完全删除");
-                break;
-            }
-        }
+    // UnregisterTsfInstallation already sweeps the applicable COM views.
+    // Keep a second explicit sweep for stale keys left by older releases.
+    const HRESULT cleanNative = pinyin_tsf::UnregisterComServerClassInView(false);
+    if (FAILED(cleanNative)) appendWarning(L"原生 COM 类注册信息未能完全删除");
+    if (pinyin_platform::CurrentPlatform().native_architecture !=
+        pinyin_platform::Architecture::X86) {
+        const HRESULT cleanWow = pinyin_tsf::UnregisterComServerClassInView(true);
+        if (FAILED(cleanWow)) appendWarning(L"32 位 COM 类注册信息未能完全删除");
     }
 
     if (comInitialized) CoUninitialize();
@@ -140,12 +130,26 @@ inline bool PerformUninstallCore(const std::wstring& requestedDirectory,
     std::vector<std::wstring> lockedResources = {
         pinyin_paths::JoinPath(installDir, L"PinyinIME.exe"),
         pinyin_paths::JoinPath(installDir, L"PinyinIMEDictService.exe"),
-        pinyin_paths::JoinPath(installDir, L"PinyinIMETSF.dll"),
-        pinyin_paths::JoinPath(installDir, L"PinyinIMETSF32.dll"),
-        pinyin_paths::JoinPath(installDir, L"PinyinIMEIMM32.ime"),
-        pinyin_tsf::LegacyImeInstalledPath(),
         pinyin_paths::JoinPath(installDir, L"uninstaller.exe")
     };
+    for (const wchar_t* name : {pinyin_platform::kTsfDllX86,
+                                pinyin_platform::kTsfDllX64,
+                                pinyin_platform::kTsfDllArm64,
+                                pinyin_platform::kTsfDllArm64X,
+                                pinyin_platform::kImeX86,
+                                L"PinyinIMETSF.dll",
+                                L"PinyinIMETSF32.dll",
+                                L"PinyinIMEIMM32.ime"}) {
+        const std::wstring path = pinyin_paths::JoinPath(installDir, name);
+        if (FileExists(path)) lockedResources.push_back(path);
+    }
+    const std::wstring legacyImeDirectory = pinyin_tsf::LegacyImeSystemDirectory();
+    for (const wchar_t* name : {pinyin_platform::kImeX86,
+                                pinyin_platform::kLegacyIme32,
+                                pinyin_platform::kOlderIme32}) {
+        const std::wstring path = pinyin_paths::JoinPath(legacyImeDirectory, name);
+        if (FileExists(path)) lockedResources.push_back(path);
+    }
     RestartManagerSession restartManager;
     if (!restartManager.Open(lockedResources)) {
         error = L"无法检查文件占用，卸载未完成";
@@ -193,7 +197,7 @@ inline bool PerformUninstallCore(const std::wstring& requestedDirectory,
 
     // If explorer.exe was force-closed and Windows relaunched it before the
     // delete phase, close that replacement shell again so it cannot re-lock
-    // PinyinIMETSF.dll. The captured original identity is restored later when
+    // architecture-specific TSF DLLs. The captured original identity is restored later when
     // restartApplicationsAfter is enabled.
     restartManager.CloseRestartedExplorers();
 

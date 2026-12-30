@@ -16,16 +16,49 @@ set(PINYINIME_DISPLAY_VERSION "${PINYINIME_VERSION_TAG}" CACHE STRING "PinyinIME
 
 project(PinyinIME VERSION ${PINYINIME_VERSION_NUMERIC} LANGUAGES CXX)
 
-option(PINYINIME_X86_SUBBUILD
-    "Internal: configure only the 32-bit TSF/IMM32 subbuild" OFF)
-set(PINYINIME_TSF_OUTPUT_FILE "" CACHE FILEPATH
-    "Internal: staged output path for the 32-bit TSF DLL subbuild")
-set(PINYINIME_X86_TSF_DLL "" CACHE FILEPATH
-    "Optional prebuilt PinyinIMETSF32.dll to package instead of auto-building it")
-set(PINYINIME_X86_IMM32_IME "" CACHE FILEPATH
-    "Optional prebuilt PinyinIMEIMM32.ime to package instead of auto-building it")
-set(PINYINIME_IMM32_OUTPUT_FILE "" CACHE FILEPATH
-    "Internal: staged output path for the 32-bit IMM32 IME subbuild")
+set(PINYINIME_TARGET_ARCH "" CACHE STRING
+    "Target architecture: x86, x64, arm64, or arm64ec (auto-detected when empty)")
+set(PINYINIME_ARM64X_REPRO_DIR "" CACHE PATH
+    "ARM64X link-replay directory shared by ARM64 and ARM64EC builds")
+set(PINYINIME_ARM64X_ROLE "" CACHE STRING
+    "ARM64X workflow role for ARM64 builds: ARM64 or ARM64EC")
+set(PINYINIME_ARCH_STAGE "${CMAKE_BINARY_DIR}/arch_stage" CACHE PATH
+    "Per-architecture staging directory populated by stage_package")
+set(PINYINIME_UNIFIED_STAGE "${CMAKE_BINARY_DIR}/unified_stage" CACHE PATH
+    "Merged unified installer payload directory")
+set(PINYINIME_SETUP_OUTPUT_DIR "${CMAKE_BINARY_DIR}/package" CACHE PATH
+    "Directory receiving PinyinIME-Setup-<version>.exe")
+
+if(NOT PINYINIME_TARGET_ARCH)
+    string(TOUPPER "${CMAKE_GENERATOR_PLATFORM}" _pinyinime_platform)
+    if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64EC" OR
+       _pinyinime_platform STREQUAL "ARM64EC")
+        set(PINYINIME_TARGET_ARCH "arm64ec")
+    elseif(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64" OR
+           _pinyinime_platform STREQUAL "ARM64")
+        set(PINYINIME_TARGET_ARCH "arm64")
+    elseif(CMAKE_SIZEOF_VOID_P EQUAL 4 OR _pinyinime_platform STREQUAL "WIN32")
+        set(PINYINIME_TARGET_ARCH "x86")
+    else()
+        set(PINYINIME_TARGET_ARCH "x64")
+    endif()
+endif()
+string(TOLOWER "${PINYINIME_TARGET_ARCH}" PINYINIME_TARGET_ARCH)
+if(PINYINIME_TARGET_ARCH STREQUAL "x86")
+    set(PINYINIME_TSF_OUTPUT_NAME "PinyinIMETSFx86")
+elseif(PINYINIME_TARGET_ARCH STREQUAL "arm64")
+    set(PINYINIME_TSF_OUTPUT_NAME "PinyinIMETSFarm64")
+elseif(PINYINIME_TARGET_ARCH STREQUAL "arm64ec")
+    set(PINYINIME_TSF_OUTPUT_NAME "PinyinIMETSFarm64x")
+elseif(PINYINIME_TARGET_ARCH STREQUAL "x64")
+    set(PINYINIME_TSF_OUTPUT_NAME "PinyinIMETSFx64")
+else()
+    message(FATAL_ERROR "Unsupported PINYINIME_TARGET_ARCH: ${PINYINIME_TARGET_ARCH}")
+endif()
+if(PINYINIME_TARGET_ARCH STREQUAL "arm64ec" AND PINYINIME_ARM64X_ROLE AND
+   NOT PINYINIME_ARM64X_ROLE STREQUAL "ARM64EC")
+    message(FATAL_ERROR "PINYINIME_ARM64X_ROLE must be ARM64EC for an ARM64EC build")
+endif()
 
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
 configure_file(
@@ -100,6 +133,7 @@ set(PINYINIME_PROFESSIONAL_DICT_RESOURCE_FILES
 
 # ==================== Shared Headers ====================
 set(SHARED_HEADERS
+    shared/windows_architecture.h
     shared/install_state.h
     shared/dictionary_manifest.h
     shared/mixed_index.h
@@ -126,7 +160,7 @@ set(SHARED_HEADERS
 )
 
 # Runtime dictionaries copied to ./cn_dicts next to PinyinIME.exe and
-# PinyinIMETSF.dll. These are consumed directly by our parsers and emoji
+# PinyinIMETSF*.dll. These are consumed directly by our parsers and emoji
 # renderer.
 set(PINYINIME_CN_DICT_RESOURCE_FILES
     "${CMAKE_SOURCE_DIR}/rime-ice/symbols_v.yaml"
@@ -137,7 +171,7 @@ set(PINYINIME_CN_DICT_RESOURCE_FILES
     "${PINYINIME_TYPO_DICT_SOURCE}"
 )
 
-# ==================== DLL: PinyinIMETSF.dll ====================
+# ==================== DLL: PinyinIMETSF*.dll ====================
 set(DLL_SOURCES
     dll/dll_main.cpp
     dll/text_service.cpp
@@ -183,20 +217,32 @@ set(DLL_HEADERS
     dll/text_resource_io.h
 )
 
-if(CMAKE_SIZEOF_VOID_P EQUAL 4)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        "${CMAKE_SOURCE_DIR}/dll/PinyinIMETSF.def"
-    )
-    file(READ "${CMAKE_SOURCE_DIR}/dll/PinyinIMETSF.def" PINYINIME_TSF_DEF_CONTENT)
-    string(REPLACE "LIBRARY PinyinIMETSF" "LIBRARY PinyinIMETSF32"
-        PINYINIME_TSF_DEF_CONTENT "${PINYINIME_TSF_DEF_CONTENT}")
-    set(PINYINIME_TSF_DEF "${CMAKE_BINARY_DIR}/generated/PinyinIMETSF32.def")
-    file(WRITE "${PINYINIME_TSF_DEF}" "${PINYINIME_TSF_DEF_CONTENT}")
-else()
-    set(PINYINIME_TSF_DEF "${CMAKE_SOURCE_DIR}/dll/PinyinIMETSF.def")
-endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/dll/PinyinIMETSF.def"
+)
+file(READ "${CMAKE_SOURCE_DIR}/dll/PinyinIMETSF.def" PINYINIME_TSF_DEF_CONTENT)
+string(REPLACE "LIBRARY PinyinIMETSF" "LIBRARY ${PINYINIME_TSF_OUTPUT_NAME}"
+    PINYINIME_TSF_DEF_CONTENT "${PINYINIME_TSF_DEF_CONTENT}")
+set(PINYINIME_TSF_DEF
+    "${CMAKE_BINARY_DIR}/generated/${PINYINIME_TSF_OUTPUT_NAME}.def")
+file(WRITE "${PINYINIME_TSF_DEF}" "${PINYINIME_TSF_DEF_CONTENT}")
 
-add_library(PinyinIMETSF SHARED ${DLL_SOURCES} ${DLL_HEADERS} ${PINYINIME_TSF_DEF} dll/PinyinIMETSF.rc)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/dll/PinyinIMETSF.rc"
+)
+file(READ "${CMAKE_SOURCE_DIR}/dll/PinyinIMETSF.rc" PINYINIME_TSF_RC_CONTENT)
+file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/assets/PinyinIME.ico" PINYINIME_ICON_PATH)
+string(REPLACE "\"../assets/PinyinIME.ico\"" "\"${PINYINIME_ICON_PATH}\""
+    PINYINIME_TSF_RC_CONTENT "${PINYINIME_TSF_RC_CONTENT}")
+string(REPLACE "\"PinyinIMETSF\"" "\"${PINYINIME_TSF_OUTPUT_NAME}\""
+    PINYINIME_TSF_RC_CONTENT "${PINYINIME_TSF_RC_CONTENT}")
+string(REPLACE "\"PinyinIMETSF.dll\"" "\"${PINYINIME_TSF_OUTPUT_NAME}.dll\""
+    PINYINIME_TSF_RC_CONTENT "${PINYINIME_TSF_RC_CONTENT}")
+set(PINYINIME_TSF_RC
+    "${CMAKE_BINARY_DIR}/generated/${PINYINIME_TSF_OUTPUT_NAME}.rc")
+file(WRITE "${PINYINIME_TSF_RC}" "${PINYINIME_TSF_RC_CONTENT}")
+
+add_library(PinyinIMETSF SHARED ${DLL_SOURCES} ${DLL_HEADERS} ${PINYINIME_TSF_DEF} ${PINYINIME_TSF_RC})
 
 target_include_directories(PinyinIMETSF PRIVATE
     ${CMAKE_BINARY_DIR}/generated
@@ -214,29 +260,25 @@ target_link_libraries(PinyinIMETSF PRIVATE
 
 set_target_properties(PinyinIMETSF PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    OUTPUT_NAME "${PINYINIME_TSF_OUTPUT_NAME}"
 )
 
-if(CMAKE_SIZEOF_VOID_P EQUAL 4)
-    set_target_properties(PinyinIMETSF PROPERTIES
-        OUTPUT_NAME "PinyinIMETSF32"
-    )
+# ARM64 builds emit the exact linker inputs consumed by the ARM64EC link step
+# to create PinyinIMETSFarm64x.dll.
+if(PINYINIME_TARGET_ARCH STREQUAL "arm64" AND PINYINIME_ARM64X_REPRO_DIR)
+    file(MAKE_DIRECTORY "${PINYINIME_ARM64X_REPRO_DIR}")
+    target_link_options(PinyinIMETSF PRIVATE
+        "/LINKREPROFULLPATHRSP:${PINYINIME_ARM64X_REPRO_DIR}/PinyinIMETSF.rsp")
+elseif(PINYINIME_TARGET_ARCH STREQUAL "arm64ec")
+    if(NOT PINYINIME_ARM64X_REPRO_DIR)
+        message(FATAL_ERROR
+            "PINYINIME_ARM64X_REPRO_DIR is required for the ARM64EC/ARM64X build")
+    endif()
+    include("${CMAKE_SOURCE_DIR}/cmake/arm64x.cmake")
+    pinyinime_apply_arm64x(PinyinIMETSF "${PINYINIME_ARM64X_REPRO_DIR}")
 endif()
 
-if(PINYINIME_X86_SUBBUILD)
-    if(NOT PINYINIME_TSF_OUTPUT_FILE)
-        message(FATAL_ERROR "PINYINIME_TSF_OUTPUT_FILE is required for an x86 subbuild")
-    endif()
-    get_filename_component(PINYINIME_TSF_OUTPUT_DIR
-        "${PINYINIME_TSF_OUTPUT_FILE}" DIRECTORY)
-    add_custom_command(TARGET PinyinIMETSF POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${PINYINIME_TSF_OUTPUT_DIR}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "$<TARGET_FILE:PinyinIMETSF>"
-            "${PINYINIME_TSF_OUTPUT_FILE}"
-        COMMENT "Staging 32-bit PinyinIMETSF32.dll..."
-        VERBATIM
-    )
-else()
+if(NOT PINYINIME_TARGET_ARCH STREQUAL "arm64ec")
     # 复制词库到 DLL 输出目录
     add_custom_command(TARGET PinyinIMETSF POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:PinyinIMETSF>/cn_dicts"
@@ -254,11 +296,11 @@ else()
     )
 endif()
 
-# ==================== IMM32: PinyinIMEIMM32.ime ====================
+# ==================== IMM32: PinyinIMEIMMx86.ime ====================
 # Independent 32-bit traditional IMM32 IME (x86 only). It shares the existing
 # PinyinEngine, IPC client, dictionary service and OpenCC runtime, but does not
-# link the TSF/COM entry points and is never registered as PinyinIMETSF32.dll.
-if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+# link the TSF/COM entry points and is never registered as a TSF DLL.
+if(PINYINIME_TARGET_ARCH STREQUAL "x86")
     set(IMM32_SOURCES
         imm32/imm32_exports.cpp
         imm32/imm32_context.cpp
@@ -293,24 +335,9 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     )
     set_target_properties(PinyinIMEIMM32 PROPERTIES
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-        OUTPUT_NAME "PinyinIMEIMM32"
+        OUTPUT_NAME "PinyinIMEIMMx86"
         SUFFIX ".ime"
     )
-    if(PINYINIME_X86_SUBBUILD)
-        if(NOT PINYINIME_IMM32_OUTPUT_FILE)
-            message(FATAL_ERROR "PINYINIME_IMM32_OUTPUT_FILE is required for an x86 subbuild")
-        endif()
-        get_filename_component(PINYINIME_IMM32_OUTPUT_DIR
-            "${PINYINIME_IMM32_OUTPUT_FILE}" DIRECTORY)
-        add_custom_command(TARGET PinyinIMEIMM32 POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${PINYINIME_IMM32_OUTPUT_DIR}"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:PinyinIMEIMM32>"
-                "${PINYINIME_IMM32_OUTPUT_FILE}"
-            COMMENT "Staging 32-bit PinyinIMEIMM32.ime..."
-            VERBATIM
-        )
-    endif()
 endif()
 
 # ==================== EXE: PinyinIME.exe ====================
@@ -647,123 +674,109 @@ add_custom_target(professional_dict_runtime_resources
     COMMENT "Staging WhybPinyinDict professional dictionary sources..."
     VERBATIM
 )
-if(NOT PINYINIME_X86_SUBBUILD)
+if(NOT PINYINIME_TARGET_ARCH STREQUAL "arm64ec")
     add_dependencies(PinyinIMETSF professional_dict_runtime_resources)
     add_dependencies(PinyinIME professional_dict_runtime_resources)
     add_dependencies(dict_compiler professional_dict_runtime_resources)
 endif()
 
-# The installed package is x64 plus a side-by-side 32-bit TSF DLL. With the
-# Visual Studio generator the x64 build drives a nested Win32 configure/build
-# so the normal package_installer target always contains both DLLs. Advanced
-# generators can supply PINYINIME_X86_TSF_DLL manually.
-if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(PINYINIME_X86_TSF_READY FALSE)
-    set(PINYINIME_X86_TSF_STAGE "${CMAKE_BINARY_DIR}/x86_tsf")
-    set(PINYINIME_X86_BUILD_DIR "${CMAKE_BINARY_DIR}/x86")
+# Per-architecture staging is consumed by tools/merge_payload_stages.py.
+# The x86 configuration additionally owns the x86 installer base and final
+# PinyinIME-Setup-<version>.exe target.
+set(PINYINIME_ARCH_STAGE_BIN "${PINYINIME_ARCH_STAGE}/bin")
 
-    if(PINYINIME_X86_TSF_DLL AND PINYINIME_X86_IMM32_IME)
-        get_filename_component(PINYINIME_X86_TSF_DLL_ABS
-            "${PINYINIME_X86_TSF_DLL}" ABSOLUTE)
-        get_filename_component(PINYINIME_X86_IMM32_IME_ABS
-            "${PINYINIME_X86_IMM32_IME}" ABSOLUTE)
-        if(NOT EXISTS "${PINYINIME_X86_TSF_DLL_ABS}")
-            message(FATAL_ERROR
-                "PINYINIME_X86_TSF_DLL does not exist: ${PINYINIME_X86_TSF_DLL_ABS}")
-        endif()
-        if(NOT EXISTS "${PINYINIME_X86_IMM32_IME_ABS}")
-            message(FATAL_ERROR
-                "PINYINIME_X86_IMM32_IME does not exist: ${PINYINIME_X86_IMM32_IME_ABS}")
-        endif()
-        add_custom_target(PinyinIMETSF32
-            COMMAND ${CMAKE_COMMAND} -E echo
-                "Using prebuilt 32-bit TSF DLL: ${PINYINIME_X86_TSF_DLL_ABS}"
-            COMMAND ${CMAKE_COMMAND} -E echo
-                "Using prebuilt 32-bit IMM32 IME: ${PINYINIME_X86_IMM32_IME_ABS}"
-            DEPENDS "${PINYINIME_X86_TSF_DLL_ABS}" "${PINYINIME_X86_IMM32_IME_ABS}"
-            VERBATIM
-        )
-        set(PINYINIME_PACKAGED_X86_TSF_DLL "${PINYINIME_X86_TSF_DLL_ABS}")
-        set(PINYINIME_PACKAGED_X86_IMM32_IME "${PINYINIME_X86_IMM32_IME_ABS}")
-        set(PINYINIME_X86_TSF_READY TRUE)
-    elseif(MSVC AND CMAKE_GENERATOR MATCHES "^Visual Studio")
-        set(PINYINIME_X86_CONFIGURE_ARGS
-            -S "${CMAKE_SOURCE_DIR}"
-            -B "${PINYINIME_X86_BUILD_DIR}"
-            -G "${CMAKE_GENERATOR}"
-            -A Win32
-            -DPINYINIME_X86_SUBBUILD=ON
-            "-DPINYINIME_TSF_OUTPUT_FILE=${PINYINIME_X86_TSF_STAGE}/$<CONFIG>/PinyinIMETSF32.dll"
-            "-DPINYINIME_IMM32_OUTPUT_FILE=${PINYINIME_X86_TSF_STAGE}/$<CONFIG>/PinyinIMEIMM32.ime"
-            "-DPython3_EXECUTABLE=${Python3_EXECUTABLE}"
-        )
-        if(CMAKE_GENERATOR_TOOLSET)
-            list(APPEND PINYINIME_X86_CONFIGURE_ARGS
-                -T "${CMAKE_GENERATOR_TOOLSET}")
-        endif()
-        if(CMAKE_GENERATOR_INSTANCE)
-            list(APPEND PINYINIME_X86_CONFIGURE_ARGS
-                "-DCMAKE_GENERATOR_INSTANCE=${CMAKE_GENERATOR_INSTANCE}")
-        endif()
-        add_custom_target(PinyinIMETSF32
-            COMMAND ${CMAKE_COMMAND} ${PINYINIME_X86_CONFIGURE_ARGS}
-            COMMAND ${CMAKE_COMMAND} --build "${PINYINIME_X86_BUILD_DIR}"
-                --config $<CONFIG> --target PinyinIMETSF --target PinyinIMEIMM32
-            COMMENT "Building 32-bit PinyinIMETSF32.dll and PinyinIMEIMM32.ime (Win32)..."
-            VERBATIM
-        )
-        set(PINYINIME_PACKAGED_X86_TSF_DLL
-            "${PINYINIME_X86_TSF_STAGE}/$<CONFIG>/PinyinIMETSF32.dll")
-        set(PINYINIME_PACKAGED_X86_IMM32_IME
-            "${PINYINIME_X86_TSF_STAGE}/$<CONFIG>/PinyinIMEIMM32.ime")
-        set(PINYINIME_X86_TSF_READY TRUE)
-    endif()
-endif()
-
-if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND PINYINIME_X86_TSF_READY)
-    # Local convenience target: stage the exact machine-wide payload, then append it
-    # to the installer executable. CI invokes the same script with the tag version.
-    set(PINYINIME_LOCAL_STAGE "${CMAKE_BINARY_DIR}/package/PinyinIME")
-    set(PINYINIME_LOCAL_INSTALLER "${CMAKE_BINARY_DIR}/Release/installer.exe")
-    set(PINYINIME_LOCAL_SETUP "${CMAKE_BINARY_DIR}/package/PinyinIME-Setup-${PINYINIME_DISPLAY_VERSION}.exe")
-    add_custom_target(installer_payload
-        COMMAND ${CMAKE_COMMAND} -E rm -rf "${CMAKE_BINARY_DIR}/package"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${PINYINIME_LOCAL_STAGE}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIME>" "${PINYINIME_LOCAL_STAGE}/PinyinIME.exe"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMETSF>" "${PINYINIME_LOCAL_STAGE}/PinyinIMETSF.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PINYINIME_PACKAGED_X86_TSF_DLL}" "${PINYINIME_LOCAL_STAGE}/PinyinIMETSF32.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PINYINIME_PACKAGED_X86_IMM32_IME}" "${PINYINIME_LOCAL_STAGE}/PinyinIMEIMM32.ime"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMEDictService>" "${PINYINIME_LOCAL_STAGE}/PinyinIMEDictService.exe"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:dict_compiler>" "${PINYINIME_LOCAL_STAGE}/dict_compiler.exe"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:PinyinIMEUninstaller>" "${PINYINIME_LOCAL_STAGE}/uninstaller.exe"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts" "${PINYINIME_LOCAL_STAGE}/cn_dicts"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PINYINIME_CN_DICT_RESOURCE_FILES} "${PINYINIME_LOCAL_STAGE}/cn_dicts"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/rime-ice/en_dicts" "${PINYINIME_LOCAL_STAGE}/en_dicts"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${PINYINIME_PROFESSIONAL_DICT_RUNTIME}" "${PINYINIME_LOCAL_STAGE}/professional_dicts"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${PINYINIME_OPENCC_RUNTIME}" "${PINYINIME_LOCAL_STAGE}/opencc"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/LICENSE" "${PINYINIME_LOCAL_STAGE}/LICENSE"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/assets/TWEMOJI_LICENSE.md" "${PINYINIME_LOCAL_STAGE}/TWEMOJI_LICENSE.md"
-        DEPENDS PinyinIME PinyinIMETSF PinyinIMETSF32 PinyinIMEDictService dict_compiler PinyinIMEUninstaller opencc_runtime_resources professional_dict_runtime_resources
-        COMMENT "Staging PinyinIME installer payload..."
+if(PINYINIME_TARGET_ARCH STREQUAL "x86")
+    add_custom_target(stage_package
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${PINYINIME_ARCH_STAGE}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+            "${PINYINIME_ARCH_STAGE_BIN}/x86"
+            "${PINYINIME_ARCH_STAGE}"
+            "${PINYINIME_ARCH_STAGE}/cn_dicts"
+            "${PINYINIME_ARCH_STAGE}/en_dicts"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIME>" "${PINYINIME_ARCH_STAGE_BIN}/x86/PinyinIME.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIMEDictService>" "${PINYINIME_ARCH_STAGE_BIN}/x86/PinyinIMEDictService.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:dict_compiler>" "${PINYINIME_ARCH_STAGE_BIN}/x86/dict_compiler.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIMEUninstaller>" "${PINYINIME_ARCH_STAGE_BIN}/x86/uninstaller.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIMETSF>" "${PINYINIME_ARCH_STAGE}/PinyinIMETSFx86.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIMEIMM32>" "${PINYINIME_ARCH_STAGE}/PinyinIMEIMMx86.ime"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts" "${PINYINIME_ARCH_STAGE}/cn_dicts"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${PINYINIME_CN_DICT_RESOURCE_FILES} "${PINYINIME_ARCH_STAGE}/cn_dicts"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_SOURCE_DIR}/rime-ice/en_dicts" "${PINYINIME_ARCH_STAGE}/en_dicts"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${PINYINIME_PROFESSIONAL_DICT_RUNTIME}" "${PINYINIME_ARCH_STAGE}/professional_dicts"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${PINYINIME_OPENCC_RUNTIME}" "${PINYINIME_ARCH_STAGE}/opencc"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/LICENSE" "${PINYINIME_ARCH_STAGE}/LICENSE"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/assets/TWEMOJI_LICENSE.md" "${PINYINIME_ARCH_STAGE}/TWEMOJI_LICENSE.md"
+        DEPENDS PinyinIME PinyinIMETSF PinyinIMEIMM32 PinyinIMEDictService
+                dict_compiler PinyinIMEUninstaller
+                cn_dict_runtime_resources opencc_runtime_resources
+                professional_dict_runtime_resources
+        COMMENT "Staging x86 payload components and common runtime resources..."
         VERBATIM
     )
-    add_custom_target(package_installer ALL
-        COMMAND python "${CMAKE_SOURCE_DIR}/tools/package_installer.py"
-            --base "$<TARGET_FILE:PinyinIMEInstaller>"
-            --stage "${PINYINIME_LOCAL_STAGE}"
-            --output "${PINYINIME_LOCAL_INSTALLER}"
-            --version "${PINYINIME_DISPLAY_VERSION}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/package"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PINYINIME_LOCAL_INSTALLER}" "${PINYINIME_LOCAL_SETUP}"
-        DEPENDS PinyinIMEInstaller installer_payload
-        COMMENT "Appending payload to PinyinIME installer..."
-        VERBATIM
-    )
-elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
+
+    add_custom_target(installer_payload DEPENDS stage_package)
+
     add_custom_target(package_installer
-        COMMAND ${CMAKE_COMMAND} -E echo
-            "ERROR: x64 packaging requires the 32-bit TSF DLL and IMM32 IME. Use a Visual Studio generator or pass -DPINYINIME_X86_TSF_DLL=<path> and -DPINYINIME_X86_IMM32_IME=<path>."
-        COMMAND cmd /c exit 1
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/package_installer.py"
+            --base "$<TARGET_FILE:PinyinIMEInstaller>"
+            --stage "${PINYINIME_UNIFIED_STAGE}"
+            --output "${CMAKE_BINARY_DIR}/installer.exe"
+            --version "${PINYINIME_DISPLAY_VERSION}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PINYINIME_SETUP_OUTPUT_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_BINARY_DIR}/installer.exe"
+            "${PINYINIME_SETUP_OUTPUT_DIR}/PinyinIME-Setup-${PINYINIME_DISPLAY_VERSION}.exe"
+        DEPENDS PinyinIMEInstaller
+        COMMENT "Appending unified payload to the x86 PinyinIME installer..."
+        VERBATIM
+    )
+elseif(PINYINIME_TARGET_ARCH STREQUAL "arm64ec")
+    add_custom_target(stage_package
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${PINYINIME_ARCH_STAGE}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PINYINIME_ARCH_STAGE}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIMETSF>"
+            "${PINYINIME_ARCH_STAGE}/PinyinIMETSFarm64x.dll"
+        DEPENDS PinyinIMETSF
+        COMMENT "Staging ARM64X hybrid TSF DLL..."
+        VERBATIM
+    )
+else()
+    add_custom_target(stage_package
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${PINYINIME_ARCH_STAGE}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+            "${PINYINIME_ARCH_STAGE_BIN}/${PINYINIME_TARGET_ARCH}"
+            "${PINYINIME_ARCH_STAGE}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIME>"
+            "${PINYINIME_ARCH_STAGE_BIN}/${PINYINIME_TARGET_ARCH}/PinyinIME.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIMEDictService>"
+            "${PINYINIME_ARCH_STAGE_BIN}/${PINYINIME_TARGET_ARCH}/PinyinIMEDictService.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:dict_compiler>"
+            "${PINYINIME_ARCH_STAGE_BIN}/${PINYINIME_TARGET_ARCH}/dict_compiler.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIMEUninstaller>"
+            "${PINYINIME_ARCH_STAGE_BIN}/${PINYINIME_TARGET_ARCH}/uninstaller.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:PinyinIMETSF>"
+            "${PINYINIME_ARCH_STAGE}/${PINYINIME_TSF_OUTPUT_NAME}.dll"
+        DEPENDS PinyinIME PinyinIMETSF PinyinIMEDictService dict_compiler PinyinIMEUninstaller
+        COMMENT "Staging ${PINYINIME_TARGET_ARCH} payload components..."
         VERBATIM
     )
 endif()
@@ -1759,8 +1772,8 @@ add_dependencies(test_tsf_dll_lifetime PinyinIMETSF)
 add_custom_command(TARGET test_tsf_dll_lifetime POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "$<TARGET_FILE:PinyinIMETSF>"
-        "$<TARGET_FILE_DIR:test_tsf_dll_lifetime>/PinyinIMETSF.dll"
-    COMMENT "Copying PinyinIMETSF.dll for COM lifetime test..."
+        "$<TARGET_FILE_DIR:test_tsf_dll_lifetime>/$<TARGET_FILE_NAME:PinyinIMETSF>"
+    COMMENT "Copying architecture-specific TSF DLL for COM lifetime test..."
 )
 
 set_target_properties(test_tsf_dll_lifetime PROPERTIES
@@ -1769,8 +1782,23 @@ set_target_properties(test_tsf_dll_lifetime PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
-if(CMAKE_SIZEOF_VOID_P EQUAL 4)
-    # Standalone IMM32 test host: loads PinyinIMEIMM32.ime, creates real HIMC
+add_executable(test_windows_architecture
+    test/test_windows_architecture.cpp
+    shared/windows_architecture.h
+)
+target_include_directories(test_windows_architecture PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+target_link_libraries(test_windows_architecture PRIVATE kernel32)
+set_target_properties(test_windows_architecture PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+if(PINYINIME_TARGET_ARCH STREQUAL "x86")
+    # Standalone IMM32 test host: loads PinyinIMEIMMx86.ime, creates real HIMC
     # objects and an EDIT control, drives ImeProcessKey/ImeToAsciiEx, and
     # validates standard Windows composition/candidate/result data.
     add_executable(test_imm32_ime test/test_imm32_ime.cpp)
@@ -1779,8 +1807,8 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     add_custom_command(TARGET test_imm32_ime POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:PinyinIMEIMM32>"
-            "$<TARGET_FILE_DIR:test_imm32_ime>/PinyinIMEIMM32.ime"
-        COMMENT "Copying PinyinIMEIMM32.ime for standalone IMM32 test..."
+            "$<TARGET_FILE_DIR:test_imm32_ime>/PinyinIMEIMMx86.ime"
+        COMMENT "Copying PinyinIMEIMMx86.ime for standalone IMM32 test..."
     )
     set_target_properties(test_imm32_ime PROPERTIES
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
@@ -1918,6 +1946,9 @@ install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler Pinyin
     RUNTIME DESTINATION .
     LIBRARY DESTINATION .
 )
+if(PINYINIME_TARGET_ARCH STREQUAL "x86")
+    install(TARGETS PinyinIMEIMM32 RUNTIME DESTINATION .)
+endif()
 
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts/
     DESTINATION cn_dicts
@@ -1940,11 +1971,10 @@ endif()
 
 # ==================== 输出信息 ====================
 message(STATUS "PinyinIME — 三层分立架构 (DLL + Service + EXE)")
-if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(STATUS "  DLL:  PinyinIMETSF.dll + PinyinIMETSF32.dll (x64 + x86 TSF COM 文本服务, IPC 客户端)")
-message(STATUS "  IME:  PinyinIMEIMM32.ime      (独立 x86 传统 IMM32 输入法)")
-else()
-    message(STATUS "  DLL:  PinyinIMETSF32.dll      (x86 TSF COM 文本服务, IPC 客户端)")
+message(STATUS "  ARCH: ${PINYINIME_TARGET_ARCH}")
+message(STATUS "  TSF DLL: ${PINYINIME_TSF_OUTPUT_NAME}.dll")
+if(PINYINIME_TARGET_ARCH STREQUAL "x86")
+    message(STATUS "  IME:  PinyinIMEIMMx86.ime (独立 x86 传统 IMM32 输入法)")
 endif()
 message(STATUS "  EXE:  PinyinIME.exe           (设置 + TSF注册/注销 + 服务管理)")
 message(STATUS "  SVC:  PinyinIMEDictService.exe (词库编译 + 词库加载 + IPC 服务)")

@@ -451,8 +451,16 @@ bool ShouldRelocateFromInstalledDirectory() {
     if (!installedDir.empty() && _wcsicmp(selfDir.c_str(), installedDir.c_str()) == 0) {
         return true;
     }
-    return FileExists(pinyin_paths::JoinPath(selfDir, L"PinyinIME.exe")) &&
-           FileExists(pinyin_paths::JoinPath(selfDir, L"PinyinIMETSF.dll"));
+    if (!FileExists(pinyin_paths::JoinPath(selfDir, L"PinyinIME.exe"))) return false;
+    for (const wchar_t* name : {pinyin_platform::kTsfDllX86,
+                                pinyin_platform::kTsfDllX64,
+                                pinyin_platform::kTsfDllArm64,
+                                pinyin_platform::kTsfDllArm64X,
+                                L"PinyinIMETSF.dll",
+                                L"PinyinIMETSF32.dll"}) {
+        if (FileExists(pinyin_paths::JoinPath(selfDir, name))) return true;
+    }
+    return false;
 }
 
 bool LaunchRelocatedUninstaller(LPWSTR originalCommandLine) {

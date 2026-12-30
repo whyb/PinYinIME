@@ -1,4 +1,4 @@
-// dll/dll_main.cpp — PinyinIMETSF.dll COM 入口
+// dll/dll_main.cpp — PinyinIMETSF*.dll COM 入口
 // 实现: DllMain, DllRegisterServer, DllUnregisterServer, DllGetClassObject, DllCanUnloadNow
 #include <windows.h>
 #include <new>

@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "../shared/runtime_paths.h"
+#include "../shared/windows_architecture.h"
 #include "../shared/pinyin_settings.h"
 #include "../shared/install_state.h"
 #include "../shared/unique_handle.h"
@@ -448,10 +449,18 @@ inline void MigrateLegacyData(const std::wstring& oldInstallDirectory,
     DeleteFileW(pinyin_paths::JoinPath(oldDir, L"dict_hotwords.bin").c_str());
 }
 
+inline REGSAM UninstallRegistryViewFlags() {
+    return pinyin_platform::CurrentPlatform().native_architecture ==
+                   pinyin_platform::Architecture::X86
+        ? 0
+        : KEY_WOW64_64KEY;
+}
+
 inline std::wstring ReadRegistryString(HKEY root, const wchar_t* subkey,
                                        const wchar_t* name) {
     HKEY key = nullptr;
-    if (RegOpenKeyExW(root, subkey, 0, KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+    if (RegOpenKeyExW(root, subkey, 0,
+                      KEY_READ | UninstallRegistryViewFlags(), &key) != ERROR_SUCCESS)
         return {};
     DWORD type = 0, bytes = 0;
     if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
@@ -512,7 +521,7 @@ inline bool WriteUninstallEntry(const std::wstring& installDirectory,
     HKEY key = nullptr;
     DWORD disposition = 0;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, UninstallKeyPath(), 0, nullptr,
-            REG_OPTION_NON_VOLATILE, KEY_WRITE | KEY_WOW64_64KEY,
+            REG_OPTION_NON_VOLATILE, KEY_WRITE | UninstallRegistryViewFlags(),
             nullptr, &key, &disposition) != ERROR_SUCCESS) return false;
 
     const std::wstring installDir = NormalizeDir(installDirectory);
@@ -542,8 +551,16 @@ inline bool WriteUninstallEntry(const std::wstring& installDirectory,
 }
 
 inline void DeleteUninstallEntry() {
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, UninstallKeyPath());
-    RegDeleteKeyExW(HKEY_LOCAL_MACHINE, UninstallKeyPath(), KEY_WOW64_64KEY, 0);
+    const REGSAM viewFlags = UninstallRegistryViewFlags();
+    HKEY parent = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+            0, KEY_ALL_ACCESS | viewFlags, &parent) != ERROR_SUCCESS) {
+        return;
+    }
+    RegDeleteTreeW(parent, L"PinyinIME");
+    RegDeleteKeyW(parent, L"PinyinIME");
+    RegCloseKey(parent);
 }
 
 struct ProcessRunResult {
@@ -1980,10 +1997,8 @@ inline bool ScheduleDeleteOnReboot(const std::wstring& path) {
 
 inline bool IsCoreRuntimeFile(const std::wstring& relativePath) {
     const std::wstring name = FileName(relativePath);
-    return _wcsicmp(name.c_str(), L"PinyinIME.exe") == 0 ||
-           _wcsicmp(name.c_str(), L"PinyinIMETSF.dll") == 0 ||
-           _wcsicmp(name.c_str(), L"PinyinIMETSF32.dll") == 0 ||
-           _wcsicmp(name.c_str(), L"PinyinIMEIMM32.ime") == 0 ||
+    return pinyin_platform::IsKnownTsfOrImeName(name) ||
+           _wcsicmp(name.c_str(), L"PinyinIME.exe") == 0 ||
            _wcsicmp(name.c_str(), L"PinyinIMEDictService.exe") == 0 ||
            _wcsicmp(name.c_str(), L"dict_compiler.exe") == 0 ||
            _wcsicmp(name.c_str(), L"uninstaller.exe") == 0;

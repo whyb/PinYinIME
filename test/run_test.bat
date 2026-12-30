@@ -2,7 +2,9 @@
 chcp 65001 >nul 2>&1
 setlocal
 
-set TEST_DIR=%~dp0..\build\Release\test\Release
+set BUILD_DIR=%~dp0..\build\arch\x64
+if not exist "%BUILD_DIR%\CMakeCache.txt" set BUILD_DIR=%~dp0..\build
+set TEST_DIR=%BUILD_DIR%\Release\test\Release
 set SERVICE=%TEST_DIR%\test_service.exe
 set CLIENT=%TEST_DIR%\test_client.exe
 
@@ -16,8 +18,23 @@ taskkill /F /IM test_service.exe >nul 2>&1
 timeout /T 1 /NOBREAK >nul
 
 :: Step 1: Build
+echo [1/5] Building test prerequisites...
+cmake --build "%BUILD_DIR%" --config Release --target PinyinIME --target dict_compiler
+if %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] Prerequisite build failed!
+    exit /b 1
+)
+if not exist "%BUILD_DIR%\Release\dict.bin" (
+    echo Building test dictionary...
+    "%BUILD_DIR%\Release\dict_compiler.exe" "%BUILD_DIR%\Release\cn_dicts" "%BUILD_DIR%\Release\dict.bin" --max-chars 16 --phrase-min-freq 500 --hotwords 150000
+    if %ERRORLEVEL% NEQ 0 (
+        echo [ERROR] Test dictionary compilation failed!
+        exit /b 1
+    )
+)
+
 echo [1/5] Building test targets...
-cmake --build %~dp0..\build --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_theme --target test_compose --target test_mixed_perf --target test_mixed_index --target test_mixed_ipc --target test_mixed_pinyin --target test_candidate_policy --target test_composition_dict --target test_dictionary_compile_policy
+cmake --build "%BUILD_DIR%" --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_theme --target test_compose --target test_mixed_perf --target test_mixed_index --target test_mixed_ipc --target test_mixed_pinyin --target test_candidate_policy --target test_composition_dict --target test_dictionary_compile_policy
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Build failed!
     exit /b 1

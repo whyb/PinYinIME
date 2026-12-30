@@ -1,5 +1,5 @@
 // exe/main.cpp — PinyinIME.exe 隐藏设置/反馈助手
-// 系统 Input Indicator 由 PinyinIMETSF.dll 的 GUID_LBI_INPUTMODE
+// 系统 Input Indicator 由架构对应的 PinyinIMETSF*.dll 的 GUID_LBI_INPUTMODE
 // 语言栏按钮提供；本进程只负责设置窗口和浏览器反馈，不创建重复托盘图标。
 #ifndef NOMINMAX
 #define NOMINMAX

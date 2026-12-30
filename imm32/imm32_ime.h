@@ -1,5 +1,5 @@
 #pragma once
-// imm32/imm32_ime.h - shared process resources for PinyinIMEIMM32.ime.
+// imm32/imm32_ime.h - shared process resources for PinyinIMEIMMx86.ime.
 
 #ifndef NOMINMAX
 #define NOMINMAX

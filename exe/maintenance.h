@@ -300,38 +300,28 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
 inline bool RegisterInstallationFilesOnly(const std::wstring& installDirectory,
                                           std::wstring* detail = nullptr) {
     const std::wstring installDir = NormalizeDirectory(installDirectory);
-    const std::wstring dll = pinyin_paths::JoinPath(installDir, L"PinyinIMETSF.dll");
-    const std::wstring dll32 = pinyin_paths::JoinPath(installDir, L"PinyinIMETSF32.dll");
-    const std::wstring ime32 = pinyin_paths::JoinPath(installDir, L"PinyinIMEIMM32.ime");
-    if (!FileExists(dll)) {
-        if (detail) *detail = L"找不到 PinyinIMETSF.dll";
-        return false;
-    }
-    if (!FileExists(dll32)) {
-        if (detail) *detail = L"找不到 PinyinIMETSF32.dll";
-        return false;
-    }
-    if (!FileExists(ime32)) {
-        if (detail) *detail = L"找不到 PinyinIMEIMM32.ime";
-        return false;
+    const auto components =
+        pinyin_platform::RequiredInputComponentNames(pinyin_platform::CurrentPlatform());
+    for (const std::wstring& name : components) {
+        if (!FileExists(pinyin_paths::JoinPath(installDir, name))) {
+            if (detail) *detail = L"找不到 " + name;
+            return false;
+        }
     }
     if (!EnsureRuntimeDefaults(detail)) return false;
 
     const TsfRegistrationResult registration = RegisterTsfInstallation(installDir);
-    if (FAILED(registration.x64) || FAILED(registration.x86) ||
-        FAILED(registration.legacy)) {
-        AppendLog(L"RegisterTsfInstallation failed: x64=" +
-                  std::to_wstring((unsigned long)registration.x64) +
-                  L", x86=" + std::to_wstring((unsigned long)registration.x86) +
-                  L", legacy=" + std::to_wstring((unsigned long)registration.legacy));
-        if (detail) *detail = L"COM / TSF 双位宽或 IMM32 兼容入口注册失败";
+    if (TsfRegistrationFailed(registration)) {
+        AppendLog(L"RegisterTsfInstallation failed: " +
+                  TsfRegistrationSummary(registration));
+        if (detail) *detail = L"COM / TSF 架构视图或 IMM32 兼容入口注册失败";
         return false;
     }
     if (!ServiceManager::installAutoStart(installDir)) {
         if (detail) *detail = L"创建开机启动任务失败";
         return false;
     }
-    if (detail) *detail = L"输入法 COM / TSF 双位宽注册和开机任务已更新";
+    if (detail) *detail = L"输入法 COM / TSF 架构视图注册和开机任务已更新";
     AppendLog(L"Registration files completed");
     return true;
 }
@@ -358,13 +348,10 @@ inline bool UnregisterInstallation(const std::wstring& installDirectory, std::ws
 
     const TsfRegistrationResult registration = UnregisterTsfInstallation(
         NormalizeDirectory(installDirectory));
-    if (FAILED(registration.x64) || FAILED(registration.x86) ||
-        FAILED(registration.legacy)) {
+    if (TsfRegistrationFailed(registration)) {
         ok = false;
-        AppendLog(L"UnregisterTsfInstallation failed: x64=" +
-                  std::to_wstring((unsigned long)registration.x64) +
-                  L", x86=" + std::to_wstring((unsigned long)registration.x86) +
-                  L", legacy=" + std::to_wstring((unsigned long)registration.legacy));
+        AppendLog(L"UnregisterTsfInstallation failed: " +
+                  TsfRegistrationSummary(registration));
     }
     if (detail) *detail = ok ? L"输入法注销完成" : L"输入法注销完成，但部分组件返回错误";
     AppendLog(ok ? L"Unregistration completed" : L"Unregistration completed with warnings");

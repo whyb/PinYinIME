@@ -1,7 +1,7 @@
 // shared/ipc_protocol.h — IPC protocol between DLL (TSF text service) and Service (dict server)
 //
 // ARCHITECTURE:
-//   PinyinIMETSF.dll (injected into every app process)
+//   PinyinIMETSF*.dll (loaded by TSF into matching-architecture app processes)
 //       │
 //       │  Named Shared Memory + Named Events
 //       │  Synchronous blocking query with 50ms timeout

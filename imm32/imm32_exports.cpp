@@ -2,7 +2,7 @@
 //
 // All signatures are deliberately taken from the current Windows SDK
 // immdev.h declarations. This module is a standalone x86 IME; it does not
-// export COM/TSF entry points and is not PinyinIMETSF32.dll.
+// export COM/TSF entry points and is not a PinyinIMETSF TSF DLL.
 
 #ifndef NOMINMAX
 #define NOMINMAX

@@ -1,9 +1,8 @@
-// shared/tsf_registration.h — self-contained COM/TSF registration for one process bitness.
+// shared/tsf_registration.h — self-contained COM/TSF registration for one process view.
 //
-// A 32-bit TSF DLL must be registered from a 32-bit process so HKCR\CLSID and
-// the CTF profile/category store are written to the WOW6432Node view. The same
-// helper is compiled into both DLLs and into the x64 maintenance/uninstaller
-// code, which invokes the x86 DLL through SysWOW64\regsvr32.exe.
+// TSF COM/Profile/Category registration is process-view aware. On 64-bit
+// Windows the x86 DLL is still registered through SysWOW64\regsvr32.exe so
+// the 32-bit CTF implementation writes the WOW6432Node view.
 #pragma once
 
 #ifndef NOMINMAX
@@ -21,14 +20,24 @@
 #include <vector>
 
 #include "tsf_guids.h"
+#include "windows_architecture.h"
 
 namespace pinyin_tsf {
 
 inline constexpr wchar_t kTextServiceDescription[] = L"极简拼音输入法 TSF 文本服务";
 inline constexpr wchar_t kProfileDescription[] = L"极简拼音输入法";
 inline constexpr LANGID kLanguageId = 0x0804;
-inline constexpr wchar_t kDllName64[] = L"PinyinIMETSF.dll";
-inline constexpr wchar_t kDllName32[] = L"PinyinIMETSF32.dll";
+
+// Select an explicit registry view instead of relying on literal WOW6432Node
+// paths. On 32-bit Windows there is only one native view.
+inline REGSAM RegistryViewFlags(bool wow64) {
+    const auto& platform = pinyin_platform::CurrentPlatform();
+    if (platform.native_architecture == pinyin_platform::Architecture::X86) {
+        return 0;
+    }
+    if (!wow64) return KEY_WOW64_64KEY;
+    return platform.is_process_64_bit ? KEY_WOW64_32KEY : 0;
+}
 
 struct ComInitScope {
     ComInitScope() {
@@ -133,13 +142,48 @@ inline HRESULT UnregisterComServerClassInCurrentView() {
     return DeleteComServerClassPath(L"CLSID\\" + clsid);
 }
 
-// Used by the x64 maintenance/uninstaller to clean both physical views even
+// Remove the CTF TIP profile/category subtree for this CLSID in an explicit
+// registry view. This is a fallback for x86 installer/maintenance processes
+// that cannot call the native 64-bit CTF COM cleanup APIs directly.
+inline HRESULT UnregisterTsfProfileAndCategoriesInRegistryView(bool wow64) {
+    const std::wstring clsid = GuidToString(CLSID_PinyinIME);
+    if (clsid.empty()) return E_UNEXPECTED;
+    const REGSAM viewFlags = RegistryViewFlags(wow64);
+    HKEY tipRoot = nullptr;
+    LONG error = RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\CTF\\TIP", 0,
+        KEY_ALL_ACCESS | viewFlags, &tipRoot);
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return S_OK;
+    if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
+
+    error = RegDeleteTreeW(tipRoot, clsid.c_str());
+    if (error == ERROR_SUCCESS || IsMissingRegistryError(error)) {
+        error = RegDeleteKeyW(tipRoot, clsid.c_str());
+    }
+    RegCloseKey(tipRoot);
+    if (error == ERROR_SUCCESS || IsMissingRegistryError(error)) return S_OK;
+    return HRESULT_FROM_WIN32(error);
+}
+
+// Used by the native maintenance/uninstaller to clean an explicit view even
 // when one of the DLLs is already missing.
 inline HRESULT UnregisterComServerClassInView(bool wow64) {
     const std::wstring clsid = GuidToString(CLSID_PinyinIME);
     if (clsid.empty()) return E_UNEXPECTED;
-    const std::wstring path = (wow64 ? L"WOW6432Node\\CLSID\\" : L"CLSID\\") + clsid;
-    return DeleteComServerClassPath(path);
+    const REGSAM viewFlags = RegistryViewFlags(wow64);
+    HKEY clsidRoot = nullptr;
+    LONG error = RegOpenKeyExW(
+        HKEY_CLASSES_ROOT, L"CLSID", 0, KEY_ALL_ACCESS | viewFlags, &clsidRoot);
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return S_OK;
+    if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
+
+    error = RegDeleteTreeW(clsidRoot, clsid.c_str());
+    if (error == ERROR_SUCCESS || IsMissingRegistryError(error)) {
+        error = RegDeleteKeyW(clsidRoot, clsid.c_str());
+    }
+    RegCloseKey(clsidRoot);
+    if (error == ERROR_SUCCESS || IsMissingRegistryError(error)) return S_OK;
+    return HRESULT_FROM_WIN32(error);
 }
 
 inline HRESULT RegisterTsfProfileAndCategories(const wchar_t* dllPath) {
@@ -396,12 +440,14 @@ inline HRESULT InvokeSysWow64Regsvr32(const std::wstring& dllPath,
 
 inline HRESULT QueryRegistryDefaultString(HKEY root,
                                           const std::wstring& subKey,
-                                          std::wstring* value) {
+                                          std::wstring* value,
+                                          REGSAM viewFlags = 0) {
     if (value == nullptr) return E_POINTER;
     value->clear();
 
     HKEY key = nullptr;
-    LONG error = RegOpenKeyExW(root, subKey.c_str(), 0, KEY_READ, &key);
+    LONG error = RegOpenKeyExW(
+        root, subKey.c_str(), 0, KEY_READ | viewFlags, &key);
     if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
 
     DWORD type = 0;
@@ -425,9 +471,11 @@ inline HRESULT QueryRegistryDefaultString(HKEY root,
 }
 
 inline HRESULT QueryRegistryEnableValue(HKEY root,
-                                        const std::wstring& subKey) {
+                                        const std::wstring& subKey,
+                                        REGSAM viewFlags = 0) {
     HKEY key = nullptr;
-    LONG error = RegOpenKeyExW(root, subKey.c_str(), 0, KEY_READ, &key);
+    LONG error = RegOpenKeyExW(
+        root, subKey.c_str(), 0, KEY_READ | viewFlags, &key);
     if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
 
     DWORD value = 0;
@@ -441,30 +489,28 @@ inline HRESULT QueryRegistryEnableValue(HKEY root,
     return (type == REG_DWORD && value != 0) ? S_OK : E_FAIL;
 }
 
-// Verification always runs in the x64 maintenance/uninstaller process, so the
-// physical WOW6432Node paths are used instead of relying on registry redirector
-// behavior in a 32-bit child process.
+// Verification uses explicit registry view flags so it works from native
+// x64, ARM64, and x86 maintenance processes alike.
 inline HRESULT VerifyTsfRegistrationInView(const std::wstring& dllPath,
                                            bool wow64) {
     const std::wstring clsid = GuidToString(CLSID_PinyinIME);
     const std::wstring profileGuid = GuidToString(GUID_PinyinProfile);
     if (clsid.empty() || profileGuid.empty()) return E_UNEXPECTED;
+    const REGSAM viewFlags = RegistryViewFlags(wow64);
 
-    const std::wstring classRoot = wow64
-        ? L"WOW6432Node\\CLSID\\" + clsid
-        : L"CLSID\\" + clsid;
+    const std::wstring classRoot = L"CLSID\\" + clsid;
     std::wstring registeredPath;
     HRESULT result = QueryRegistryDefaultString(
-        HKEY_CLASSES_ROOT, classRoot + L"\\InprocServer32", &registeredPath);
+        HKEY_CLASSES_ROOT, classRoot + L"\\InprocServer32",
+        &registeredPath, viewFlags);
     if (FAILED(result)) return result;
     if (_wcsicmp(registeredPath.c_str(), dllPath.c_str()) != 0) return E_FAIL;
 
-    const std::wstring tipRoot = wow64
-        ? L"SOFTWARE\\WOW6432Node\\Microsoft\\CTF\\TIP\\" + clsid
-        : L"SOFTWARE\\Microsoft\\CTF\\TIP\\" + clsid;
+    const std::wstring tipRoot = L"SOFTWARE\\Microsoft\\CTF\\TIP\\" + clsid;
     result = QueryRegistryEnableValue(
         HKEY_LOCAL_MACHINE,
-        tipRoot + L"\\LanguageProfile\\0x00000804\\" + profileGuid);
+        tipRoot + L"\\LanguageProfile\\0x00000804\\" + profileGuid,
+        viewFlags);
     if (FAILED(result)) return result;
 
     for (const GUID* category : TsfCategoryIds()) {
@@ -474,7 +520,7 @@ inline HRESULT VerifyTsfRegistrationInView(const std::wstring& dllPath,
         const LONG error = RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
             (tipRoot + L"\\Category\\Category\\" + categoryGuid + L"\\" + clsid).c_str(),
-            0, KEY_READ, &categoryKey);
+            0, KEY_READ | viewFlags, &categoryKey);
         if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
         RegCloseKey(categoryKey);
     }
@@ -482,17 +528,19 @@ inline HRESULT VerifyTsfRegistrationInView(const std::wstring& dllPath,
 }
 
 // ---------------------------------------------------------------------------
-// Standalone 32-bit IMM32 IME registration (PinyinIMEIMM32.ime)
+// Standalone 32-bit IMM32 IME registration (PinyinIMEIMMx86.ime)
 // ---------------------------------------------------------------------------
 //
 // This is deliberately separate from TSF COM/Profile/Category registration.
-// The x86 .ime is copied to SysWOW64 and registered as a traditional keyboard
-// layout under HKLM\SYSTEM\CurrentControlSet\Control\Keyboard Layouts. The
-// existing default input method and unrelated KLIDs are never modified.
+// The x86 .ime is copied to System32 on x86 Windows or SysWOW64 on 64-bit
+// Windows and registered as a traditional keyboard layout under
+// HKLM\SYSTEM\CurrentControlSet\Control\Keyboard Layouts. The existing
+// default input method and unrelated KLIDs are never modified.
 
 inline constexpr wchar_t kLegacyImeDescription[] =
     L"极简拼音输入法（IMM32 32位）";
-inline constexpr wchar_t kLegacyImeFileName[] = L"PinyinIMEIMM32.ime";
+inline constexpr const wchar_t* kLegacyImeFileName =
+    pinyin_platform::kImeX86;
 inline constexpr wchar_t kLegacyImeMarkerValue[] = L"PinyinIMEIMM32";
 inline constexpr wchar_t kLegacyImeInstalledFileValue[] =
     L"PinyinIMEIMM32InstalledFile";
@@ -908,33 +956,46 @@ inline bool SetLegacyImeAsUserDefault(const std::wstring& klid) {
     return promoted && SUCCEEDED(overrideResult);
 }
 
-inline std::wstring SystemWow64Directory() {
-    wchar_t buffer[MAX_PATH] = {};
-    const UINT length = GetSystemWow64DirectoryW(
-        buffer, static_cast<UINT>(std::size(buffer)));
-    if (length > 0 && length < std::size(buffer)) {
-        return std::wstring(buffer, length);
+inline std::wstring LegacyImeSystemDirectory() {
+    const auto& platform = pinyin_platform::CurrentPlatform();
+    if (platform.native_architecture == pinyin_platform::Architecture::X86) {
+        wchar_t system[MAX_PATH] = {};
+        const UINT length = GetSystemDirectoryW(
+            system, static_cast<UINT>(std::size(system)));
+        if (length > 0 && length < std::size(system)) {
+            return std::wstring(system, length);
+        }
+    } else {
+        wchar_t buffer[MAX_PATH] = {};
+        const UINT length = GetSystemWow64DirectoryW(
+            buffer, static_cast<UINT>(std::size(buffer)));
+        if (length > 0 && length < std::size(buffer)) {
+            return std::wstring(buffer, length);
+        }
     }
     wchar_t windows[MAX_PATH] = {};
     const UINT windowsLength = GetWindowsDirectoryW(
         windows, static_cast<UINT>(std::size(windows)));
     if (windowsLength > 0 && windowsLength < std::size(windows)) {
-        return std::wstring(windows, windowsLength) + L"\\SysWOW64";
+        return std::wstring(windows, windowsLength) +
+               (platform.native_architecture == pinyin_platform::Architecture::X86
+                    ? L"\\System32" : L"\\SysWOW64");
     }
-    return L"C:\\Windows\\SysWOW64";
+    return platform.native_architecture == pinyin_platform::Architecture::X86
+        ? L"C:\\Windows\\System32" : L"C:\\Windows\\SysWOW64";
 }
 
 inline std::wstring LegacyImeInstalledPath() {
-    return SystemWow64Directory() + L"\\" + kLegacyImeFileName;
+    return LegacyImeSystemDirectory() + L"\\" + kLegacyImeFileName;
 }
 
 inline bool IsLegacyImeFileValue(const std::wstring& imeFile) {
     const std::wstring base = BaseNameOf(imeFile);
     if (_wcsicmp(base.c_str(), kLegacyImeFileName) == 0) return true;
-    // Clean up the previous prototype that aliased the TSF DLL or used the
-    // abandoned PinyinIME32.ime name.
-    return _wcsicmp(base.c_str(), L"PinyinIME32.ime") == 0 ||
-           _wcsicmp(base.c_str(), kDllName32) == 0;
+    // Recognize old names so upgrades can replace the legacy registration.
+    return _wcsicmp(base.c_str(), pinyin_platform::kOlderIme32) == 0 ||
+           _wcsicmp(base.c_str(), pinyin_platform::kLegacyIme32) == 0 ||
+           _wcsicmp(base.c_str(), pinyin_platform::kLegacyTsfDll32) == 0;
 }
 
 inline bool IsOurLegacyImeKey(const std::wstring& klid) {
@@ -1223,7 +1284,9 @@ inline HRESULT VerifyLegacyIme32(const std::wstring& imePathOrDirectory) {
                                   L"Ime File", &imeFile)) {
         return E_FAIL;
     }
-    if (!IsLegacyImeFileValue(imeFile)) return E_FAIL;
+    if (_wcsicmp(BaseNameOf(imeFile).c_str(), kLegacyImeFileName) != 0) {
+        return E_FAIL;
+    }
     DWORD marker = 0;
     if (!QueryRegistryDwordValue(HKEY_LOCAL_MACHINE, keyPath,
                                  kLegacyImeMarkerValue, &marker) ||
@@ -1249,31 +1312,29 @@ inline HRESULT UnregisterLegacyIme32(const std::wstring& /*imePathOrDirectory*/)
     }
     for (const auto& klid : ids) RemoveLegacyImeRegistration(klid);
 
-    const std::wstring installedPath = LegacyImeInstalledPath();
-    if (!DeleteFileW(installedPath.c_str())) {
+    const std::wstring systemDirectory = LegacyImeSystemDirectory();
+    const wchar_t* installedNames[] = {
+        kLegacyImeFileName,
+        pinyin_platform::kLegacyIme32,
+        pinyin_platform::kOlderIme32,
+    };
+    for (const wchar_t* name : installedNames) {
+        const std::wstring installedPath = systemDirectory + L"\\" + name;
+        if (DeleteFileW(installedPath.c_str())) continue;
         const DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND) {
-            // Rename first so a delayed delete can never race with a newly
-            // installed file under the original name.
-            wchar_t oldPath[MAX_PATH] = {};
-            swprintf_s(oldPath, L"%s.old.%lu", installedPath.c_str(),
-                       static_cast<unsigned long>(GetCurrentProcessId()));
-            if (MoveFileExW(installedPath.c_str(), oldPath,
-                            MOVEFILE_REPLACE_EXISTING)) {
-                MoveFileExW(oldPath, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-            } else {
-                MoveFileExW(installedPath.c_str(), nullptr,
-                            MOVEFILE_DELAY_UNTIL_REBOOT);
-            }
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            continue;
         }
-    }
-    // Remove the abandoned prototype file name if present. Never delete
-    // PinyinIMETSF32.dll; that DLL owns the separate TSF registration.
-    const std::wstring oldImePath = SystemWow64Directory() + L"\\PinyinIME32.ime";
-    if (!DeleteFileW(oldImePath.c_str())) {
-        const DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND) {
-            MoveFileExW(oldImePath.c_str(), nullptr,
+        // Rename first so a delayed delete can never race with a newly
+        // installed file under the same name.
+        wchar_t oldPath[MAX_PATH] = {};
+        swprintf_s(oldPath, L"%s.old.%lu", installedPath.c_str(),
+                   static_cast<unsigned long>(GetCurrentProcessId()));
+        if (MoveFileExW(installedPath.c_str(), oldPath,
+                        MOVEFILE_REPLACE_EXISTING)) {
+            MoveFileExW(oldPath, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        } else {
+            MoveFileExW(installedPath.c_str(), nullptr,
                         MOVEFILE_DELAY_UNTIL_REBOOT);
         }
     }

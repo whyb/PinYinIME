@@ -11,9 +11,28 @@ permissions:
   contents: write
 
 jobs:
-  build-windows-x64:
-    name: Windows x64
+  build-windows:
+    name: Windows ${{ matrix.target }}
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86
+            platform: Win32
+            build_dir: build/arch/x86
+            stage_dir: build/package/stages/x86
+            artifact: pinyinime-x86-payload
+          - target: x64
+            platform: x64
+            build_dir: build/arch/x64
+            stage_dir: build/package/stages/x64
+            artifact: pinyinime-x64-payload
+          - target: arm64
+            platform: ARM64
+            build_dir: build/arch/arm64
+            stage_dir: build/package/stages/arm64
+            artifact: pinyinime-arm64-payload
 
     steps:
       - name: Checkout
@@ -58,7 +77,7 @@ jobs:
             }
           }
 
-      - name: Verify V-mode and smart-candidate dictionaries
+      - name: Verify runtime dictionaries
         shell: pwsh
         run: |
           $files = @(
@@ -86,178 +105,247 @@ jobs:
           "value=$version" >> $env:GITHUB_OUTPUT
           Write-Host "PinyinIME version: $version"
 
-      - name: Configure CMake
-        shell: pwsh
-        run: |
-          cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release `
-            -DPINYINIME_DISPLAY_VERSION="${{ steps.version.outputs.value }}"
-
-      - name: Build production and installer targets
-        shell: pwsh
-        run: |
-          cmake --build build --config Release --target `
-            PinyinIME PinyinIMETSF PinyinIMETSF32 PinyinIMEDictService dict_compiler `
-            PinyinIMEInstaller PinyinIMEUninstaller
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $cnDicts = "build\Release\cn_dicts"
-          foreach ($name in @(
-            "symbols_v.yaml", "symbols_caps_v.yaml", "emoji.txt", "others.txt",
-            "Twemoji.Mozilla.ttf"
-          )) {
-            if (!(Test-Path (Join-Path $cnDicts $name))) {
-              throw "missing build cn_dicts resource: $name"
-            }
-          }
-
-          $proDicts = "build\Release\professional_dicts"
-          $proTsv = @(Get-ChildItem $proDicts -Filter *.tsv -ErrorAction SilentlyContinue)
-          if ($proTsv.Count -ne 49) {
-            throw "missing build professional_dicts resources (found $($proTsv.Count))"
-          }
-          foreach ($name in @("README.md", "LICENSE")) {
-            if (!(Test-Path (Join-Path $proDicts $name))) {
-              throw "missing build professional_dicts resource: $name"
-            }
-          }
-
-          $tsfDlls = @(
-            @{ Path = "build\Release\PinyinIMETSF.dll"; Machine = 0x8664 },
-            @{ Path = "build\x86_tsf\Release\PinyinIMETSF32.dll"; Machine = 0x14C },
-            @{ Path = "build\x86_tsf\Release\PinyinIMEIMM32.ime"; Machine = 0x14C }
-          )
-          foreach ($item in $tsfDlls) {
-            if (!(Test-Path $item.Path)) { throw "missing TSF DLL: $($item.Path)" }
-            $bytes = [IO.File]::ReadAllBytes((Resolve-Path $item.Path))
-            if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
-              throw "invalid PE image: $($item.Path)"
-            }
-            $peOffset = [int][BitConverter]::ToUInt32($bytes, 0x3C)
-            if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or
-                $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
-              throw "invalid PE header: $($item.Path)"
-            }
-            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
-            if ($machine -ne $item.Machine) {
-              throw "$($item.Path) has PE machine 0x$($machine.ToString('x4')), expected 0x$($item.Machine.ToString('x4'))"
-            }
-          }
-
-      - name: Build test dictionary
-        shell: pwsh
-        run: |
-          & build\Release\dict_compiler.exe build\Release\cn_dicts build\Release\dict.bin --max-chars 16 --phrase-min-freq 500 --hotwords 150000
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build and run core tests
-        shell: pwsh
-        run: |
-          cmake --build build --config Release --target `
-            test_double_pinyin test_double_pinyin_dict test_pinyin_settings `
-            test_compose test_partial test_user_dict test_opencc_conversion `
-            test_candidate_policy test_composition_dict test_dictionary_compile_policy `
-            test_symbols_v test_professional_dictionaries test_service
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $tests = @(
-            'build\Release\test\Release\test_double_pinyin.exe',
-            'build\Release\test\Release\test_double_pinyin_dict.exe',
-            'build\Release\test\Release\test_pinyin_settings.exe',
-            'build\Release\test\Release\test_opencc_conversion.exe',
-            'build\Release\test\Release\test_compose.exe',
-            'build\Release\test\Release\test_user_dict.exe',
-            'build\Release\test\Release\test_candidate_policy.exe',
-            'build\Release\test\Release\test_composition_dict.exe',
-            'build\Release\test\Release\test_dictionary_compile_policy.exe',
-            'build\Release\test\Release\test_symbols_v.exe',
-            'build\Release\test\Release\test_professional_dictionaries.exe'
-          )
-          foreach ($test in $tests) {
-            & $test
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-          & build\Release\test\Release\test_partial.exe xianz build\Release\dict.bin
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build and run x86 TSF/IMM32 tests
-        shell: pwsh
-        run: |
-          cmake --build build\x86 --config Release --target test_tsf_dll_lifetime test_imm32_ime
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dll32 = (Resolve-Path "build\x86\Release\PinyinIMETSF32.dll").Path
-          & build\x86\Release\test\Release\test_tsf_dll_lifetime.exe $dll32
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $serviceDir = (Resolve-Path "build\Release\test\Release").Path
-          $dict = (Resolve-Path "build\Release\dict.bin").Path
-          & build\x86\Release\test\Release\test_imm32_ime.exe `
-            --service-dir $serviceDir --dict $dict
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build self-contained installer
+      - name: Configure and build ${{ matrix.target }}
         shell: pwsh
         run: |
           $version = '${{ steps.version.outputs.value }}'
-          cmake --build build --config Release --target package_installer
+          $target = '${{ matrix.target }}'
+          $buildDir = '${{ matrix.build_dir }}'
+          $platform = '${{ matrix.platform }}'
+          $stageDir = (Join-Path $PWD '${{ matrix.stage_dir }}').Replace('\','/')
+          $cmakeArgs = @(
+            "-S", ".", "-B", $buildDir,
+            "-G", "Visual Studio 17 2022", "-A", $platform,
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DPINYINIME_DISPLAY_VERSION=$version",
+            "-DPINYINIME_ARCH_STAGE=$stageDir"
+          )
+          if ($target -eq "arm64") {
+            $reproDir = (Join-Path $PWD 'build/arch/arm64x_repro').Replace('\','/')
+            $cmakeArgs += "-DPINYINIME_ARM64X_REPRO_DIR=$reproDir"
+          }
+          cmake @cmakeArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $opencc = "build\package\PinyinIME\opencc"
-          foreach ($name in @(
-            "s2t.json", "s2tw.json", "s2hk.json", "s2twp.json",
-            "CJK_Compatibility_Ideographs.ocd2", "STCharacters.ocd2",
-            "STPhrases.ocd2", "STPhrases_GeneratedFromRegionalPhrases.ocd2",
-            "TWVariants.ocd2", "TWVariantsPhrases.ocd2", "TWPhrases.ocd2",
-            "HKVariants.ocd2", "HKVariantsPhrases.ocd2"
-          )) {
-            if (!(Test-Path (Join-Path $opencc $name))) {
-              throw "missing OpenCC runtime resource: $name"
+          if ($target -eq "x86") {
+            cmake --build $buildDir --config Release --target stage_package PinyinIMEInstaller
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($target -eq "x64") {
+            cmake --build $buildDir --config Release --target stage_package
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            cmake --build $buildDir --config Release --target stage_package
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $arm64ecBuild = 'build/arch/arm64ec'
+            $arm64xStage = (Join-Path $PWD 'build/package/stages/arm64x').Replace('\','/')
+            cmake -S . -B $arm64ecBuild `
+              -G "Visual Studio 17 2022" -A ARM64EC `
+              -DCMAKE_BUILD_TYPE=Release `
+              "-DPINYINIME_DISPLAY_VERSION=$version" `
+              "-DPINYINIME_ARM64X_REPRO_DIR=$reproDir" `
+              "-DPINYINIME_ARM64X_ROLE=ARM64EC" `
+              "-DPINYINIME_ARCH_STAGE=$arm64xStage"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake --build $arm64ecBuild --config Release --target stage_package
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build test dictionary
+        if: matrix.target != 'arm64'
+        shell: pwsh
+        run: |
+          $buildDir = '${{ matrix.build_dir }}'
+          & "$buildDir\Release\dict_compiler.exe" "$buildDir\Release\cn_dicts" `
+            "$buildDir\Release\dict.bin" --max-chars 16 --phrase-min-freq 500 --hotwords 150000
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build test targets
+        if: matrix.target != 'arm64'
+        shell: pwsh
+        run: |
+          $target = '${{ matrix.target }}'
+          $buildDir = '${{ matrix.build_dir }}'
+          if ($target -eq "x86") {
+            cmake --build $buildDir --config Release --target `
+              test_tsf_dll_lifetime test_imm32_ime test_service
+          } else {
+            cmake --build $buildDir --config Release --target `
+              test_double_pinyin test_double_pinyin_dict test_pinyin_settings `
+              test_compose test_partial test_user_dict test_opencc_conversion `
+              test_candidate_policy test_composition_dict test_dictionary_compile_policy `
+              test_symbols_v test_professional_dictionaries test_service `
+              test_windows_architecture test_tsf_dll_lifetime
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run tests
+        if: matrix.target != 'arm64'
+        shell: pwsh
+        run: |
+          $target = '${{ matrix.target }}'
+          $buildDir = '${{ matrix.build_dir }}'
+          $dict = (Resolve-Path "$buildDir\Release\dict.bin").Path
+          if ($target -eq "x86") {
+            $dll = (Resolve-Path "$buildDir\Release\PinyinIMETSFx86.dll").Path
+            & "$buildDir\Release\test\Release\test_tsf_dll_lifetime.exe" $dll
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $serviceDir = (Resolve-Path "$buildDir\Release\test\Release").Path
+            & "$buildDir\Release\test\Release\test_imm32_ime.exe" `
+              --service-dir $serviceDir --dict $dict
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $tests = @(
+              "$buildDir\Release\test\Release\test_double_pinyin.exe",
+              "$buildDir\Release\test\Release\test_double_pinyin_dict.exe",
+              "$buildDir\Release\test\Release\test_pinyin_settings.exe",
+              "$buildDir\Release\test\Release\test_opencc_conversion.exe",
+              "$buildDir\Release\test\Release\test_compose.exe",
+              "$buildDir\Release\test\Release\test_user_dict.exe",
+              "$buildDir\Release\test\Release\test_candidate_policy.exe",
+              "$buildDir\Release\test\Release\test_composition_dict.exe",
+              "$buildDir\Release\test\Release\test_dictionary_compile_policy.exe",
+              "$buildDir\Release\test\Release\test_symbols_v.exe",
+              "$buildDir\Release\test\Release\test_professional_dictionaries.exe",
+              "$buildDir\Release\test\Release\test_windows_architecture.exe"
+            )
+            foreach ($test in $tests) {
+              & $test
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+
+            & "$buildDir\Release\test\Release\test_partial.exe" xianz $dict
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $dll = (Resolve-Path "$buildDir\Release\PinyinIMETSFx64.dll").Path
+            & "$buildDir\Release\test\Release\test_tsf_dll_lifetime.exe" $dll
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Validate PE architectures
+        shell: pwsh
+        run: |
+          function Assert-PE([string]$path, [string]$machine) {
+            python tools\verify_pe.py $path --machine $machine
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $target = '${{ matrix.target }}'
+          $stageDir = '${{ matrix.stage_dir }}'
+          if ($target -eq "x86") {
+            Assert-PE 'build/arch/x86/installer_base/installer_base.exe' 'x86'
+            Assert-PE "$stageDir\bin\x86\PinyinIME.exe" 'x86'
+            Assert-PE "$stageDir\PinyinIMETSFx86.dll" 'x86'
+            Assert-PE "$stageDir\PinyinIMEIMMx86.ime" 'x86'
+          } elseif ($target -eq "x64") {
+            Assert-PE "$stageDir\bin\x64\PinyinIME.exe" 'x64'
+            Assert-PE "$stageDir\PinyinIMETSFx64.dll" 'x64'
+          } else {
+            Assert-PE "$stageDir\bin\arm64\PinyinIME.exe" 'arm64'
+            Assert-PE "$stageDir\PinyinIMETSFarm64.dll" 'arm64'
+            $arm64xDll = 'build\package\stages\arm64x\PinyinIMETSFarm64x.dll'
+            Assert-PE $arm64xDll 'arm64x'
+
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products * `
+              -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64EC `
+              -property installationPath
+            if (-not $vs) { throw "ARM64EC build tools were not found" }
+            $msvc = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory |
+              Sort-Object Name -Descending | Select-Object -First 1
+            $dumpbin = Join-Path $msvc.FullName 'bin\Hostx64\x64\dumpbin.exe'
+            $headers = & $dumpbin /nologo /headers $arm64xDll | Out-String
+            if ($LASTEXITCODE -ne 0 -or $headers -notmatch 'ARM64X') {
+              throw "PinyinIMETSFarm64x.dll is not an ARM64X hybrid PE"
             }
           }
 
-          $cnDicts = "build\package\PinyinIME\cn_dicts"
-          foreach ($name in @(
-            "symbols_v.yaml", "symbols_caps_v.yaml", "emoji.txt", "others.txt",
-            "Twemoji.Mozilla.ttf"
-          )) {
-            if (!(Test-Path (Join-Path $cnDicts $name))) {
-              throw "missing packaged cn_dicts resource: $name"
-            }
-          }
-          if (!(Test-Path "build\package\PinyinIME\TWEMOJI_LICENSE.md")) {
-            throw "missing packaged Twemoji license"
-          }
-          foreach ($name in @("PinyinIMETSF.dll", "PinyinIMETSF32.dll", "PinyinIMEIMM32.ime")) {
-            if (!(Test-Path (Join-Path "build\package\PinyinIME" $name))) {
-              throw "missing packaged input component: $name"
-            }
-          }
-
-          $packagedProDicts = "build\package\PinyinIME\professional_dicts"
-          $packagedProTsv = @(Get-ChildItem $packagedProDicts -Filter *.tsv -ErrorAction SilentlyContinue)
-          if ($packagedProTsv.Count -ne 49) {
-            throw "missing packaged professional dictionaries (found $($packagedProTsv.Count))"
-          }
-          foreach ($name in @("README.md", "LICENSE", "Game.tsv", "ComputerScience.tsv")) {
-            if (!(Test-Path (Join-Path $packagedProDicts $name))) {
-              throw "missing packaged professional dictionary resource: $name"
-            }
-          }
-
-          $installer = "build\Release\installer.exe"
-          $setup = "build\package\PinyinIME-Setup-$version.exe"
-          if (!(Test-Path $installer)) { throw "missing $installer" }
-          if (!(Test-Path $setup)) { throw "missing $setup" }
-          & $installer --verify-payload
-          if ($LASTEXITCODE -ne 0) { throw "installer.exe payload verification failed" }
-          & $setup --verify-payload
-          if ($LASTEXITCODE -ne 0) { throw "setup payload verification failed" }
-          Copy-Item $setup "PinyinIME-Setup-$version.exe"
-
-      - name: Upload artifacts
+      - name: Upload x86 installer base
+        if: matrix.target == 'x86'
         uses: actions/upload-artifact@v4
         with:
-          name: PinyinIME-${{ steps.version.outputs.value }}-windows-x64
+          name: pinyinime-x86-base
+          path: build/arch/x86/installer_base/installer_base.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload ${{ matrix.target }} payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.stage_dir }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload ARM64X payload
+        if: matrix.target == 'arm64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pinyinime-arm64x-payload
+          path: build/package/stages/arm64x
+          if-no-files-found: error
+          retention-days: 30
+
+  package-windows:
+    name: Package unified x86 setup
+    needs: build-windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "VERSION must contain a v-prefixed semantic version: $version"
+          }
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and $env:GITHUB_REF_NAME -ne $version) {
+            throw "Git tag $env:GITHUB_REF_NAME does not match VERSION $version"
+          }
+          "value=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Download architecture payloads
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Merge and package unified payload
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.value }}'
+          python tools\merge_payload_stages.py `
+            --output build\package\unified_stage `
+            --stage artifacts\pinyinime-x86-payload `
+            --stage artifacts\pinyinime-x64-payload `
+            --stage artifacts\pinyinime-arm64-payload `
+            --stage artifacts\pinyinime-arm64x-payload
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setup = "PinyinIME-Setup-$version.exe"
+          $base = Get-ChildItem artifacts\pinyinime-x86-base -Recurse -Filter installer_base.exe |
+            Select-Object -First 1
+          if (-not $base) { throw "downloaded x86 installer base was not found" }
+          python tools\package_installer.py `
+            --base $base.FullName `
+            --stage build\package\unified_stage `
+            --output $setup `
+            --version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          python tools\verify_pe.py $setup --machine x86
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ".\$setup" --verify-payload
+          if ($LASTEXITCODE -ne 0) { throw "setup payload verification failed" }
+
+      - name: Upload unified setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: PinyinIME-Setup-${{ steps.version.outputs.value }}
           path: PinyinIME-Setup-${{ steps.version.outputs.value }}.exe
+          if-no-files-found: error
           retention-days: 30
 
       - name: Create draft release
@@ -271,18 +359,26 @@ jobs:
 
             极简、开源、无需联网的 Windows TSF 拼音输入法。
 
-            ### 正式安装包
-            1. 下载并运行 `PinyinIME-Setup-${{ steps.version.outputs.value }}.exe`
-            2. 安装到 `%ProgramFiles%\PinyinIME`，运行时数据保存到 `%ProgramData%\PinyinIME`
-            3. 安装器会自动编译词库、注册 COM/TSF、创建全用户启动任务并启动后台服务
-            4. 通过 **Win+Space** 切换到 PinyinIME
+            ### 统一多架构安装包
+            - 下载并运行 `PinyinIME-Setup-${{ steps.version.outputs.value }}.exe`（安装器UI本体为 x86，适用于 x86 / x64 / ARM64 Windows）
+            - 程序安装到 `%ProgramFiles%\PinyinIME`，运行时数据保存到 `%ProgramData%\PinyinIME`
+            - 安装器会按目标系统自动部署并注册如下组件：
+
+            | 目标宿主系统 | 需覆盖的宿主进程 | CI 编译目标 | 安装时部署内容 | 注册 / 分发策略 | setup 架构 |
+            | --- | --- | --- | --- | --- | --- |
+            | x86 Windows | x86 | `x86` | 原生 x86 控制面程序、`PinyinIMETSFx86.dll`、`PinyinIMEIMMx86.ime` | 仅注册 x86 TSF / COM 与 IMM32 视图 | x86 |
+            | x64 Windows | x64、x86（WOW64） | `x64`、`x86` | 原生 x64 控制面程序、`PinyinIMETSFx64.dll`、`PinyinIMETSFx86.dll`、`PinyinIMEIMMx86.ime` | 64 位视图注册 x64 TSF；WOW64 视图注册 x86 TSF；IMM32 使用 x86 `.ime` | x86 |
+            | Windows 10 ARM64 | ARM64、x86（WOW64） | `arm64`、`x86` | 原生 ARM64 控制面程序、`PinyinIMETSFarm64.dll`、`PinyinIMETSFx86.dll`、`PinyinIMEIMMx86.ime` | 64 位视图注册 ARM64 TSF；WOW64 视图注册 x86 TSF；不依赖 ARM64X | x86 |
+            | Windows 11 ARM64 | ARM64、x64（模拟）、x86（WOW64） | `arm64`、`x64`、`x86`、`arm64x` | 原生 ARM64 控制面程序、`PinyinIMETSFarm64x.dll`、`PinyinIMETSFarm64.dll`、`PinyinIMETSFx64.dll`、`PinyinIMETSFx86.dll`、`PinyinIMEIMMx86.ime` | 64 位共享 TSF 视图注册 ARM64X 混合 PE，同时覆盖 ARM64 与 x64 模拟宿主；WOW64 视图注册 x86 TSF；独立 ARM64/x64 DLL 随包保留 | x86 |
+            | ARM32 Windows | 历史遗留 | 不纳入 | 不打包 | 不支持；Windows 11 24H2 起已移除 ARM32 支持 | 不适用 |
+
+            安装器会自动编译词库、注册 COM / TSF / IMM32、创建全用户启动任务并启动后台服务；安装完成后通过 **Win+Space** 切换到 PinyinIME。
 
             覆盖升级会保留 `settings.json` 和 `user.dict`。程序会出现在“应用和功能”中，可通过随安装部署的 `uninstaller.exe` 完整卸载。
 
             ### 卸载
             - 在 Windows“应用和功能”中卸载 PinyinIME
             - 可选择保留或删除用户设置和词库
-            - 被占用的文件会通过 Restart Manager 处理，必要时使用 `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)` 在重启后完成替换或删除
-
+            - 被占用的文件会通过 Restart Manager 处理，必要时在重启后完成替换或删除
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

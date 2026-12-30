@@ -533,7 +533,7 @@ bool ContainsCjk(const std::wstring& text) {
 } // namespace
 int wmain(int argc, wchar_t** argv) {
     std::wstring exeDir = ModuleDirectory();
-    std::wstring imePath = JoinPath(exeDir, L"PinyinIMEIMM32.ime");
+    std::wstring imePath = JoinPath(exeDir, L"PinyinIMEIMMx86.ime");
     std::wstring serviceDir = exeDir;
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--ime") == 0 && i + 1 < argc) {
@@ -580,7 +580,7 @@ int wmain(int argc, wchar_t** argv) {
 
     ImeApi api;
     const bool apiLoaded = LoadImeApi(imePath, api);
-    Expect(apiLoaded, "PinyinIMEIMM32.ime loads and exports the IME ABI");
+    Expect(apiLoaded, "PinyinIMEIMMx86.ime loads and exports the IME ABI");
     Expect(apiLoaded && api.getImeMenuItems != nullptr,
            "ImeGetImeMenuItems export is present for IMM32 loaders");
     if (!apiLoaded) {
@@ -956,7 +956,7 @@ int wmain(int argc, wchar_t** argv) {
     DestroyHost(host);
     api.destroy(0);
     const BOOL unloaded = FreeLibrary(api.module);
-    Expect(unloaded == TRUE, "PinyinIMEIMM32.ime unloads cleanly with FreeLibrary");
+    Expect(unloaded == TRUE, "PinyinIMEIMMx86.ime unloads cleanly with FreeLibrary");
     StopTestService();
 
     LogLine("=== SUMMARY: failures=%d ===", g_failures);

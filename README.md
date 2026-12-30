@@ -18,7 +18,7 @@
    <a href="https://deepwiki.com/whyb/PinYinIME"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"></a>
 </p>
 
-一个面向 Windows 10/11 x64 的离线 TSF 极简拼音输入法，使用 C++17 和原生 Win32 / GDI+ 实现，不依赖任何UI框架（Qt、MFC等）。不联网、不弹广告、不捆绑别的软件，输入内容只在本机处理。
+一个面向 Windows 10/11 x86、x64 和 ARM64 的离线 TSF 极简拼音输入法，使用 C++17 和原生 Win32 / GDI+ 实现，不依赖任何UI框架（Qt、MFC等）。不联网、不弹广告、不捆绑别的软件，输入内容只在本机处理。
 
 ## 使用演示
 
@@ -120,7 +120,7 @@ V 模式是一个查表式符号输入模式，用来打特殊符号，不是普
 
 ### 语言栏和状态
 
-输入状态由 `PinyinIMETSF.dll` 的 TSF 语言栏按钮提供，不另起一个重复的托盘图标：
+输入状态由架构对应的 `PinyinIMETSF*.dll` TSF 语言栏按钮提供，不另起一个重复的托盘图标：
 
 - 指示器图标显示“中”或“英”，Caps Lock 开启时显示“A”。左键点击可以在中英文之间切换（会先提交当前原始缓冲）；Caps Lock 开启时禁止通过图标切换，字母直接交给应用。
 - 右键菜单中有“输入方案”子菜单（全拼和七种双拼）、“中文模式”、“英文模式”、“设置”和“反馈”；“反馈”会用默认浏览器打开 GitHub Issues。
@@ -133,11 +133,20 @@ V 模式是一个查表式符号输入模式，用来打特殊符号，不是普
 
 正式安装包从 [Releases](https://github.com/whyb/PinYinIME/releases) 下载，文件名形如 `PinyinIME-Setup-vX.Y.Z.exe`。
 
-1. 运行安装包，按 UAC 提示允许管理员权限。
-2. 选择安装目录，默认是 `%ProgramFiles%\PinyinIME`。安装器会为所有用户安装并注册 COM / TSF，并把独立 32 位 `PinyinIMEIMM32.ime` 复制到 `SysWOW64` 后注册为传统 IMM32 输入法；同时创建 `PinyinIME Dict Service` 的 SYSTEM 计划任务、快捷方式，并启动后台词库服务。
-3. 安装器会把程序复制到安装目录，把用户设置和运行数据放到 `%ProgramData%\PinyinIME`，并调用 `dict_compiler.exe` 编译基础词库、中英混输词库和 49 个专业词库。
-4. 覆盖升级时，安装器会先校验完整的新安装包，再自动执行一次显式卸载（停止后台服务、注销 COM / TSF / IMM32、清理旧文件与快捷方式），随后立即在干净目录重新安装，并自动保留 `%ProgramData%\PinyinIME` 中的 `settings.json` 和 `user.dict`。若旧文件仍被占用，安装器只询问一次：可以选择“关闭占用程序并卸载后安装(无需重启)”强制关闭占用程序并继续，也可以取消并保持旧版本不变；不会再一边覆盖一边转成重启补齐。若检测到 Windows 仍保留了指向安装目录的延迟删除/替换操作，会要求先重启再安装。
-5. 安装完成后用 `Win+Space` 切换到“极简拼音输入法”。覆盖升级会保留 `settings.json` 和 `user.dict`。
+1. 运行统一安装包 `PinyinIME-Setup-vX.Y.Z.exe`（安装器本体为 x86，可在 x86、x64 和 ARM64 Windows 上运行），按 UAC 提示允许管理员权限。
+2. 选择安装目录，默认是 `%ProgramFiles%\PinyinIME`。安装器通过 `IsWow64Process2` 识别目标系统原生架构，从统一安装包中只分发并注册当前系统需要的控制面程序与 TSF/IMM 组件：
+
+| 目标宿主系统 | 需覆盖的宿主进程 | CI 编译目标 | 安装时部署内容 | 注册 / 分发策略 | setup 架构 |
+| --- | --- | --- | --- | --- | --- |
+| x86 Windows | x86 | `x86` | 原生 x86 控制面程序、`PinyinIMETSFx86.dll`、`PinyinIMEIMMx86.ime` | 仅注册 x86 TSF / COM 与 IMM32 视图 | x86 |
+| x64 Windows | x64、x86（WOW64） | `x64`、`x86` | 原生 x64 控制面程序、`PinyinIMETSFx64.dll`、`PinyinIMETSFx86.dll`、`PinyinIMEIMMx86.ime` | 64 位视图注册 x64 TSF；WOW64 视图注册 x86 TSF；IMM32 使用 x86 `.ime` | x86 |
+| Windows 10 ARM64 | ARM64、x86（WOW64） | `arm64`、`x86` | 原生 ARM64 控制面程序、`PinyinIMETSFarm64.dll`、`PinyinIMETSFx86.dll`、`PinyinIMEIMMx86.ime` | 64 位视图注册 ARM64 TSF；WOW64 视图注册 x86 TSF；不依赖 ARM64X | x86 |
+| Windows 11 ARM64 | ARM64、x64（模拟）、x86（WOW64） | `arm64`、`x64`、`x86`、`arm64x` | 原生 ARM64 控制面程序、`PinyinIMETSFarm64x.dll`、`PinyinIMETSFarm64.dll`、`PinyinIMETSFx64.dll`、`PinyinIMETSFx86.dll`、`PinyinIMEIMMx86.ime` | 64 位共享 TSF 视图注册 ARM64X 混合 PE，同时覆盖 ARM64 与 x64 模拟宿主；WOW64 视图注册 x86 TSF；独立 ARM64/x64 DLL 随包保留 | x86 |
+| ARM32 Windows | 历史遗留 | 不纳入 | 不打包 | 不支持；Windows 11 24H2 起已移除 ARM32 支持 | 不适用 |
+3. 同时创建 `PinyinIME Dict Service` 的 SYSTEM 计划任务、快捷方式，并启动后台词库服务。
+4. 安装器会把程序复制到安装目录，把用户设置和运行数据放到 `%ProgramData%\PinyinIME`，并调用 `dict_compiler.exe` 编译基础词库、中英混输词库和 49 个专业词库。
+5. 覆盖升级时，安装器会先校验完整的新安装包，再自动执行一次显式卸载（停止后台服务、注销 COM / TSF / IMM32、清理旧文件与快捷方式），随后立即在干净目录重新安装，并自动保留 `%ProgramData%\PinyinIME` 中的 `settings.json` 和 `user.dict`。若旧文件仍被占用，安装器只询问一次：可以选择“关闭占用程序并卸载后安装(无需重启)”强制关闭占用程序并继续，也可以取消并保持旧版本不变；不会再一边覆盖一边转成重启补齐。若检测到 Windows 仍保留了指向安装目录的延迟删除/替换操作，会要求先重启再安装。
+6. 安装完成后用 `Win+Space` 切换到“极简拼音输入法”。覆盖升级会保留 `settings.json` 和 `user.dict`。
 
 `PinyinIME.exe` 只负责设置和维护，不是安装或卸载程序；正式安装、覆盖升级和卸载请运行安装包或卸载程序。
 
@@ -180,16 +189,17 @@ V 模式是一个查表式符号输入模式，用来打特殊符号，不是普
 
 ```text
 宿主应用进程（Chrome、Edge、记事本、UWP 应用等）
-├─ PinyinIMETSF.dll
+├─ PinyinIMETSFx64.dll / PinyinIMETSFx86.dll
+├─ PinyinIMETSFarm64.dll / PinyinIMETSFarm64x.dll
 │  ├─ TSF 文本服务 / 组合串与按键处理
 │  ├─ InputSession / 解码器 / 候选排序 / 局部提交
 │  ├─ OpenCC / 中文标点 / V 模式 / 智能候选
 │  └─ CandidateWindow + IPC Client
 └─ 32 位旧游戏进程
-   └─ PinyinIMEIMM32.ime
+   └─ PinyinIMEIMMx86.ime
       ├─ ImeToAsciiEx / HIMC COMPOSITIONSTRING + CANDIDATEINFO
       ├─ InputSession / 解码器 / 候选排序 / 局部提交
-      └─ IPC Client（x86 -> x64）
+      └─ IPC Client（x86 -> 原生词库服务）
                          │ 共享内存查询，50 ms 超时
                          ▼
 SYSTEM：计划任务 "PinyinIME Dict Service"
@@ -199,7 +209,7 @@ SYSTEM：计划任务 "PinyinIME Dict Service"
    └─ %ProgramData%\PinyinIME\dicts\<generation>\ 下的只读词典
 ```
 
-- `PinyinIMETSF.dll` 跑在宿主应用进程里，负责 TSF 交互、候选生成、候选窗、学习、简繁转换和 V 模式。热路径上不访问网络，也不在每次按键时写磁盘；共享内存 IPC 最多等 50 ms，服务没响应时回退为空候选，不把宿主应用卡死。
+- `PinyinIMETSF*.dll` 跑在宿主应用进程里，负责 TSF 交互、候选生成、候选窗、学习、简繁转换和 V 模式；Windows 按宿主进程架构从对应注册表视图加载正确 DLL，Win11 ARM64 的 64 位共享视图由 `PinyinIMETSFarm64x.dll` 同时覆盖原生 ARM64 和 x64 模拟宿主。热路径上不访问网络，也不在每次按键时写磁盘；共享内存 IPC 最多等 50 ms，服务没响应时回退为空候选，不把宿主应用卡死。
 - `PinyinIMEDictService.exe` 由 SYSTEM 计划任务在开机时启动，建立全局共享内存查询服务，加载当前 generation 的词库；服务启动时会校验词典清单、清理旧 generation，并在延迟安装待确认时先验证文件指纹和词典版本，验证不过不会带着半套文件启动。
 - `PinyinIME.exe` 是设置与维护助手，设置窗口、恢复默认、关于页面和反馈入口都在这里；正式安装器、卸载器和后台服务由安装流程分别部署。
 - `dict_compiler.exe` 把 `rime-ice` 和 `WhybPinyinDict` 的源数据离线编译成 v3 词典、热词缓存、英文/中英混输词典和专业词库。服务通过 `.dict-manifest` 原子指向新 generation，不会原地覆盖已经被映射的 `dict.bin`。
@@ -209,10 +219,10 @@ SYSTEM：计划任务 "PinyinIME Dict Service"
 
 ### 环境要求
 
-- Windows 10 / 11 x64
-- Visual Studio 2022+，安装“使用 C++ 的桌面开发”工作负载和 Windows 10/11 SDK
-- CMake 3.16 或更高版本
-- Python 3.11+（构建时运行资源拷贝和打包脚本）
+- Windows 10 / 11（x86 / x64 / ARM64 目标均可由 x64 主机交叉构建）
+- Visual Studio 2022 17.11+，安装“使用 C++ 的桌面开发”工作负载、Windows 10/11 SDK，以及 **MSVC v143 ARM64/ARM64EC 生成工具**
+- CMake 3.27+（需要支持 Visual Studio `-A ARM64EC` 与 ARM64X 链接重放）
+- Python 3.10+（构建时运行资源拷贝和打包脚本）
 - Git
 
 三个第三方目录都以 Git submodule 固定版本引入：`rime-ice`、`opencc`、`WhybPinyinDict`。不要只下载源码 ZIP 而漏掉 submodule。
@@ -232,37 +242,39 @@ git submodule update --init --recursive
 
 ### 构建和打包
 
-在 VS2022 Developer Command Prompt 里执行：
+在 VS2022 Developer Command Prompt 里直接运行仓库根目录的 `build.bat`，它会依次交叉构建 x86、x64、ARM64 和 ARM64X，合并统一 payload，并用 x86 安装器基座生成唯一安装包：
 
 ```cmd
-cmake -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release
+build.bat
 ```
 
-也可以直接运行仓库根目录的 `build.bat`，它等价于配置 CMake 并构建 `package_installer`。要在普通构建后另外打正式安装包：
+对应脚本为 `tools\build_matrix.py`。如果只需要单独构建某一架构，可按现有 CMake 方式配置：
 
 ```cmd
-cmake --build build --config Release --target package_installer
+cmake -S . -B build\arch\x64 -G "Visual Studio 17 2022" -A x64
+cmake --build build\arch\x64 --config Release --target stage_package
 ```
+
+`package_installer` 只在 x86 配置中定义，且要求先由 `build_matrix.py` 或 CI 生成 `PINYINIME_UNIFIED_STAGE` 目录。正式安装包统一输出为 `build\package\PinyinIME-Setup-v<version>.exe`，不再分别发布 x64/x86/ARM64 安装包。
 
 常见产物：
 
 | 产物 | 说明 |
 | --- | --- |
-| `build\Release\PinyinIMETSF.dll` | 64 位 TSF 文本服务 DLL |
-| `build\x86_tsf\Release\PinyinIMETSF32.dll` | 32 位 TSF 文本服务 DLL |
-| `build\x86_tsf\Release\PinyinIMEIMM32.ime` | 独立 32 位传统 IMM32 输入法组件 |
-| `build\Release\PinyinIMEDictService.exe` | SYSTEM 后台词库服务 |
-| `build\Release\PinyinIME.exe` | 设置和维护程序 |
-| `build\Release\dict_compiler.exe` | 离线词典编译器 |
-| `build\Release\uninstaller.exe` | 卸载程序 |
-| `build\Release\installer.exe` | 单文件安装器，内部带完整 payload |
-| `build\package\PinyinIME-Setup-v<version>.exe` | 发布用安装包，版本号取自根目录 `VERSION` |
+| `build\arch\x86\Release\PinyinIMEIMMx86.ime` | 独立 x86 传统 IMM32 输入法组件 |
+| `build\arch\x86\Release\PinyinIMETSFx86.dll` | x86 TSF 文本服务 DLL |
+| `build\arch\x64\Release\PinyinIMETSFx64.dll` | x64 TSF 文本服务 DLL |
+| `build\arch\arm64\Release\PinyinIMETSFarm64.dll` | ARM64 TSF 文本服务 DLL |
+| `build\arch\arm64ec\Release\PinyinIMETSFarm64x.dll` | ARM64/ARM64EC 混合 ARM64X TSF DLL |
+| `build\arch\<arch>\Release\PinyinIME.exe` 等 | 对应架构的 PinyinIME / Service / Compiler / Uninstaller 控制面程序 |
+| `build\arch\x86\installer_base\installer_base.exe` | x86 安装器基座（尚未附加 payload） |
+| `build\package\unified_stage\` | 合并后的统一安装 payload |
+| `build\package\PinyinIME-Setup-v<version>.exe` | 唯一发布安装包，版本号取自根目录 `VERSION` |
 
 开发或测试时需要单独编译一份中文词典，可以直接调用编译器：
 
 ```cmd
-build\Release\dict_compiler.exe build\Release\cn_dicts build\Release\dict.bin --max-chars 16 --phrase-min-freq 500 --hotwords 150000
+build\arch\x64\Release\dict_compiler.exe build\arch\x64\Release\cn_dicts build\arch\x64\Release\dict.bin --max-chars 16 --phrase-min-freq 500 --hotwords 150000
 ```
 
 正式安装时不需要手工跑这条命令，安装器会让服务把词典编译到 `%ProgramData%\PinyinIME\dicts\<generation>\`，并写入 `.dict-manifest`。
@@ -275,7 +287,7 @@ build\Release\dict_compiler.exe build\Release\cn_dicts build\Release\dict.bin --
 test\run_test.bat
 ```
 
-脚本会构建并启动隔离的测试服务和测试客户端，跑 IPC、双拼、候选策略、设置、主题、词库编译、混合输入等回归测试。独立的 Win32 IMM32 测试宿主位于 `test\test_imm32_ime.cpp`，会加载 `PinyinIMEIMM32.ime`，使用真实 HIMC 和真实 EDIT 文本框验证组合串、光标、候选列表、翻页、数字选择、提交、取消、焦点切换、多上下文隔离及 IPC 断开恢复。GitHub Actions 的 Windows x64 工作流还会检查 OpenCC / rime-ice / WhybPinyinDict 资源、运行 OpenCC、V 模式、用户词典、专业词库等测试，并校验安装包 payload。涉及真实 TSF 注册、Windows 重启后的延迟安装和候选窗实际显示的部分，仍需要在 Windows 桌面环境中手动确认。
+脚本会构建并启动隔离的测试服务和测试客户端，跑 IPC、双拼、候选策略、设置、主题、词库编译、混合输入等回归测试。独立的 Win32 IMM32 测试宿主位于 `test\test_imm32_ime.cpp`，会加载 `PinyinIMEIMMx86.ime`，使用真实 HIMC 和真实 EDIT 文本框验证组合串、光标、候选列表、翻页、数字选择、提交、取消、焦点切换、多上下文隔离及 IPC 断开恢复。GitHub Actions 使用 `x86` / `x64` / `arm64`（含 ARM64X 链接）矩阵，检查 OpenCC / rime-ice / WhybPinyinDict 资源、运行架构分发测试与对应架构回归测试，并校验统一 payload 中每个 PE 的机器类型。涉及真实 TSF 注册、ARM64/ARM64X 实机加载、Windows 重启后的延迟安装和候选窗实际显示的部分，仍需要在对应 Windows 硬件/桌面环境中手动确认。
 
 ## 目前不包含
 
@@ -292,7 +304,7 @@ test\run_test.bat
 这个项目能跑起来，主要靠下面这些开源项目和数据。其中 `rime-ice`、`OpenCC`、`WhybPinyinDict` 是仓库里的 Git submodule，许可证原文分别在 `rime-ice/LICENSE`、`opencc/LICENSE`、`WhybPinyinDict/LICENSE`；OpenCC 自带的 marisa-trie、darts-clone 等许可见 `opencc/deps/*`，Twemoji 的声明在 `assets/TWEMOJI_LICENSE.md`。各自许可证仍归原作者所有：
 
 - [rime-ice（雾凇拼音）](https://github.com/iDvel/rime-ice)（GPL-3.0-only）：提供中英文基础词库、中英混输词表、V 模式符号表以及 `emoji.txt` / `others.txt`。
-- [OpenCC](https://github.com/BYVoid/OpenCC)（Apache-2.0）：提供简体到繁体的转换能力和 `s2t` / `s2tw` / `s2hk` / `s2twp` 四套配置；本项目将它静态链接进 `PinyinIMETSF.dll` 和 `PinyinIMEIMM32.ime`。
+- [OpenCC](https://github.com/BYVoid/OpenCC)（Apache-2.0）：提供简体到繁体的转换能力和 `s2t` / `s2tw` / `s2hk` / `s2twp` 四套配置；本项目将它静态链接进 `PinyinIMETSF*.dll` 和 `PinyinIMEIMMx86.ime`。
   - [marisa-trie](https://github.com/s-yata/marisa-trie)（BSD-2-Clause OR LGPL-2.1-or-later）：OpenCC 的 OCD2 词典后端。
   - [darts-clone](https://github.com/s-yata/darts-clone)（BSD-2-Clause）：OpenCC 保留的旧版 Darts 词典兼容实现。
   - [RapidJSON](https://github.com/Tencent/rapidjson)（MIT）：OpenCC 解析配置和 Schema 使用的 JSON 库。

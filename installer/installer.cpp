@@ -17,6 +17,7 @@
 #include "../shared/pinyin_settings.h"
 #include "../shared/theme_utils.h"
 #include "../shared/runtime_paths.h"
+#include "../shared/windows_architecture.h"
 #include "../shared/professional_dictionaries.h"
 
 using namespace installer;
@@ -32,9 +33,13 @@ constexpr char kArchiveMagic[8] = { 'P','Y','I','M','E','A','R','1' };
 constexpr char kTrailerMagic[16] = { 'P','Y','I','M','E','_','S','E','T','U','P','_','V','1','!','!' };
 constexpr uint32_t kArchiveVersion = 1;
 constexpr const wchar_t* kCoreFileNames[] = {
-    L"PinyinIME.exe", L"PinyinIMEDictService.exe", L"PinyinIMETSF.dll",
-    L"PinyinIMETSF32.dll", L"PinyinIMEIMM32.ime", L"dict_compiler.exe",
-    L"uninstaller.exe"
+    L"PinyinIME.exe", L"PinyinIMEDictService.exe", L"dict_compiler.exe",
+    L"uninstaller.exe",
+    pinyin_platform::kTsfDllX86, pinyin_platform::kTsfDllX64,
+    pinyin_platform::kTsfDllArm64, pinyin_platform::kTsfDllArm64X,
+    pinyin_platform::kImeX86,
+    // Previous flat payload names remain recognized for replacement installs.
+    L"PinyinIMETSF.dll", L"PinyinIMETSF32.dll", L"PinyinIMEIMM32.ime"
 };
 
 struct PayloadEntry {
@@ -152,9 +157,17 @@ public:
 private:
     static bool RequiredFilesOnDisk(const std::wstring& directory) {
         const wchar_t* required[] = {
-            L"PinyinIME.exe", L"PinyinIMETSF.dll", L"PinyinIMETSF32.dll",
-            L"PinyinIMEIMM32.ime", L"PinyinIMEDictService.exe",
-            L"dict_compiler.exe", L"uninstaller.exe",
+            L"bin\\x86\\PinyinIME.exe", L"bin\\x86\\PinyinIMEDictService.exe",
+            L"bin\\x86\\dict_compiler.exe", L"bin\\x86\\uninstaller.exe",
+            L"bin\\x64\\PinyinIME.exe", L"bin\\x64\\PinyinIMEDictService.exe",
+            L"bin\\x64\\dict_compiler.exe", L"bin\\x64\\uninstaller.exe",
+            L"bin\\arm64\\PinyinIME.exe", L"bin\\arm64\\PinyinIMEDictService.exe",
+            L"bin\\arm64\\dict_compiler.exe", L"bin\\arm64\\uninstaller.exe",
+            L"PinyinIMETSFx86.dll",
+            L"PinyinIMETSFx64.dll",
+            L"PinyinIMETSFarm64.dll",
+            L"PinyinIMETSFarm64x.dll",
+            L"PinyinIMEIMMx86.ime",
             L"opencc\\s2t.json", L"opencc\\s2tw.json",
             L"opencc\\s2hk.json", L"opencc\\s2twp.json",
             L"opencc\\CJK_Compatibility_Ideographs.ocd2",
@@ -299,19 +312,32 @@ void AddUniqueDirectory(std::vector<std::wstring>* directories,
 void AppendCoreResources(const std::wstring& directory,
                          std::vector<std::wstring>* resources) {
     for (const wchar_t* name : kCoreFileNames) {
-        resources->push_back(pinyin_paths::JoinPath(directory, name));
+        const std::wstring path = pinyin_paths::JoinPath(directory, name);
+        if (FileExists(path)) resources->push_back(path);
     }
 }
+
+using RelativePathMapper = std::function<bool(
+    const std::wstring& sourceRelative, std::wstring* targetRelative)>;
 
 bool CopyStagingTree(const std::wstring& sourceRoot,
                      const std::wstring& targetRoot,
                      const ProgressSink& sink,
                      int startPercent, int endPercent,
-                     std::wstring& error) {
+                     std::wstring& error,
+                     const RelativePathMapper& mapRelative = {}) {
+    auto includeFile = [&](const std::wstring& relative, std::wstring* mapped) {
+        if (!mapRelative) {
+            if (mapped) *mapped = relative;
+            return true;
+        }
+        return mapRelative(relative, mapped);
+    };
+
     uint64_t total = 0;
     uint64_t copied = 0;
-    std::function<void(const std::wstring&)> calculate =
-        [&](const std::wstring& directory) {
+    std::function<void(const std::wstring&, const std::wstring&)> calculate =
+        [&](const std::wstring& directory, const std::wstring& relative) {
             WIN32_FIND_DATAW data = {};
             HANDLE find = FindFirstFileW(
                 pinyin_paths::JoinPath(directory, L"*").c_str(), &data);
@@ -322,15 +348,24 @@ bool CopyStagingTree(const std::wstring& sourceRoot,
                     continue;
                 }
                 const std::wstring child = pinyin_paths::JoinPath(directory, data.cFileName);
+                const std::wstring childRelative = relative.empty()
+                    ? data.cFileName
+                    : pinyin_paths::JoinPath(relative, data.cFileName);
                 if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                    calculate(child);
+                    std::wstring ignored;
+                    if (includeFile(childRelative, &ignored)) {
+                        calculate(child, childRelative);
+                    }
                 } else {
-                    total += ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+                    std::wstring mapped;
+                    if (includeFile(childRelative, &mapped)) {
+                        total += ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+                    }
                 }
             } while (FindNextFileW(find, &data));
             FindClose(find);
         };
-    calculate(sourceRoot);
+    calculate(sourceRoot, L"");
 
     std::function<bool(const std::wstring&, const std::wstring&)> copyTree =
         [&](const std::wstring& source, const std::wstring& relative) -> bool {
@@ -343,8 +378,7 @@ bool CopyStagingTree(const std::wstring& sourceRoot,
                     findError == ERROR_PATH_NOT_FOUND) {
                     return true;
                 }
-                error = L"无法枚举安装文件: " +
-                        FormatError(findError);
+                error = L"无法枚举安装文件: " + FormatError(findError);
                 return false;
             }
             do {
@@ -357,8 +391,10 @@ bool CopyStagingTree(const std::wstring& sourceRoot,
                 const std::wstring childRelative = relative.empty()
                     ? data.cFileName
                     : pinyin_paths::JoinPath(relative, data.cFileName);
+                std::wstring mappedRelative;
+                if (!includeFile(childRelative, &mappedRelative)) continue;
                 const std::wstring childTarget =
-                    pinyin_paths::JoinPath(targetRoot, childRelative);
+                    pinyin_paths::JoinPath(targetRoot, mappedRelative);
                 if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                     if (!EnsureDirectory(childTarget) ||
                         !copyTree(childSource, childRelative)) {
@@ -374,7 +410,7 @@ bool CopyStagingTree(const std::wstring& sourceRoot,
                     }
                     SetFileAttributesW(childTarget.c_str(), FILE_ATTRIBUTE_NORMAL);
                     if (!CopyFileW(childSource.c_str(), childTarget.c_str(), FALSE)) {
-                        error = L"复制文件失败: " + childRelative + L" (" +
+                        error = L"复制文件失败: " + mappedRelative + L" (" +
                                 FormatError(GetLastError()) + L")";
                         FindClose(find);
                         return false;
@@ -384,13 +420,76 @@ bool CopyStagingTree(const std::wstring& sourceRoot,
                         ? endPercent
                         : startPercent + static_cast<int>(
                             (endPercent - startPercent) * copied / total);
-                    sink(percent, L"正在复制文件...", childRelative);
+                    sink(percent, L"正在复制文件...", mappedRelative);
                 }
             } while (FindNextFileW(find, &data));
             FindClose(find);
             return true;
         };
     return copyTree(sourceRoot, L"");
+}
+
+bool UseCommonStagingPath(const std::wstring& relative, std::wstring* mapped) {
+    if (relative.empty()) return false;
+    std::wstring first = relative;
+    const size_t separator = first.find_first_of(L"\\/");
+    if (separator != std::wstring::npos) first.resize(separator);
+    if (_wcsicmp(first.c_str(), L"bin") == 0 ||
+        pinyin_platform::IsKnownTsfOrImeName(first)) {
+        return false;
+    }
+    if (mapped) *mapped = relative;
+    return true;
+}
+
+bool FlattenStagingPath(const std::wstring& relative, std::wstring* mapped) {
+    if (mapped) *mapped = FileName(relative);
+    return mapped != nullptr && !mapped->empty();
+}
+
+bool DeployStagedPayload(const std::wstring& staging,
+                         const std::wstring& installDir,
+                         const pinyin_platform::PlatformInfo& platform,
+                         const ProgressSink& sink,
+                         std::wstring& error) {
+    const std::wstring binSource = pinyin_paths::JoinPath(
+        pinyin_paths::JoinPath(staging, L"bin"),
+        pinyin_platform::ArchitectureDirectoryName(platform.native_architecture));
+    if (!DirectoryExists(binSource)) {
+        error = L"安装包缺少当前系统架构的程序文件: " + binSource;
+        return false;
+    }
+
+    if (!CopyStagingTree(staging, installDir, sink, 38, 54, error,
+                         UseCommonStagingPath)) {
+        return false;
+    }
+    if (!CopyStagingTree(binSource, installDir, sink, 54, 62, error,
+                         FlattenStagingPath)) {
+        return false;
+    }
+
+    const std::vector<std::wstring> components =
+        pinyin_platform::RequiredInputComponentNames(platform);
+    const int componentSpan = components.empty() ? 0 : 8 / (int)components.size();
+    int componentIndex = 0;
+    for (const std::wstring& name : components) {
+        const std::wstring source = pinyin_paths::JoinPath(staging, name);
+        const std::wstring target = pinyin_paths::JoinPath(installDir, name);
+        if (!FileExists(source)) {
+            error = L"安装包缺少组件: " + name;
+            return false;
+        }
+        SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (!CopyFileW(source.c_str(), target.c_str(), FALSE)) {
+            error = L"复制输入法组件失败: " + name + L" (" +
+                    FormatError(GetLastError()) + L")";
+            return false;
+        }
+        componentIndex += 1;
+        sink(62 + componentIndex * componentSpan, L"正在部署输入法组件...", name);
+    }
+    return true;
 }
 
 bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
@@ -408,7 +507,10 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     if (installDir.size() >= MAX_PATH) { error = L"安装路径过长"; return false; }
     if (installDir.size() <= 3) { error = L"不能直接安装到磁盘根目录"; return false; }
 
-    sink(3, L"正在检查安装环境...", L"管理员权限检查通过");
+    const pinyin_platform::PlatformInfo platform = pinyin_platform::CurrentPlatform();
+    sink(3, L"正在检查安装环境...",
+         std::wstring(L"管理员权限检查通过；目标架构: ") +
+             pinyin_platform::ArchitectureDirectoryName(platform.native_architecture));
     std::wstring dataDetail;
     if (!PrepareProgramData(&dataDetail)) { error = dataDetail; return false; }
 
@@ -476,14 +578,21 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
             return false;
         }
     }
-    const std::wstring legacyImeInstalled = pinyin_tsf::LegacyImeInstalledPath();
-    if (HasPendingFileRenameOperationsForPath(legacyImeInstalled)) {
-        error = L"Windows 已安排在下次重启时替换或删除 "
-                L"“" + legacyImeInstalled + L"”。\n\n"
-                L"为避免旧的重启任务删除新版本 IMM32 输入法，安装已停止；"
-                L"请先重启 Windows，再重新运行安装程序。";
-        CleanupStaging(staging);
-        return false;
+    std::vector<std::wstring> legacyImePaths;
+    const std::wstring legacyImeDirectory = pinyin_tsf::LegacyImeSystemDirectory();
+    for (const wchar_t* name : {pinyin_platform::kImeX86,
+                                pinyin_platform::kLegacyIme32,
+                                pinyin_platform::kOlderIme32}) {
+        const std::wstring path = pinyin_paths::JoinPath(legacyImeDirectory, name);
+        if (HasPendingFileRenameOperationsForPath(path)) {
+            error = L"Windows 已安排在下次重启时替换或删除 "
+                    L"“" + path + L"”。\n\n"
+                    L"为避免旧的重启任务删除新版本 IMM32 输入法，安装已停止；"
+                    L"请先重启 Windows，再重新运行安装程序。";
+            CleanupStaging(staging);
+            return false;
+        }
+        if (FileExists(path)) legacyImePaths.push_back(path);
     }
 
     RestartManagerSession restartManager;
@@ -507,8 +616,8 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         // War3 and other 32-bit legacy hosts load the IME from SysWOW64, not
         // from the Program Files copy. Track that path too so a running game
         // cannot leave the replacement file locked or pending reboot deletion.
-        if (FileExists(legacyImeInstalled)) {
-            lockedResources.push_back(legacyImeInstalled);
+        for (const std::wstring& legacyImePath : legacyImePaths) {
+            lockedResources.push_back(legacyImePath);
         }
 
         if (!restartManager.Open(lockedResources)) {
@@ -581,7 +690,7 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         return false;
     }
 
-    if (!CopyStagingTree(staging, installDir, sink, 38, 70, error)) {
+    if (!DeployStagedPayload(staging, installDir, platform, sink, error)) {
         CleanupStaging(staging);
         return false;
     }
@@ -594,6 +703,12 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     };
     if (!FileExists(appExe)) {
         return failInstall(L"安装后缺少 PinyinIME.exe");
+    }
+    for (const std::wstring& name :
+         pinyin_platform::RequiredInputComponentNames(platform)) {
+        if (!FileExists(pinyin_paths::JoinPath(installDir, name))) {
+            return failInstall(L"安装后缺少 " + name);
+        }
     }
 
     if (createStartMenu || createDesktop) {

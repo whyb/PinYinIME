@@ -27,9 +27,9 @@ BEGIN
             VALUE "CompanyName", "PinyinIME Project"
             VALUE "FileDescription", "极简拼音输入法 IMM32 兼容模块"
             VALUE "FileVersion", PINYINIME_VERSION_STRING
-            VALUE "InternalName", "PinyinIMEIMM32"
+            VALUE "InternalName", "PinyinIMEIMMx86"
             VALUE "LegalCopyright", "https://github.com/whyb/PinYinIME"
-            VALUE "OriginalFilename", "PinyinIMEIMM32.ime"
+            VALUE "OriginalFilename", "PinyinIMEIMMx86.ime"
             VALUE "ProductName", "极简拼音输入法"
             VALUE "ProductVersion", PINYINIME_VERSION_STRING
             VALUE "Comments", "极简、开源、无需联网的 Windows 拼音输入法"
