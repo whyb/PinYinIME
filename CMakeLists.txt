@@ -1741,6 +1741,31 @@ set_target_properties(test_legacy_ime_registration PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
+# The setup process itself may have the previous IME DLL loaded. It must be a
+# protected Restart Manager process and switch to the reboot path, never spin
+# trying to terminate its own PID.
+add_executable(test_installer_restart_policy
+    test/test_installer_restart_policy.cpp
+    installer/installer_common.h
+)
+
+target_include_directories(test_installer_restart_policy PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/installer
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_installer_restart_policy PRIVATE
+    kernel32 user32 advapi32 shell32 ole32 rstrtmgr comctl32 userenv
+)
+
+set_target_properties(test_installer_restart_policy PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 add_executable(test_service_log
     test/test_service_log.cpp
     service/service_log.h

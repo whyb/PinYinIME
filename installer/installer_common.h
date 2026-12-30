@@ -1214,8 +1214,14 @@ enum class ProcessTerminationOutcome { Terminated, AlreadyExited, Failed };
 inline ProcessTerminationOutcome TerminateRestartManagerProcess(
         const RM_PROCESS_INFO& processInfo) {
     const DWORD processId = processInfo.Process.dwProcessId;
-    if (processId == 0 || processId == GetCurrentProcessId()) {
+    if (processId == 0) {
         return ProcessTerminationOutcome::AlreadyExited;
+    }
+    // A live protected process (normally the installer itself) must never be
+    // reported as already exited. Callers that reach this point should fall
+    // back to the reboot path instead of spinning forever.
+    if (processId == GetCurrentProcessId()) {
+        return ProcessTerminationOutcome::Failed;
     }
 
     HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION |
@@ -1272,6 +1278,75 @@ inline ProcessTerminationResult ForceTerminateOccupiedProcesses(
         }
     }
     return result;
+}
+
+inline bool IsProductInstallerProcessPath(const std::wstring& path) {
+    if (path.empty()) return false;
+    const std::wstring name = Lower(FileName(path));
+    return name == L"installer.exe" || name == L"uninstaller.exe" ||
+           name.rfind(L"pinyinime-setup-", 0) == 0 ||
+           name.rfind(L"pinyinime-uninstall", 0) == 0;
+}
+
+inline std::set<DWORD> CollectProtectedRestartManagerProcessIds() {
+    std::set<DWORD> protectedIds;
+    const DWORD currentId = GetCurrentProcessId();
+    protectedIds.insert(currentId);
+
+    std::wstring currentImage;
+    std::vector<wchar_t> currentBuffer(MAX_PATH);
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(
+            nullptr, currentBuffer.data(), static_cast<DWORD>(currentBuffer.size()));
+        if (length == 0) break;
+        if (length < currentBuffer.size() - 1) {
+            currentImage.assign(currentBuffer.data(), length);
+            break;
+        }
+        currentBuffer.resize(currentBuffer.size() * 2);
+    }
+
+    std::vector<std::pair<DWORD, DWORD>> parents;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry = {};
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                parents.emplace_back(entry.th32ProcessID, entry.th32ParentProcessID);
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+    }
+
+    // Protect other live copies of this exact setup executable.
+    if (!currentImage.empty()) {
+        for (const auto& item : parents) {
+            if (item.first == currentId) continue;
+            const std::wstring image = ExecutablePathForProcess(item.first);
+            if (!image.empty() && _wcsicmp(image.c_str(), currentImage.c_str()) == 0) {
+                protectedIds.insert(item.first);
+            }
+        }
+    }
+
+    // Protect a setup/uninstaller parent chain, but never treat explorer.exe
+    // (the normal interactive parent) as protected.
+    DWORD cursor = currentId;
+    for (int depth = 0; depth < 16; ++depth) {
+        DWORD parent = 0;
+        for (const auto& item : parents) {
+            if (item.first == cursor) {
+                parent = item.second;
+                break;
+            }
+        }
+        if (parent == 0 || parent == cursor || protectedIds.count(parent) != 0) break;
+        const std::wstring image = ExecutablePathForProcess(parent);
+        if (IsProductInstallerProcessPath(image)) protectedIds.insert(parent);
+        cursor = parent;
+    }
+    return protectedIds;
 }
 
 enum class OwnProcessKind { None, DictionaryService, OtherImeExecutable };
@@ -1557,6 +1632,7 @@ public:
     enum class Resolution {
         Proceed,
         ContinueWithPendingReboot,
+        RebootRequiredBeforeInstall,
         RebootCleanup,
         Cancelled,
         Failed
@@ -1585,7 +1661,10 @@ public:
                 return Resolution::Failed;
             }
 
+            const std::set<DWORD> protectedIds =
+                CollectProtectedRestartManagerProcessIds();
             std::vector<RM_PROCESS_INFO> relevant;
+            bool protectedProcessOccupied = false;
             for (const auto& process : processes) {
                 // The running uninstaller always owns its own executable. It must
                 // never block the UI; its file is scheduled for reboot cleanup by
@@ -1602,7 +1681,21 @@ public:
                         process.Process.ProcessStartTime) == ProcessIdentityState::Gone) {
                     continue;
                 }
+                // A setup process can have the old input method DLL loaded into
+                // itself. It must never be force-terminated or treated as a
+                // make-work loop: switch directly to the reboot path without a
+                // user prompt or any attempt to close protected processes.
+                if (protectedIds.count(process.Process.dwProcessId) != 0) {
+                    protectedProcessOccupied = true;
+                    continue;
+                }
                 relevant.push_back(process);
+            }
+            if (protectedProcessOccupied) {
+                CloseRestartManagerSession(session);
+                return uninstallMode
+                    ? Resolution::RebootCleanup
+                    : Resolution::RebootRequiredBeforeInstall;
             }
             if (!uninstallMode && autoClose && !autoClose->directories.empty()) {
                 const OwnProcessTerminationResult own =

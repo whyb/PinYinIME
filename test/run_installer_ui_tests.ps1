@@ -176,6 +176,11 @@ try {
     Assert-Test ($source.Contains('CaptureExplorerRestartTargets') -and $source.Contains('DuplicateTokenEx')) 'Installer captures explorer user identity before termination'
     Assert-Test ($source.Contains('CreateProcessAsUserW') -and $source.Contains('CreateProcessWithTokenW')) 'Installer relaunches explorer using captured identity'
     Assert-Test ($source.Contains('GetWindowsDirectoryW') -and -not ($source -match '(?i)C:\\Windows\\explorer\.exe')) 'Explorer path is resolved without assuming C:'
+    Assert-Test ($source.Contains('CollectProtectedRestartManagerProcessIds') -and $source.Contains('protectedProcessOccupied')) 'Restart Manager identifies protected installer processes before termination'
+    $protectedBranch = $source.IndexOf('if (protectedProcessOccupied)')
+    $replacementDialog = $source.IndexOf('TASKDIALOG_BUTTON replacementButtons[]')
+    Assert-Test ($protectedBranch -gt 0 -and $protectedBranch -lt $replacementDialog) 'Protected installer self-lock bypasses every force-close prompt'
+    Assert-Test ($source.Contains('Resolution::RebootRequiredBeforeInstall')) 'Restart Manager exposes a dedicated reboot-before-install result'
     $installerSource = [IO.File]::ReadAllText((Join-Path $repo 'installer\installer.cpp'), [Text.Encoding]::UTF8)
     Assert-Test ($installerSource.Contains('立即重启计算机') -and $installerSource.Contains('稍后重启')) 'Installer exposes reboot-now and reboot-later preview actions'
     Assert-Test ($installerSource.Contains('ExitWindowsEx')) 'Installer implements immediate Windows restart'
@@ -183,8 +188,13 @@ try {
     Assert-Test ($installerSource.Contains('allowRebootCleanup = false')) 'Replacement install refuses reboot-pending cleanup before copying new files'
     Assert-Test ($installerSource.Contains('HasPendingFileRenameOperationsForDirectory')) 'Replacement install blocks stale pending file operations'
     Assert-Test ($installerSource.Contains('restartManager.Resolve(owner, L"替换安装"') -and $installerSource.Contains('true /*replacementMode*/')) 'Replacement install resolves one explicit uninstall-first prompt'
-    Assert-Test (-not $installerSource.Contains('State::PendingReboot')) 'Replacement installer no longer enters PendingReboot half-install state'
+    Assert-Test ($installerSource.Contains('RebootRequiredBeforeInstall') -and $installerSource.Contains('StageInstallForReboot')) 'Self-locked replacement install switches to the reboot staging path'
+    Assert-Test ($installerSource.Contains('State::PendingReboot') -and $installerSource.Contains('MOVEFILE_DELAY_UNTIL_REBOOT')) 'Reboot staging persists PendingReboot and registers delayed replacement'
     Assert-Test (-not $installerSource.Contains('StageCoreGroupForReboot')) 'Replacement installer no longer stages mixed core groups'
+    $tsfSource = [IO.File]::ReadAllText((Join-Path $repo 'shared\tsf_registration.h'), [Text.Encoding]::UTF8)
+    Assert-Test (-not $tsfSource.Contains('SetLegacyImeAsUserDefault') -and -not $tsfSource.Contains('PromoteLegacyImeUserProfile')) 'Registration never promotes IMM32 above the user input-method profile'
+    Assert-Test (-not $tsfSource.Contains('KLF_ACTIVATE') -and -not $installerSource.Contains('ActivateLegacyImeForCurrentSession')) 'Installer never activates IMM32 in the current user session'
+    Assert-Test ($tsfSource.Contains('InvokeInstallLayoutOrTip(klid, 0u)') -and $tsfSource.Contains('EnsurePreloadEntry(klid)')) 'Registration only adds the layout to the available input-method list'
     $uninstallFlowSource = [IO.File]::ReadAllText((Join-Path $repo 'installer\uninstall_flow.h'), [Text.Encoding]::UTF8)
     $deleteStart = $uninstallFlowSource.IndexOf('DeleteTreeWithRebootFallback(installDir')
     $uninstallerRestart = $uninstallFlowSource.IndexOf('restartManager.RestartApplications()')
