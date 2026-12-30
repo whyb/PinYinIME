@@ -170,7 +170,7 @@ bool RunPostRebootRegistration(const std::wstring& installDir) {
     }
     const std::wstring commandLine =
         pinyin_paths::QuoteCommandLineArgument(maintenance) +
-        L" --maintenance-register-files --install-dir " +
+        L" --maintenance-register-files-machine --install-dir " +
         pinyin_paths::QuoteCommandLineArgument(normalizedDir);
     LOG("Running post-reboot maintenance registration: %ls",
         commandLine.c_str());
@@ -334,14 +334,20 @@ bool FinalizeInstallStateBeforePublish(bool dictionaryVersionVerified,
                      error.c_str());
         return false;
     }
-    if (!RunPostRebootRegistration(installDir)) {
-        LOG_CRITICAL("FAIL: pending install files verified, but post-reboot registration failed");
-        return false;
+    const bool registrationOk = RunPostRebootRegistration(installDir);
+    if (!registrationOk) {
+        // The staged upgrade did not unregister the working input method.
+        // Never let a secondary machine-registration refresh block the
+        // dictionary service and leave the user with no usable IME.
+        LOG("WARN: post-reboot registration refresh failed; "
+            "verified files and dictionary will still start the service");
     }
 
     record.state = install_state::State::RebootCompleted;
     record.detail = pinyin_paths::Utf8FromWide(
-        L"待替换文件、词库版本与服务发布前校验均已通过");
+        registrationOk
+            ? L"待替换文件、词库版本与服务发布前校验均已通过"
+            : L"待替换文件、词库版本已通过；启动后注册刷新有警告");
     if (!install_state::Save(record, statePath, &error)) {
         LOG("WARN: could not record RebootCompleted install state: %ls", error.c_str());
         return true;

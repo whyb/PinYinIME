@@ -326,6 +326,43 @@ inline bool RegisterInstallationFilesOnly(const std::wstring& installDirectory,
     return true;
 }
 
+// System-service recovery path: refresh machine-wide TSF/COM state and the
+// IMM32 image without touching the signed-in user's HKCU input profile.
+inline bool RegisterInstallationFilesMachineOnly(
+        const std::wstring& installDirectory,
+        std::wstring* detail = nullptr) {
+    const std::wstring installDir = NormalizeDirectory(installDirectory);
+    const auto components =
+        pinyin_platform::RequiredInputComponentNames(pinyin_platform::CurrentPlatform());
+    for (const std::wstring& name : components) {
+        if (!FileExists(pinyin_paths::JoinPath(installDir, name))) {
+            if (detail) *detail = L"找不到 " + name;
+            return false;
+        }
+    }
+    if (!EnsureRuntimeDefaults(detail)) return false;
+
+    const TsfRegistrationResult registration =
+        RegisterTsfInstallationMachineOnly(installDir);
+    if (TsfRegistrationFailed(registration)) {
+        AppendLog(L"Machine TSF registration refresh failed: " +
+                  TsfRegistrationSummary(registration));
+        if (detail) *detail = L"系统级 COM / TSF 注册刷新失败";
+        return false;
+    }
+    if (FAILED(registration.legacy) || registration.legacy == S_FALSE) {
+        AppendLog(L"WARN: IMM32 image refresh incomplete: " +
+                  std::to_wstring(static_cast<unsigned long>(registration.legacy)));
+    }
+    if (!ServiceManager::installAutoStart(installDir)) {
+        if (detail) *detail = L"创建开机启动任务失败";
+        return false;
+    }
+    if (detail) *detail = L"系统级 COM / TSF 注册和开机任务已刷新";
+    AppendLog(L"Machine registration files completed");
+    return true;
+}
+
 inline bool RegisterInstallation(const std::wstring& installDirectory,
                                  std::wstring* detail = nullptr) {
     const std::wstring installDir = NormalizeDirectory(installDirectory);
@@ -382,6 +419,7 @@ inline int RunMaintenanceCommand(int argc, wchar_t** argv) {
     if (command == L"--maintenance-compile-dict") ok = CompileDictionary(installDir, &detail);
     else if (command == L"--maintenance-register") ok = RegisterInstallation(installDir, &detail);
     else if (command == L"--maintenance-register-files") ok = RegisterInstallationFilesOnly(installDir, &detail);
+    else if (command == L"--maintenance-register-files-machine") ok = RegisterInstallationFilesMachineOnly(installDir, &detail);
     else if (command == L"--maintenance-unregister") ok = UnregisterInstallation(installDir, &detail);
     else if (command == L"--maintenance-stop-service") ok = StopDictionaryService(&detail);
     else return -1;

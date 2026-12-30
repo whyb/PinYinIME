@@ -106,6 +106,45 @@ inline TsfRegistrationResult RegisterTsfInstallation(
     return result;
 }
 
+// Refresh only machine-wide COM/CTF registration and the installed IMM32 image.
+// This is safe to run from the SYSTEM dictionary service during recovery from
+// a legacy PendingReboot state because it never writes HKCU, InputMethodOverride,
+// or the interactive user's keyboard-layout profile.
+inline TsfRegistrationResult RegisterTsfInstallationMachineOnly(
+    const std::wstring& installDirectory) {
+    TsfRegistrationResult result;
+    const auto& platform = pinyin_platform::CurrentPlatform();
+    const std::wstring ime = pinyin_registration_detail::ResolveExisting(
+        installDirectory, {pinyin_platform::kImeX86, pinyin_platform::kLegacyIme32});
+    result.legacyRequired = false;
+
+    if (platform.native_architecture == pinyin_platform::Architecture::X86) {
+        const std::wstring dll = pinyin_registration_detail::ResolveExisting(
+            installDirectory,
+            {pinyin_platform::kTsfDllX86, pinyin_platform::kLegacyTsfDll32});
+        result.primaryRequired = true;
+        result.primary = pinyin_registration_detail::RegisterTsfView(dll, false);
+        result.wow32 = S_FALSE;
+    } else {
+        const std::wstring primaryDll = pinyin_paths::JoinPath(
+            installDirectory, pinyin_platform::PrimaryTsfDllName(platform));
+        const std::wstring x86Dll = pinyin_registration_detail::ResolveExisting(
+            installDirectory,
+            {pinyin_platform::kTsfDllX86, pinyin_platform::kLegacyTsfDll32});
+        result.primaryRequired = true;
+        result.wow32Required = true;
+        result.primary = pinyin_registration_detail::RegisterTsfView(primaryDll, false);
+        result.wow32 = pinyin_registration_detail::RegisterTsfView(x86Dll, true);
+    }
+
+    if (ime.empty()) {
+        result.legacy = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    } else {
+        result.legacy = pinyin_tsf::EnsureLegacyImeFileInstalled(ime);
+    }
+    return result;
+}
+
 // Unregister the native view through the current process and the x86 view
 // through the WOW64 registration host. Cleanup is attempted even if a newer
 // name has replaced an older installed DLL name.

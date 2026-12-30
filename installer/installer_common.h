@@ -16,6 +16,7 @@
 #include <set>
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <fstream>
 #include <functional>
 #include <utility>
@@ -48,6 +49,107 @@ inline std::wstring Lower(std::wstring value) {
 inline std::wstring NormalizeDir(std::wstring path) {
     while (!path.empty() && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
     return path;
+}
+
+struct DeferredInstallerOptions {
+    bool requested = false;
+    DWORD waitPid = 0;
+    std::wstring installDir;
+    bool createStartMenu = true;
+    bool createDesktop = true;
+};
+
+inline std::wstring BuildDeferredInstallerCommandLine(
+        const std::wstring& executable,
+        DWORD waitPid,
+        const std::wstring& installDir,
+        bool createStartMenu,
+        bool createDesktop) {
+    std::wstring command = pinyin_paths::QuoteCommandLineArgument(executable);
+    command += L" --deferred-replace --wait-pid ";
+    command += std::to_wstring(waitPid);
+    command += L" --install-dir ";
+    command += pinyin_paths::QuoteCommandLineArgument(NormalizeDir(installDir));
+    command += createStartMenu ? L" --start-menu 1" : L" --start-menu 0";
+    command += createDesktop ? L" --desktop 1" : L" --desktop 0";
+    return command;
+}
+
+inline bool ParseDeferredInstallerCommandLine(
+        const std::wstring& commandLine,
+        DeferredInstallerOptions* options,
+        std::wstring* error = nullptr) {
+    if (!options) return false;
+    *options = DeferredInstallerOptions{};
+    if (error) error->clear();
+    if (commandLine.empty()) return true;
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(commandLine.c_str(), &argc);
+    if (!argv) {
+        if (error) *error = L"无法解析更新进程命令行";
+        return false;
+    }
+
+    auto parseBool = [](const std::wstring& value, bool* output) {
+        if (!output) return false;
+        if (value == L"1" || value == L"true" || value == L"yes") {
+            *output = true;
+            return true;
+        }
+        if (value == L"0" || value == L"false" || value == L"no") {
+            *output = false;
+            return true;
+        }
+        return false;
+    };
+
+    bool sawWaitPid = false;
+    bool sawInstallDir = false;
+    bool parseOk = true;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring arg = argv[i] ? argv[i] : L"";
+        if (arg == L"--deferred-replace") {
+            options->requested = true;
+        } else if (arg == L"--wait-pid" && i + 1 < argc) {
+            const std::wstring value = argv[++i] ? argv[i] : L"";
+            wchar_t* end = nullptr;
+            const unsigned long long parsed = wcstoull(value.c_str(), &end, 10);
+            if (value.empty() || end == value.c_str() || *end != L'\0' ||
+                parsed == 0 || parsed > (std::numeric_limits<DWORD>::max)()) {
+                parseOk = false;
+                break;
+            }
+            options->waitPid = static_cast<DWORD>(parsed);
+            sawWaitPid = true;
+        } else if (arg == L"--install-dir" && i + 1 < argc) {
+            options->installDir = NormalizeDir(argv[++i] ? argv[i] : L"");
+            sawInstallDir = true;
+        } else if (arg == L"--start-menu" && i + 1 < argc) {
+            if (!parseBool(argv[++i] ? argv[i] : L"", &options->createStartMenu)) {
+                parseOk = false;
+                break;
+            }
+        } else if (arg == L"--desktop" && i + 1 < argc) {
+            if (!parseBool(argv[++i] ? argv[i] : L"", &options->createDesktop)) {
+                parseOk = false;
+                break;
+            }
+        }
+    }
+    LocalFree(argv);
+
+    if (!parseOk) {
+        if (error) *error = L"后台更新进程参数无效";
+        return false;
+    }
+    if (!options->requested) return true;
+    if (!sawWaitPid || !sawInstallDir || options->installDir.empty() ||
+        options->installDir.size() <= 3) {
+        if (error) *error = L"后台更新进程缺少有效的等待进程号或安装目录";
+        return false;
+    }
+    return true;
 }
 
 inline std::wstring FileName(const std::wstring& path) {
@@ -1632,7 +1734,7 @@ public:
     enum class Resolution {
         Proceed,
         ContinueWithPendingReboot,
-        RebootRequiredBeforeInstall,
+        DeferredReplacementRequired,
         RebootCleanup,
         Cancelled,
         Failed
@@ -1664,6 +1766,7 @@ public:
             const std::set<DWORD> protectedIds =
                 CollectProtectedRestartManagerProcessIds();
             std::vector<RM_PROCESS_INFO> relevant;
+            bool selfProtectedOccupied = false;
             bool protectedProcessOccupied = false;
             for (const auto& process : processes) {
                 // The running uninstaller always owns its own executable. It must
@@ -1681,21 +1784,30 @@ public:
                         process.Process.ProcessStartTime) == ProcessIdentityState::Gone) {
                     continue;
                 }
-                // A setup process can have the old input method DLL loaded into
-                // itself. It must never be force-terminated or treated as a
-                // make-work loop: switch directly to the reboot path without a
-                // user prompt or any attempt to close protected processes.
                 if (protectedIds.count(process.Process.dwProcessId) != 0) {
+                    // The current process can never terminate itself. In normal
+                    // UI mode hand off to a headless installer; in headless
+                    // silentForce mode a stale copy of the setup can be treated
+                    // like any other occupying process, exactly as the v0.1.5
+                    // force-close flow did.
+                    if (process.Process.dwProcessId == GetCurrentProcessId()) {
+                        selfProtectedOccupied = true;
+                        continue;
+                    }
+                    if (silentForce) {
+                        relevant.push_back(process);
+                        continue;
+                    }
                     protectedProcessOccupied = true;
                     continue;
                 }
                 relevant.push_back(process);
             }
-            if (protectedProcessOccupied) {
+            if (selfProtectedOccupied || protectedProcessOccupied) {
                 CloseRestartManagerSession(session);
                 return uninstallMode
                     ? Resolution::RebootCleanup
-                    : Resolution::RebootRequiredBeforeInstall;
+                    : Resolution::DeferredReplacementRequired;
             }
             if (!uninstallMode && autoClose && !autoClose->directories.empty()) {
                 const OwnProcessTerminationResult own =
@@ -2102,86 +2214,6 @@ inline bool ScheduleDeleteOnReboot(const std::wstring& path) {
     return MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT) != FALSE;
 }
 
-inline bool IsCoreRuntimeFile(const std::wstring& relativePath) {
-    const std::wstring name = FileName(relativePath);
-    return pinyin_platform::IsKnownTsfOrImeName(name) ||
-           _wcsicmp(name.c_str(), L"PinyinIME.exe") == 0 ||
-           _wcsicmp(name.c_str(), L"PinyinIMEDictService.exe") == 0 ||
-           _wcsicmp(name.c_str(), L"dict_compiler.exe") == 0 ||
-           _wcsicmp(name.c_str(), L"uninstaller.exe") == 0;
-}
-
-// Stages one replacement in the same volume and asks Windows to apply it before
-// the next boot. The caller records every staged file so a later boot can prove
-// that the complete core component group was updated.
-inline bool StageFileForReboot(const std::wstring& source,
-                               const std::wstring& target,
-                               const std::wstring& pendingRoot,
-                               const std::wstring& relativePath,
-                               bool renameAlreadyRegistered,
-                               bool& rebootRequired,
-                               std::vector<install_state::PendingFile>* pendingFiles) {
-    EnsureDirectory(target.substr(0, target.find_last_of(L"\\/")));
-    SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_NORMAL);
-    const std::wstring pending = pinyin_paths::JoinPath(pendingRoot, relativePath);
-    EnsureDirectory(pending.substr(0, pending.find_last_of(L"\\/")));
-    SetFileAttributesW(pending.c_str(), FILE_ATTRIBUTE_NORMAL);
-    // Replacing an already-registered pending source must be atomic: a failed
-    // reinstall must never truncate the file that reboot will move.
-    const std::wstring tempPending = pending + L".tmp-" +
-        std::to_wstring(GetCurrentProcessId()) + L"-" +
-        std::to_wstring(GetTickCount64());
-    DeleteFileW(tempPending.c_str());
-    if (!CopyFileW(source.c_str(), tempPending.c_str(), FALSE)) return false;
-
-    install_state::PendingFile fingerprint;
-    std::wstring fingerprintError;
-    if (!install_state::ComputeFileFingerprint(tempPending, &fingerprint, &fingerprintError)) {
-        DeleteFileW(tempPending.c_str());
-        return false;
-    }
-    fingerprint.relative_path = pinyin_paths::Utf8FromWide(relativePath);
-    if (fingerprint.relative_path.empty()) {
-        DeleteFileW(tempPending.c_str());
-        return false;
-    }
-    if (!MoveFileExW(tempPending.c_str(), pending.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tempPending.c_str());
-        return false;
-    }
-    if (!renameAlreadyRegistered &&
-        !MoveFileExW(pending.c_str(), target.c_str(),
-            MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(pending.c_str());
-        return false;
-    }
-
-    rebootRequired = true;
-    if (pendingFiles) pendingFiles->push_back(std::move(fingerprint));
-    return true;
-}
-
-inline bool CopyFileWithRebootFallback(
-        const std::wstring& source,
-        const std::wstring& target,
-        const std::wstring& pendingRoot,
-        const std::wstring& relativePath,
-        bool deferForReboot,
-        bool renameAlreadyRegistered,
-        bool& rebootRequired,
-        std::vector<install_state::PendingFile>* pendingFiles) {
-    if (!deferForReboot) {
-        EnsureDirectory(target.substr(0, target.find_last_of(L"\\/")));
-        SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_NORMAL);
-        // A direct replacement is an all-or-nothing contract. Never silently
-        // turn a sharing violation into a pending-reboot installation.
-        return CopyFileW(source.c_str(), target.c_str(), FALSE) != FALSE;
-    }
-
-    return StageFileForReboot(source, target, pendingRoot, relativePath,
-                              renameAlreadyRegistered, rebootRequired, pendingFiles);
-}
 inline bool DirectoryScheduleFailureIsFatal(bool hasPendingDescendant) {
     return !hasPendingDescendant;
 }
@@ -2309,6 +2341,15 @@ inline bool DeleteTreeImmediately(const std::wstring& directory,
 }
 
 inline std::wstring NormalizePendingOperationPath(std::wstring path) {
+    // Some Windows servicing paths prefix delete entries with "*1" (or a
+    // similar numeric marker). The marker is not part of the filesystem path.
+    if (path.size() >= 2 && path[0] == L'*') {
+        size_t digits = 1;
+        while (digits < path.size() && path[digits] >= L'0' && path[digits] <= L'9') {
+            ++digits;
+        }
+        if (digits > 1) path.erase(0, digits);
+    }
     if (path.rfind(L"\\??\\", 0) == 0) {
         path.erase(0, 4);
     } else if (path.rfind(L"\\\\?\\", 0) == 0) {
@@ -2317,14 +2358,78 @@ inline std::wstring NormalizePendingOperationPath(std::wstring path) {
     return path;
 }
 
+// Parse the raw PendingFileRenameOperations value by its registry byte length.
+// Unlike a normal REG_MULTI_SZ, this value legitimately contains empty
+// destination strings for delete operations; stopping at the first empty
+// string would miss all later operations.
+inline std::vector<std::wstring> ParsePendingFileRenameOperations(
+        const wchar_t* buffer, size_t chars) {
+    std::vector<std::wstring> entries;
+    if (!buffer || chars == 0) return entries;
+    entries.reserve(chars / 8 + 1);
+    size_t offset = 0;
+    while (offset < chars) {
+        size_t length = 0;
+        while (offset + length < chars && buffer[offset + length] != L'\0') {
+            ++length;
+        }
+        if (length == 0) {
+            bool hasMoreData = false;
+            for (size_t i = offset + 1; i < chars; ++i) {
+                if (buffer[i] != L'\0') {
+                    hasMoreData = true;
+                    break;
+                }
+            }
+            if (!hasMoreData) break;
+            entries.emplace_back();
+            ++offset;
+            continue;
+        }
+        entries.emplace_back(buffer + offset, length);
+        offset += length + 1;
+    }
+    // A trailing delete operation (source + empty destination) often ends at
+    // the REG_MULTI_SZ double NUL, so its empty destination is not emitted by
+    // the loop above. Restore the missing pair slot.
+    if (entries.size() % 2 != 0) entries.emplace_back();
+    return entries;
+}
+
+inline bool PendingFileRenameOperationsMatch(
+        const std::vector<std::wstring>& entries,
+        const std::wstring& targetPath,
+        bool directoryPrefix) {
+    const std::wstring normalized = Lower(NormalizeDir(targetPath));
+    if (normalized.empty()) return false;
+
+    auto matches = [&](const std::wstring& raw) {
+        if (raw.empty()) return false;
+        const std::wstring path = Lower(NormalizeDir(
+            NormalizePendingOperationPath(raw)));
+        if (!directoryPrefix) return path == normalized;
+        if (path.size() < normalized.size()) return false;
+        if (path.compare(0, normalized.size(), normalized) != 0) return false;
+        if (path.size() == normalized.size()) return true;
+        const wchar_t next = path[normalized.size()];
+        return next == L'\\' || next == L'/';
+    };
+
+    for (size_t i = 0; i + 1 < entries.size(); i += 2) {
+        if (matches(entries[i]) || matches(entries[i + 1])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // PendingFileRenameOperations survives across reboots and can delete or
 // overwrite a newly installed file later. Before reusing an installation
 // directory, refuse to continue if Windows still has a delayed operation that
 // targets any path below it.
 inline bool HasPendingFileRenameOperationsMatching(
         const std::wstring& targetPath, bool directoryPrefix) {
-    const std::wstring normalized = Lower(NormalizeDir(targetPath));
-    if (normalized.empty()) return false;
+    if (NormalizeDir(targetPath).empty()) return false;
 
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
@@ -2353,35 +2458,9 @@ inline bool HasPendingFileRenameOperationsMatching(
 
     const size_t chars = std::min<size_t>(
         buffer.size(), static_cast<size_t>(actualBytes / sizeof(wchar_t)));
-    std::vector<std::wstring> entries;
-    size_t offset = 0;
-    while (offset < chars && buffer[offset] != L'\0') {
-        size_t length = 0;
-        while (offset + length < chars && buffer[offset + length] != L'\0') {
-            ++length;
-        }
-        entries.emplace_back(buffer.data() + offset, length);
-        offset += length + 1;
-    }
-
-    auto matches = [&](const std::wstring& raw) {
-        if (raw.empty()) return false;
-        const std::wstring path = Lower(NormalizeDir(
-            NormalizePendingOperationPath(raw)));
-        if (!directoryPrefix) return path == normalized;
-        if (path.size() < normalized.size()) return false;
-        if (path.compare(0, normalized.size(), normalized) != 0) return false;
-        if (path.size() == normalized.size()) return true;
-        const wchar_t next = path[normalized.size()];
-        return next == L'\\' || next == L'/';
-    };
-
-    for (size_t i = 0; i + 1 < entries.size(); i += 2) {
-        if (matches(entries[i]) || matches(entries[i + 1])) {
-            return true;
-        }
-    }
-    return false;
+    return PendingFileRenameOperationsMatch(
+        ParsePendingFileRenameOperations(buffer.data(), chars),
+        targetPath, directoryPrefix);
 }
 
 inline bool HasPendingFileRenameOperationsForDirectory(
