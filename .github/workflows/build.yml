@@ -60,21 +60,28 @@ jobs:
       - name: Verify WhybPinyinDict submodule
         shell: pwsh
         run: |
-          $required = @("README.md", "LICENSE", "Game.tsv", "ComputerScience.tsv")
+          $required = @(
+            "README.md", "LICENSE", "Game.tsv", "ComputerScience.tsv", "pinyin_typo.tsv"
+          )
           foreach ($file in $required) {
             if (!(Test-Path (Join-Path "WhybPinyinDict" $file))) {
               throw "missing WhybPinyinDict resource: $file"
             }
           }
           $tsv = @(Get-ChildItem "WhybPinyinDict" -Filter *.tsv)
-          if ($tsv.Count -ne 49) {
-            throw "WhybPinyinDict must contain exactly 49 TSV files (found $($tsv.Count))"
+          $professionalTsv = @($tsv | Where-Object { $_.Name -ne "pinyin_typo.tsv" })
+          if ($professionalTsv.Count -ne 49) {
+            throw "WhybPinyinDict must contain exactly 49 professional TSV files (found $($professionalTsv.Count))"
           }
-          foreach ($file in $tsv) {
+          foreach ($file in $professionalTsv) {
             $header = Get-Content $file.FullName -TotalCount 1
             if ($header -ne "word`tpinyin") {
-              throw "invalid TSV header in $($file.Name): $header"
+              throw "invalid professional TSV header in $($file.Name): $header"
             }
+          }
+          $typoHeader = Get-Content "WhybPinyinDict\pinyin_typo.tsv" -TotalCount 1
+          if ($typoHeader -ne "correct`twrong") {
+            throw "invalid pinyin_typo.tsv header: $typoHeader"
           }
 
       - name: Verify runtime dictionaries
