@@ -545,6 +545,9 @@ inline constexpr wchar_t kLegacyImeMarkerValue[] = L"PinyinIMEIMM32";
 inline constexpr wchar_t kLegacyImeInstalledFileValue[] =
     L"PinyinIMEIMM32InstalledFile";
 inline constexpr wchar_t kLegacyImeOldMarkerValue[] = L"PinyinIMELegacyIme";
+inline constexpr wchar_t kLegacyImeMigrationValue[] =
+    L"PinyinIMEIMMMigration";
+inline constexpr DWORD kLegacyImeMigrationGeneration = 2;
 inline constexpr wchar_t kKeyboardLayoutsKey[] =
     L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts";
 inline constexpr wchar_t kKeyboardPreloadKey[] = L"Keyboard Layout\\Preload";
@@ -557,13 +560,21 @@ inline constexpr wchar_t kLegacyImeOverrideValue[] = L"InputMethodOverride";
 // registrations at a stable slot above that range and clean stale loaded
 // HKLs so a reinstall cannot add another duplicate input-switcher entry.
 inline constexpr DWORD kLegacyImeFirstSafeKlid = 0xE02B0804u;
-inline constexpr DWORD kLegacyImePreferredKlid = 0xE02D0804u;
+// Earlier releases used E02D0804 with PinyinIMEIMM32.ime. Never allocate that
+// slot for a new registration again: an old uninstaller may remove its registry
+// entries while the current Windows session still caches the old file mapping.
+inline constexpr DWORD kLegacyImeRetiredKlid = 0xE02D0804u;
+inline constexpr DWORD kLegacyImePreferredKlid = 0xE02E0804u;
 inline constexpr DWORD kLegacyImeLastKlid = 0xE0FF0804u;
 inline constexpr DWORD kIlotUninstall = 0x00000001u;
 
 inline std::wstring BaseNameOf(const std::wstring& path) {
     const size_t slash = path.find_last_of(L"\\/");
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+inline bool LegacyImeUsesCurrentFile(const std::wstring& imeFile) {
+    return _wcsicmp(BaseNameOf(imeFile).c_str(), kLegacyImeFileName) == 0;
 }
 
 inline std::wstring DirectoryOf(const std::wstring& path) {
@@ -782,6 +793,32 @@ inline bool IsSafeLegacyImeKlid(const std::wstring& klid) {
            value <= kLegacyImeLastKlid;
 }
 
+struct LegacyImeRegistrationState {
+    std::wstring klid;
+    std::wstring ime_file;
+    bool current_migration_generation = false;
+    bool runtime_file_matches_current = false;
+};
+
+inline std::wstring SelectReusableLegacyImeKlid(
+        const std::vector<LegacyImeRegistrationState>& states) {
+    const std::wstring preferred = FormatLegacyImeKlid(kLegacyImePreferredKlid);
+    std::wstring fallback;
+    for (const LegacyImeRegistrationState& state : states) {
+        if (!IsSafeLegacyImeKlid(state.klid) ||
+            !state.current_migration_generation ||
+            !LegacyImeUsesCurrentFile(state.ime_file) ||
+            !state.runtime_file_matches_current) {
+            continue;
+        }
+        if (_wcsicmp(state.klid.c_str(), preferred.c_str()) == 0) {
+            return preferred;
+        }
+        if (fallback.empty()) fallback = state.klid;
+    }
+    return fallback;
+}
+
 inline std::wstring LegacyImeUserValueName(const std::wstring& klid) {
     return L"0804:" + klid;
 }
@@ -815,6 +852,32 @@ inline void ClearInputMethodOverrideIfMatches(const std::wstring& klid) {
         RegDeleteValueW(key, kLegacyImeOverrideValue);
         RegCloseKey(key);
     }
+}
+
+inline void RemoveLegacyImeUserProfileEntry(const std::wstring& klid) {
+    if (klid.empty()) return;
+    HKEY root = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLegacyImeUserProfileKey, 0,
+                      KEY_READ | KEY_WRITE, &root) != ERROR_SUCCESS) {
+        return;
+    }
+    const std::wstring valueName = LegacyImeUserValueName(klid);
+    for (DWORD index = 0;; ++index) {
+        wchar_t name[128] = {};
+        DWORD nameLength = static_cast<DWORD>(std::size(name));
+        const LONG error = RegEnumKeyExW(root, index, name, &nameLength, nullptr,
+                                         nullptr, nullptr, nullptr);
+        if (error == ERROR_NO_MORE_ITEMS) break;
+        if (error != ERROR_SUCCESS) continue;
+        HKEY profile = nullptr;
+        if (RegOpenKeyExW(root, name, 0, KEY_SET_VALUE, &profile) !=
+            ERROR_SUCCESS) {
+            continue;
+        }
+        RegDeleteValueW(profile, valueName.c_str());
+        RegCloseKey(profile);
+    }
+    RegCloseKey(root);
 }
 
 inline bool UserProfileContainsLegacyLayout(const std::wstring& klid) {
@@ -998,6 +1061,15 @@ inline bool IsLegacyImeFileValue(const std::wstring& imeFile) {
            _wcsicmp(base.c_str(), pinyin_platform::kLegacyTsfDll32) == 0;
 }
 
+inline bool QueryLegacyImeFile(const std::wstring& klid,
+                               std::wstring* imeFile) {
+    if (!imeFile) return false;
+    const std::wstring keyPath =
+        std::wstring(kKeyboardLayoutsKey) + L"\\" + klid;
+    return QueryRegistryStringValue(HKEY_LOCAL_MACHINE, keyPath, L"Ime File",
+                                    imeFile);
+}
+
 inline bool IsOurLegacyImeKey(const std::wstring& klid) {
     const std::wstring keyPath = std::wstring(kKeyboardLayoutsKey) + L"\\" + klid;
     DWORD marker = 0;
@@ -1012,8 +1084,7 @@ inline bool IsOurLegacyImeKey(const std::wstring& klid) {
         return true;
     }
     std::wstring imeFile;
-    if (!QueryRegistryStringValue(HKEY_LOCAL_MACHINE, keyPath,
-                                  L"Ime File", &imeFile)) {
+    if (!QueryLegacyImeFile(klid, &imeFile)) {
         return false;
     }
     return IsLegacyImeFileValue(imeFile);
@@ -1040,16 +1111,18 @@ inline std::vector<std::wstring> FindLegacyImeKeys() {
     return result;
 }
 
+inline bool QueryLoadedLegacyImeFile(HKL hkl, std::wstring* imeFile);
+inline LegacyImeRegistrationState QueryLegacyImeRegistrationState(
+    const std::wstring& klid);
+
 inline HRESULT ActivateLegacyImeForCurrentSession(
         HWND owner, std::wstring* activatedKlid = nullptr) {
     const auto keys = FindLegacyImeKeys();
-    std::wstring klid;
+    std::vector<LegacyImeRegistrationState> states;
     for (const auto& key : keys) {
-        if (IsSafeLegacyImeKlid(key)) {
-            klid = key;
-            break;
-        }
+        states.push_back(QueryLegacyImeRegistrationState(key));
     }
+    const std::wstring klid = SelectReusableLegacyImeKlid(states);
     if (klid.empty()) return E_FAIL;
     if (owner && IsWindow(owner)) {
         SetForegroundWindow(owner);
@@ -1057,6 +1130,12 @@ inline HRESULT ActivateLegacyImeForCurrentSession(
     const HKL hkl = LoadKeyboardLayoutW(
         klid.c_str(), KLF_ACTIVATE | KLF_SUBSTITUTE_OK | KLF_REORDER);
     if (!hkl) return HRESULT_FROM_WIN32(GetLastError());
+    std::wstring runtimeFile;
+    if (!QueryLoadedLegacyImeFile(hkl, &runtimeFile) ||
+        !LegacyImeUsesCurrentFile(runtimeFile)) {
+        (void)UnloadKeyboardLayout(hkl);
+        return E_FAIL;
+    }
     if (activatedKlid) *activatedKlid = klid;
     return S_OK;
 }
@@ -1118,6 +1197,81 @@ inline std::vector<std::wstring> FindLoadedLegacyImeKlids() {
     return result;
 }
 
+inline bool QueryLoadedLegacyImeFile(HKL hkl, std::wstring* imeFile) {
+    if (!hkl || !imeFile) return false;
+    wchar_t buffer[MAX_PATH] = {};
+    const UINT length = ImmGetIMEFileNameW(
+        hkl, buffer, static_cast<UINT>(std::size(buffer)));
+    if (length == 0 || length >= std::size(buffer)) return false;
+    *imeFile = buffer;
+    return true;
+}
+
+inline HKL FindLoadedKeyboardLayoutByKlid(const std::wstring& klid) {
+    DWORD target = 0;
+    if (!ParseLegacyImeKlid(klid, &target)) return nullptr;
+    const int count = GetKeyboardLayoutList(0, nullptr);
+    if (count <= 0) return nullptr;
+    std::vector<HKL> layouts(static_cast<size_t>(count), nullptr);
+    const int actual = GetKeyboardLayoutList(count, layouts.data());
+    if (actual <= 0) return nullptr;
+    for (int index = 0; index < actual; ++index) {
+        const DWORD value = static_cast<DWORD>(
+            reinterpret_cast<ULONG_PTR>(layouts[index]) & 0xFFFFFFFFu);
+        if (value == target) return layouts[index];
+    }
+    return nullptr;
+}
+
+inline bool QueryLegacyImeRuntimeFile(const std::wstring& klid,
+                                      std::wstring* imeFile) {
+    if (!imeFile) return false;
+    imeFile->clear();
+    const HKL existing = FindLoadedKeyboardLayoutByKlid(klid);
+    if (existing) return QueryLoadedLegacyImeFile(existing, imeFile);
+    const HKL hkl = LoadKeyboardLayoutW(klid.c_str(), 0);
+    if (!hkl) return false;
+    const bool ok = QueryLoadedLegacyImeFile(hkl, imeFile);
+    (void)UnloadKeyboardLayout(hkl);
+    return ok;
+}
+
+inline LegacyImeRegistrationState QueryLegacyImeRegistrationState(
+        const std::wstring& klid) {
+    LegacyImeRegistrationState state;
+    state.klid = klid;
+    DWORD generation = 0;
+    const std::wstring keyPath =
+        std::wstring(kKeyboardLayoutsKey) + L"\\" + klid;
+    state.current_migration_generation =
+        QueryRegistryDwordValue(HKEY_LOCAL_MACHINE, keyPath,
+                                kLegacyImeMigrationValue, &generation) &&
+        generation >= kLegacyImeMigrationGeneration;
+    if (!QueryLegacyImeFile(klid, &state.ime_file) ||
+        !LegacyImeUsesCurrentFile(state.ime_file)) {
+        return state;
+    }
+    std::wstring runtimeFile;
+    state.runtime_file_matches_current =
+        QueryLegacyImeRuntimeFile(klid, &runtimeFile) &&
+        LegacyImeUsesCurrentFile(runtimeFile);
+    return state;
+}
+
+inline bool IsReusableLegacyImeKey(const std::wstring& klid) {
+    return !SelectReusableLegacyImeKlid(
+                {QueryLegacyImeRegistrationState(klid)}).empty();
+}
+
+inline HRESULT VerifyLegacyImeRuntimeMapping(const std::wstring& klid) {
+    std::wstring runtimeFile;
+    if (!QueryLegacyImeRuntimeFile(klid, &runtimeFile) ||
+        !LegacyImeUsesCurrentFile(runtimeFile)) {
+        return E_FAIL;
+    }
+    return S_OK;
+}
+
 inline void UnloadLoadedLegacyImeLayout(const std::wstring& klid) {
     DWORD target = 0;
     if (!ParseLegacyImeKlid(klid, &target)) return;
@@ -1130,46 +1284,182 @@ inline void UnloadLoadedLegacyImeLayout(const std::wstring& klid) {
     }
 }
 
-inline std::wstring AllocateLegacyImeKlid() {
+inline bool LegacyImeKlidInList(const std::vector<std::wstring>& values,
+                                const std::wstring& candidate) {
+    for (const std::wstring& value : values) {
+        if (_wcsicmp(value.c_str(), candidate.c_str()) == 0) return true;
+    }
+    return false;
+}
+
+inline bool NormalizeLegacyImeKlidValue(const std::wstring& value,
+                                        std::wstring* normalized) {
+    if (!normalized) return false;
+    std::wstring candidate = value;
+    const size_t separator = candidate.find_last_of(L':');
+    if (separator != std::wstring::npos) {
+        candidate.erase(0, separator + 1);
+    }
+    if (candidate.size() > 2 && candidate[0] == L'0' &&
+        (candidate[1] == L'x' || candidate[1] == L'X')) {
+        candidate.erase(0, 2);
+    }
+    DWORD parsed = 0;
+    if (!ParseLegacyImeKlid(candidate, &parsed)) return false;
+    *normalized = FormatLegacyImeKlid(parsed);
+    return true;
+}
+
+inline void AddReservedLegacyImeKlid(std::vector<std::wstring>* reserved,
+                                     const std::wstring& value) {
+    if (!reserved) return;
+    std::wstring normalized;
+    if (!NormalizeLegacyImeKlidValue(value, &normalized)) return;
+    if (!LegacyImeKlidInList(*reserved, normalized)) {
+        reserved->push_back(normalized);
+    }
+}
+
+inline std::vector<std::wstring> CollectReservedLegacyImeKlids() {
+    std::vector<std::wstring> reserved;
+    const int count = GetKeyboardLayoutList(0, nullptr);
+    if (count > 0) {
+        std::vector<HKL> layouts(static_cast<size_t>(count), nullptr);
+        const int actual = GetKeyboardLayoutList(count, layouts.data());
+        for (int index = 0; index < actual; ++index) {
+            const DWORD value = static_cast<DWORD>(
+                reinterpret_cast<ULONG_PTR>(layouts[index]) & 0xFFFFFFFFu);
+            AddReservedLegacyImeKlid(&reserved, FormatLegacyImeKlid(value));
+        }
+    }
+
+    HKEY preload = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kKeyboardPreloadKey, 0, KEY_READ,
+                      &preload) == ERROR_SUCCESS) {
+        for (DWORD index = 0;; ++index) {
+            wchar_t name[64] = {};
+            DWORD nameLength = static_cast<DWORD>(std::size(name));
+            wchar_t data[64] = {};
+            DWORD dataBytes = sizeof(data);
+            DWORD type = 0;
+            const LONG error = RegEnumValueW(
+                preload, index, name, &nameLength, nullptr, &type,
+                reinterpret_cast<BYTE*>(data), &dataBytes);
+            if (error == ERROR_NO_MORE_ITEMS) break;
+            if (error != ERROR_SUCCESS ||
+                (type != REG_SZ && type != REG_EXPAND_SZ) ||
+                dataBytes < sizeof(wchar_t)) {
+                continue;
+            }
+            data[std::size(data) - 1] = L'\0';
+            AddReservedLegacyImeKlid(&reserved, data);
+        }
+        RegCloseKey(preload);
+    }
+
+    HKEY profileRoot = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLegacyImeUserProfileKey, 0, KEY_READ,
+                      &profileRoot) == ERROR_SUCCESS) {
+        for (DWORD subkeyIndex = 0;; ++subkeyIndex) {
+            wchar_t subkey[128] = {};
+            DWORD subkeyLength = static_cast<DWORD>(std::size(subkey));
+            const LONG subkeyError = RegEnumKeyExW(
+                profileRoot, subkeyIndex, subkey, &subkeyLength, nullptr, nullptr,
+                nullptr, nullptr);
+            if (subkeyError == ERROR_NO_MORE_ITEMS) break;
+            if (subkeyError != ERROR_SUCCESS) continue;
+            HKEY profile = nullptr;
+            if (RegOpenKeyExW(profileRoot, subkey, 0, KEY_READ, &profile) !=
+                ERROR_SUCCESS) {
+                continue;
+            }
+            for (DWORD valueIndex = 0;; ++valueIndex) {
+                wchar_t name[256] = {};
+                DWORD nameLength = static_cast<DWORD>(std::size(name));
+                DWORD type = 0;
+                BYTE data[64] = {};
+                DWORD dataBytes = sizeof(data);
+                const LONG valueError = RegEnumValueW(
+                    profile, valueIndex, name, &nameLength, nullptr, &type,
+                    data, &dataBytes);
+                if (valueError == ERROR_NO_MORE_ITEMS) break;
+                if (valueError != ERROR_SUCCESS) continue;
+                if (_wcsnicmp(name, L"0804:", 5) == 0) {
+                    AddReservedLegacyImeKlid(&reserved, name);
+                }
+            }
+            RegCloseKey(profile);
+        }
+        RegCloseKey(profileRoot);
+    }
+
+    std::wstring overrideValue;
+    if (QueryInputMethodOverride(&overrideValue)) {
+        AddReservedLegacyImeKlid(&reserved, overrideValue);
+    }
+    return reserved;
+}
+
+inline std::wstring SelectLegacyImeKlid(
+        const std::vector<std::wstring>& unavailable) {
+    const std::wstring preferred = FormatLegacyImeKlid(kLegacyImePreferredKlid);
+    const std::wstring retired = FormatLegacyImeKlid(kLegacyImeRetiredKlid);
+    if (!LegacyImeKlidInList(unavailable, preferred)) return preferred;
+    for (DWORD number = kLegacyImeFirstSafeKlid;
+         number <= kLegacyImeLastKlid; number += 0x10000u) {
+        if (number == kLegacyImePreferredKlid ||
+            number == kLegacyImeRetiredKlid) {
+            continue;
+        }
+        const std::wstring candidate = FormatLegacyImeKlid(number);
+        if (!LegacyImeKlidInList(unavailable, candidate)) return candidate;
+    }
+    return {};
+}
+
+inline std::wstring AllocateLegacyImeKlid(
+        const std::vector<std::wstring>& reserved) {
+    std::vector<std::wstring> unavailable = reserved;
+    for (const std::wstring& value : CollectReservedLegacyImeKlids()) {
+        if (!LegacyImeKlidInList(unavailable, value)) {
+            unavailable.push_back(value);
+        }
+    }
     HKEY root = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kKeyboardLayoutsKey, 0,
                       KEY_READ, &root) != ERROR_SUCCESS) {
         return {};
     }
-    auto available = [&](DWORD number) {
-        const std::wstring candidate = FormatLegacyImeKlid(number);
-        HKEY probe = nullptr;
-        const LONG error = RegOpenKeyExW(root, candidate.c_str(), 0,
-                                         KEY_READ, &probe);
-        if (error == ERROR_SUCCESS) {
-            RegCloseKey(probe);
-            return false;
-        }
-        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
-    };
+    for (DWORD index = 0;; ++index) {
+        wchar_t name[128] = {};
+        DWORD nameLength = static_cast<DWORD>(std::size(name));
+        const LONG error = RegEnumKeyExW(root, index, name, &nameLength, nullptr,
+                                         nullptr, nullptr, nullptr);
+        if (error == ERROR_NO_MORE_ITEMS) break;
+        if (error != ERROR_SUCCESS) continue;
+        unavailable.emplace_back(name);
+    }
+    RegCloseKey(root);
+    return SelectLegacyImeKlid(unavailable);
+}
 
-    std::wstring selected;
-    if (available(kLegacyImePreferredKlid)) {
-        selected = FormatLegacyImeKlid(kLegacyImePreferredKlid);
-    } else {
-        for (DWORD number = kLegacyImeFirstSafeKlid;
-             number <= kLegacyImeLastKlid; number += 0x10000u) {
-            if (number == kLegacyImePreferredKlid) continue;
-            if (available(number)) {
-                selected = FormatLegacyImeKlid(number);
+inline void RemoveLegacyImeRegistration(const std::wstring& klid,
+                                        bool requireOwnership = true) {
+    if (klid.empty()) return;
+    bool owned = !requireOwnership || IsOurLegacyImeKey(klid);
+    if (requireOwnership && !owned) {
+        for (const std::wstring& loaded : FindLoadedLegacyImeKlids()) {
+            if (_wcsicmp(loaded.c_str(), klid.c_str()) == 0) {
+                owned = true;
                 break;
             }
         }
     }
-    RegCloseKey(root);
-    return selected;
-}
-
-inline void RemoveLegacyImeRegistration(const std::wstring& klid) {
-    if (klid.empty()) return;
+    if (requireOwnership && !owned) return;
     RemovePreloadEntry(klid);
     UnloadLoadedLegacyImeLayout(klid);
     (void)InvokeInstallLayoutOrTip(klid, kIlotUninstall);
+    RemoveLegacyImeUserProfileEntry(klid);
     ClearInputMethodOverrideIfMatches(klid);
     const std::wstring keyPath =
         std::wstring(kKeyboardLayoutsKey) + L"\\" + klid;
@@ -1200,17 +1490,31 @@ inline HRESULT RegisterLegacyIme32(const std::wstring& imePathOrDirectory) {
 
     const auto existing = FindLegacyImeKeys();
     const auto loadedBefore = FindLoadedLegacyImeKlids();
-    std::wstring klid;
+    std::vector<LegacyImeRegistrationState> states;
     for (const auto& key : existing) {
-        if (IsSafeLegacyImeKlid(key)) {
-            klid = key;
-            break;
-        }
+        states.push_back(QueryLegacyImeRegistrationState(key));
     }
-    const bool firstSafeRegistration = klid.empty();
-    if (firstSafeRegistration) {
-        klid = AllocateLegacyImeKlid();
+    std::wstring klid = SelectReusableLegacyImeKlid(states);
+    struct NewKlidRollback {
+        bool armed = false;
+        std::wstring klid;
+        ~NewKlidRollback() {
+            if (armed && !klid.empty()) {
+                RemoveLegacyImeRegistration(klid, false);
+            }
+        }
+    } rollback;
+    if (klid.empty()) {
+        std::vector<std::wstring> reserved = existing;
+        for (const auto& loaded : loadedBefore) {
+            if (!LegacyImeKlidInList(reserved, loaded)) {
+                reserved.push_back(loaded);
+            }
+        }
+        klid = AllocateLegacyImeKlid(reserved);
         if (klid.empty()) return E_FAIL;
+        rollback.klid = klid;
+        rollback.armed = true;
     }
 
     const std::wstring keyPath =
@@ -1231,6 +1535,10 @@ inline HRESULT RegisterLegacyIme32(const std::wstring& imePathOrDirectory) {
     result = WriteRegistryDwordValue(
         HKEY_LOCAL_MACHINE, keyPath.c_str(), kLegacyImeMarkerValue, 1);
     if (FAILED(result)) return result;
+    result = WriteRegistryDwordValue(
+        HKEY_LOCAL_MACHINE, keyPath.c_str(), kLegacyImeMigrationValue,
+        kLegacyImeMigrationGeneration);
+    if (FAILED(result)) return result;
     result = WriteRegistryStringValue(
         HKEY_LOCAL_MACHINE, keyPath.c_str(), kLegacyImeInstalledFileValue,
         installedPath);
@@ -1248,10 +1556,18 @@ inline HRESULT RegisterLegacyIme32(const std::wstring& imePathOrDirectory) {
         Sleep(100);
     }
     if (!UserProfileContainsLegacyLayout(klid)) return E_FAIL;
+    // The new KLID must resolve to the renamed IME at runtime before it is
+    // selected or the old registration is removed. This catches a stale IMM
+    // mapping without changing the user's current input method or deleting the
+    // previous working entry.
+    if (FAILED(VerifyLegacyImeRuntimeMapping(klid))) return E_FAIL;
     // ILOT_DEFPROFILE returns TRUE on current Windows 11 builds without
     // changing the User Profile order. Persist the zh-CN priority explicitly
     // and select this layout as the user's current input method.
     if (!SetLegacyImeAsUserDefault(klid)) return E_FAIL;
+    // The newly registered KLID is now fully verified and selected. Keep it
+    // even if best-effort cleanup of an older duplicate registration fails.
+    rollback.armed = false;
 
     std::vector<std::wstring> obsolete;
     auto addObsolete = [&](const std::wstring& id) {
@@ -1280,11 +1596,10 @@ inline HRESULT VerifyLegacyIme32(const std::wstring& imePathOrDirectory) {
     const std::wstring keyPath =
         std::wstring(kKeyboardLayoutsKey) + L"\\" + keys.front();
     std::wstring imeFile;
-    if (!QueryRegistryStringValue(HKEY_LOCAL_MACHINE, keyPath,
-                                  L"Ime File", &imeFile)) {
+    if (!QueryLegacyImeFile(keys.front(), &imeFile)) {
         return E_FAIL;
     }
-    if (_wcsicmp(BaseNameOf(imeFile).c_str(), kLegacyImeFileName) != 0) {
+    if (!LegacyImeUsesCurrentFile(imeFile)) {
         return E_FAIL;
     }
     DWORD marker = 0;
@@ -1295,6 +1610,7 @@ inline HRESULT VerifyLegacyIme32(const std::wstring& imePathOrDirectory) {
     }
     if (!PreloadContains(keys.front())) return E_FAIL;
     if (!UserProfileContainsLegacyLayout(keys.front())) return E_FAIL;
+    if (FAILED(VerifyLegacyImeRuntimeMapping(keys.front()))) return E_FAIL;
     return S_OK;
 }
 

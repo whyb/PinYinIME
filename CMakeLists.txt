@@ -1718,6 +1718,29 @@ set_target_properties(test_install_state PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
+# Legacy IMM32 KLID migration must never reuse a KLID whose filename changed,
+# even when the registry was previously rewritten in place.
+add_executable(test_legacy_ime_registration
+    test/test_legacy_ime_registration.cpp
+    shared/tsf_registration.h
+    shared/windows_architecture.h
+)
+
+target_include_directories(test_legacy_ime_registration PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_legacy_ime_registration PRIVATE
+    kernel32 advapi32 user32 imm32 ole32
+)
+
+set_target_properties(test_legacy_ime_registration PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 add_executable(test_service_log
     test/test_service_log.cpp
     service/service_log.h
