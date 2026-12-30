@@ -757,7 +757,7 @@ private:
 
     bool createIpcChannel() {
         SandboxSecurityAttributes sd;
-        LOG("  SDDL DACL: %s", sd.hasDacl() ? "OK" : "NULL (sandbox may not work)");
+        LOG("  SDDL DACL+label: %s", sd.hasDacl() ? "OK" : "NULL (sandbox may not work)");
 
         for (int attempt = 0; attempt < 2; ++attempt) {
             IpcNamespace ns = (attempt == 0) ? IpcNamespace::Global : IpcNamespace::Local;

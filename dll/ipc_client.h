@@ -13,8 +13,9 @@
 //   fast after the first call.
 //
 // SANDBOX COMPATIBILITY:
-//   The service creates objects with a low-integrity DACL. This client uses
-//   OpenFileMappingW/OpenEventW/OpenMutexW and tries Global\ before Local\.
+//   The service creates objects with a low-integrity DACL and mandatory label.
+//   This client uses OpenFileMappingW/OpenEventW/OpenMutexW and tries Global\
+//   before Local\.
 #pragma once
 
 #ifndef NOMINMAX

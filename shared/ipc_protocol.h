@@ -24,13 +24,15 @@
 //        - UWP/Store apps: IME dead
 //        - Games with anti-cheat (Vanguard, EAC): IME dead
 //
-//   2. Low-Integrity DACL:
-//      Even with Global\, the default DACL rejects Low Integrity and
-//      AppContainer callers with ERROR_ACCESS_DENIED (5).
-//      We add explicit ACEs:
+//   2. Low-Integrity DACL + mandatory label:
+//      An unlabeled object is treated as Medium integrity with no-write-up,
+//      so Low Integrity and AppContainer callers still get ERROR_ACCESS_DENIED
+//      even when the DACL grants access. Add explicit ACEs and a Low mandatory
+//      integrity label:
 //        WD = Everyone (all integrity levels)
 //        AC = ALL APPLICATION PACKAGES (AppContainer SID)
-//      SDDL: "D:(A;;GA;;;WD)(A;;GA;;;AC)"
+//        ML;;NW;;;LW = Low integrity label (equal/higher can write)
+//      SDDL: "D:(A;;GA;;;WD)(A;;GA;;;AC)S:(ML;;NW;;;LW)"
 //
 //   Combined, these two measures ensure the IME works in:
 //     - Chrome/Edge (AppContainer + Low Integrity tabs)
@@ -368,11 +370,18 @@ inline char* ipcMixedStringArea(void* base) {
 
 // ── Sandbox-penetrating security descriptor (RAII) ───────────────────────
 //
-// Creates a SECURITY_ATTRIBUTES with DACL:
-//   (A;;GA;;;WD) — Generic All for Everyone (covers Low Integrity processes)
-//   (A;;GA;;;AC) — Generic All for ALL APPLICATION PACKAGES (AppContainer)
+// Creates a SECURITY_ATTRIBUTES with:
+//   DACL:
+//     (A;;GA;;;WD) — Generic All for Everyone
+//     (A;;GA;;;AC) — Generic All for ALL APPLICATION PACKAGES (AppContainer)
+//   SACL:
+//     (ML;;NW;;;LW) — Low mandatory integrity label (no-write-up)
 //
-// This is CRITICAL for sandbox penetration. Without it:
+// DACL alone is not enough: an unlabeled object defaults to Medium integrity
+// with no-write-up, so a Low-integrity AppContainer host such as
+// SearchHost.exe cannot obtain write access even though the DACL allows it.
+//
+// This is CRITICAL for sandbox penetration. Without both DACL and label:
 //   - DLL in Chrome/Edge sandbox → OpenEventW → ERROR_ACCESS_DENIED (5)
 //   - DLL in UWP app → OpenFileMappingW → ERROR_ACCESS_DENIED (5)
 //   - Result: IME dead in any sandboxed process
@@ -386,15 +395,19 @@ public:
         m_sa.bInheritHandle = FALSE;
         m_sa.lpSecurityDescriptor = nullptr;
 
-        // Why we need BOTH ACEs:
+        // Why we need both ACEs and the Low label:
         //   WD (Everyone)          — covers standard AND Low Integrity processes
         //   AC (AppContainer)      — covers modern UWP/Store app sandboxes
+        //   ML;;NW;;;LW            — puts the object at Low integrity so Low-IL
+        //                            hosts can write instead of hitting the
+        //                            default Medium no-write-up label
         //
         // Low Integrity processes are already covered by WD (Everyone)
         // because Low IL does not remove you from the Everyone group.
         // AppContainer processes need an explicit AC ACE because they
         // are NOT in the Everyone group by default.
-        const wchar_t* sddl = L"D:(A;;GA;;;WD)(A;;GA;;;AC)";
+        const wchar_t* sddl =
+            L"D:(A;;GA;;;WD)(A;;GA;;;AC)S:(ML;;NW;;;LW)";
 
         BOOL ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl,

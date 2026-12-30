@@ -118,24 +118,33 @@ inline bool EnsureDirectory(const std::wstring& path) {
 inline bool ApplyProgramDataAcl(const std::wstring& path) {
     // SYSTEM/Administrators retain full control. Authenticated users and
     // AppContainer hosts (notably SearchHost) need access to settings and the
-    // shared learning dictionary.
+    // shared learning dictionary. A DACL alone is insufficient for Low
+    // integrity hosts: an unlabeled object defaults to Medium integrity, so
+    // also apply an inheritable Low mandatory label.
     PSECURITY_DESCRIPTOR sd = nullptr;
     const wchar_t* sddl =
-        L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)(A;OICI;0x1301bf;;;AC)";
+        L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        L"(A;OICI;0x1301bf;;;AU)(A;OICI;0x1301bf;;;AC)"
+        L"S:(ML;OICI;NW;;;LW)";
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl, SDDL_REVISION_1, &sd, nullptr)) return false;
-    BOOL ok = SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, sd);
+    BOOL ok = SetFileSecurityW(
+        path.c_str(), DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, sd);
     LocalFree(sd);
     return ok != FALSE;
 }
 
 inline bool ApplyProgramDataFileAcl(const std::wstring& path) {
+    // Existing files do not inherit a label applied later to their directory,
+    // so relabel files that Low-integrity hosts may write explicitly as well.
     PSECURITY_DESCRIPTOR sd = nullptr;
     const wchar_t* sddl =
-        L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;AU)(A;;0x1301bf;;;AC)";
+        L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;AU)(A;;0x1301bf;;;AC)"
+        L"S:(ML;;NW;;;LW)";
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl, SDDL_REVISION_1, &sd, nullptr)) return false;
-    BOOL ok = SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, sd);
+    BOOL ok = SetFileSecurityW(
+        path.c_str(), DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, sd);
     LocalFree(sd);
     return ok != FALSE;
 }
@@ -167,6 +176,11 @@ inline bool PrepareProgramData(std::wstring* detail = nullptr) {
     const std::wstring userDict = pinyin_paths::GetPinyinUserDictPathW();
     if (FileExists(userDict) && !ApplyProgramDataFileAcl(userDict)) {
         if (detail) *detail = L"无法设置 user.dict 权限";
+        return false;
+    }
+    const std::wstring userDictLock = pinyin_paths::JoinPath(root, L"user.dict.lock");
+    if (FileExists(userDictLock) && !ApplyProgramDataFileAcl(userDictLock)) {
+        if (detail) *detail = L"无法设置 user.dict.lock 权限";
         return false;
     }
     return true;
