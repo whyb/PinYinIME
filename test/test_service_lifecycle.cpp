@@ -14,6 +14,7 @@
 #include "pinyin_version.h"
 #include "dll/ipc_client.h"
 #include "shared/dictionary_build.h"
+#include "shared/dictionary_version_stamp.h"
 #include "shared/dictionary_manifest.h"
 #include "shared/ime_ipc.h"
 #include "shared/ipc_protocol.h"
@@ -246,7 +247,7 @@ bool PrepareFixture(const std::wstring& fixtureDir, const std::wstring& workRoot
         }
     }
 
-    const std::wstring expectedStamp = PinyinDictionaryVersionStamp(PINYINIME_VERSION);
+    const std::wstring expectedStamp = pinyin_dict::CurrentDictionaryVersionStamp();
     std::string manifest;
     std::wstring error;
     if (!pinyin_dict::BuildManifestText(out->generationDir, expectedStamp,

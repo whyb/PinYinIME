@@ -191,6 +191,7 @@ try {
     Assert-Test (-not $serviceSource.Contains('EvaluateInstallState') -and $serviceSource.Contains('GetPinyinDictDirectoryW')) 'Service loads only its version-scoped dictionary directory'
     $maintenanceSource = [IO.File]::ReadAllText((Join-Path $repo 'exe\maintenance.h'), [Text.Encoding]::UTF8)
     Assert-Test ($maintenanceSource.Contains('--maintenance-finalize') -and $maintenanceSource.Contains('--maintenance-user-context')) 'Maintenance executable owns reboot and user-context finalization'
+    Assert-Test ($installerSource.Contains('CurrentDictionaryVersionStamp') -and $serviceSource.Contains('CurrentDictionaryVersionStamp') -and $maintenanceSource.Contains('CurrentDictionaryVersionStamp')) 'Installer, compiler and service share one dictionary manifest stamp'
     $imm32Source = [IO.File]::ReadAllText((Join-Path $repo 'imm32\imm32_ime.cpp'), [Text.Encoding]::UTF8)
     Assert-Test ($imm32Source.Contains('CurrentVersionDir')) 'IMM32 resolves resources through CurrentVersionDir'
     $tsfSource = [IO.File]::ReadAllText((Join-Path $repo 'shared\tsf_registration.h'), [Text.Encoding]::UTF8)

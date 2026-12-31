@@ -1727,6 +1727,7 @@ add_executable(test_runtime_paths
 )
 
 target_include_directories(test_runtime_paths PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_SOURCE_DIR}/shared
     ${CMAKE_SOURCE_DIR}
 )

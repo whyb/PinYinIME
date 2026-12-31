@@ -18,6 +18,7 @@
 #include "../shared/file_operations.h"
 #include "../shared/install_state.h"
 #include "../shared/dictionary_manifest.h"
+#include "../shared/dictionary_version_stamp.h"
 #include "installer_resources.h"
 #include "installer_theme.h"
 #include "../shared/pinyin_settings.h"
@@ -741,8 +742,7 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         return failTransaction(error);
     }
 
-    if (!installer_security::EnsureLocalDirectories(dictDir, &error) ||
-        !installer_security::ApplyInstallAcl(dictDir, &error)) {
+    if (!installer_security::EnsureLocalDirectories(dictDir, &error)) {
         return failTransaction(error);
     }
     sink(64, L"正在编译词库...", dictDir);
@@ -750,8 +750,7 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     const std::wstring compileArgs =
         L"--maintenance-compile-dict --install-dir " +
         pinyin_paths::QuoteCommandLineArgument(versionDir) +
-        L" --dict-dir " + pinyin_paths::QuoteCommandLineArgument(dictDir) +
-        L" --version-id " + pinyin_paths::QuoteCommandLineArgument(versionId);
+        L" --dict-dir " + pinyin_paths::QuoteCommandLineArgument(dictDir);
     const installer_tx::ProcessRunResult compile = installer_tx::RunHiddenAndWait(
         appExe, compileArgs, versionDir, 11 * 60 * 1000);
     if (!compile.started || compile.timed_out || compile.exit_code != 0) {
@@ -769,7 +768,7 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
     bool mixedOk = false;
     std::wstring manifestError;
     if (!pinyin_dict::VerifyManifestCore(
-            dictDir, PinyinDictionaryVersionStamp(versionId.c_str()),
+            dictDir, pinyin_dict::CurrentDictionaryVersionStamp(),
             &generation, &mixedOk, &manifestError)) {
         return failTransaction(L"词库编译结果校验失败: " + manifestError);
     }

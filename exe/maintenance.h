@@ -21,6 +21,7 @@
 #include "../shared/dictionary_manifest.h"
 #include "../shared/runtime_paths.h"
 #include "../shared/dictionary_build.h"
+#include "../shared/dictionary_version_stamp.h"
 #include "pinyin_version.h"
 #include "registration.h"
 #include "service_manager.h"
@@ -176,7 +177,6 @@ inline ProcessResult RunProcessCapture(const std::wstring& commandLine,
 
 inline bool CompileDictionaryTo(const std::wstring& installDirectory,
                                 const std::wstring& dataDir,
-                                const std::wstring& versionId,
                                 std::wstring* detail = nullptr) {
     const std::wstring installDir = NormalizeDirectory(installDirectory);
     const std::wstring compiler = pinyin_paths::JoinPath(installDir, L"dict_compiler.exe");
@@ -209,8 +209,8 @@ inline bool CompileDictionaryTo(const std::wstring& installDirectory,
     DeleteFileW(pinyin_paths::JoinPath(dataDir, L"dict.bin.lock").c_str());
 
     const std::wstring staging = pinyin_paths::JoinPath(
-        pinyin_paths::GetPinyinCacheDirectoryW(),
-        L"dict-build-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+        dataDir,
+        L".dict-build-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
             std::to_wstring(GetTickCount64()));
     pinyin_dict::CleanupDictionaryStaging(staging);
     if (!pinyin_paths::EnsureDirectoryW(staging)) {
@@ -291,9 +291,7 @@ inline bool CompileDictionaryTo(const std::wstring& installDirectory,
         return fail(L"专业词库编译失败", professional.output);
     }
 
-    const std::wstring stampSource =
-        versionId.empty() ? std::wstring(VersionString()) : versionId;
-    const std::wstring stamp = PinyinDictionaryVersionStamp(stampSource.c_str());
+    const std::wstring stamp = pinyin_dict::CurrentDictionaryVersionStamp();
     std::wstring publishError;
     if (!pinyin_dict::PublishDictionaryStaging(staging, dataDir, stamp, &publishError)) {
         return fail(L"无法发布新词库: " + publishError);
@@ -532,8 +530,6 @@ inline int RunMaintenanceCommand(int argc, wchar_t** argv) {
     std::wstring installDir = moduleDir;
     std::wstring installRoot;
     std::wstring dictDir = pinyin_paths::GetPinyinDictDirectoryW();
-    std::wstring versionId =
-        pinyin_paths::GetPinyinVersionIdFromModuleDirectory(moduleDir);
     std::wstring command;
     bool createStartMenu = true;
     bool createDesktop = true;
@@ -549,8 +545,6 @@ inline int RunMaintenanceCommand(int argc, wchar_t** argv) {
             installRoot = NormalizeDirectory(argv[++i]);
         } else if (arg == L"--dict-dir" && i + 1 < argc) {
             dictDir = NormalizeDirectory(argv[++i]);
-        } else if (arg == L"--version-id" && i + 1 < argc) {
-            versionId = argv[++i];
         } else if (arg == L"--create-start-menu" && i + 1 < argc) {
             createStartMenu = wcscmp(argv[++i], L"1") == 0;
         } else if (arg == L"--create-desktop" && i + 1 < argc) {
@@ -564,7 +558,6 @@ inline int RunMaintenanceCommand(int argc, wchar_t** argv) {
         }
     }
     if (command.empty()) return -1;
-    if (versionId.empty()) versionId = VersionString();
 
     std::wstring detail;
     if (command == L"--maintenance-finalize") {
@@ -577,7 +570,7 @@ inline int RunMaintenanceCommand(int argc, wchar_t** argv) {
     }
     bool ok = false;
     if (command == L"--maintenance-compile-dict") {
-        ok = CompileDictionaryTo(installDir, dictDir, versionId, &detail);
+        ok = CompileDictionaryTo(installDir, dictDir, &detail);
     } else if (command == L"--maintenance-apply-first-install") {
         ok = ApplyFirstInstallRegistration(installDir, &detail);
     } else if (command == L"--maintenance-update-registration-paths") {

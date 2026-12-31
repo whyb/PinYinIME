@@ -1,4 +1,5 @@
 #include "../shared/runtime_paths.h"
+#include "../shared/dictionary_version_stamp.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +37,10 @@ int wmain() {
     const std::wstring savedDict = oldDict != nullptr ? oldDict : L"";
     _wputenv_s(L"PINYINIME_DATA_DIR", L"C:\\Temp\\PinyinData");
     _wputenv_s(L"PINYINIME_DICT_DIR", L"");
+    Check(pinyin_dict::CurrentDictionaryVersionStamp() ==
+              PinyinDictionaryVersionStamp(PINYINIME_VERSION),
+          "installer and service share the same dictionary manifest stamp");
+
     Check(pinyin_paths::GetPinyinDictDirectoryForVersionW(L"0.1.7-build123") ==
               L"C:\\Temp\\PinyinData\\dict\\0.1.7-build123",
           "dictionary directory is scoped by version id");

@@ -28,6 +28,7 @@
 #include "../shared/ime_ipc.h"
 #include "pinyin_version.h"
 #include "../shared/runtime_paths.h"
+#include "../shared/dictionary_version_stamp.h"
 #include "../shared/dictionary_build.h"
 #include "../shared/dictionary_manifest.h"
 #include "../shared/professional_dictionary_store.h"
@@ -168,9 +169,13 @@ bool CompileAndPublishDictionaries(const std::wstring& installDir,
     }
 
     const std::wstring dataDir = pinyin_paths::GetPinyinDictDirectoryW();
+    if (!pinyin_paths::EnsureDirectoryW(dataDir)) {
+        pinyin_dict::SetError(error, L"无法创建版本词库目录");
+        return false;
+    }
     const std::wstring staging = pinyin_paths::JoinPath(
-        pinyin_paths::GetPinyinCacheDirectoryW(),
-        L"dict-build-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+        dataDir,
+        L".dict-build-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
             std::to_wstring(GetTickCount64()));
     pinyin_dict::CleanupDictionaryStaging(staging);
     if (!pinyin_paths::EnsureDirectoryW(staging)) {
@@ -225,7 +230,7 @@ bool CompileAndPublishDictionaries(const std::wstring& installDir,
         return fail(L"专业词库编译失败");
     }
 
-    const std::wstring stamp = PinyinDictionaryVersionStamp(PINYINIME_VERSION);
+    const std::wstring stamp = pinyin_dict::CurrentDictionaryVersionStamp();
     std::wstring publishError;
     if (!pinyin_dict::PublishDictionaryStaging(staging, dataDir, stamp, &publishError)) {
         return fail(L"词库发布失败: " + publishError);
@@ -1269,7 +1274,7 @@ int wmain(int argc, wchar_t* argv[])
     const bool customDict =
         _wcsicmp(dictPath.c_str(), defaultDictPath.c_str()) != 0;
     const std::wstring expectedStamp =
-        PinyinDictionaryVersionStamp(PINYINIME_VERSION);
+        pinyin_dict::CurrentDictionaryVersionStamp();
 
     pinyin_service::DictionaryStartupPlan plan =
         pinyin_service::PlanDictionaryStartup(

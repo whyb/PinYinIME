@@ -125,6 +125,8 @@ sequenceDiagram
 | 7 提交 | 替换 `uninstaller.exe`，公共快捷方式、卸载项、实际交互用户上下文 | 回滚到旧版本；用户上下文失败记警告不阻断 |
 | 8 清理 | 清理 `*.old-*`、旧版本目录、旧词库、旧扁平布局和系统目录遗留项 | 只记警告，不改变安装成功结果 |
 
+词库 manifest 的 stamp 由产品版本 `PINYINIME_VERSION` 与编译策略 revision 组成，不包含每次安装唯一的 `<buildId>`；安装器、编译维护命令和词库服务共用 `shared/dictionary_version_stamp.h` 中的同一个定义，因此新服务不会把安装器刚编译好的词库再次判定为过期。
+
 迁移/升级/修复/重装/降级都不卸载 TSF profile、CLSID 和键盘布局，只更新注册路径。降级在修改系统前比较 `settings.json` 的 `configVersion` 与目标版本支持值，并要求用户确认。
 
 回滚时，只有当 `user_data_modified_by_target=true` 时才用备份覆盖 `settings.json`/`user.dict`；本次切换和自检路径不写这两个文件，因此通常不会覆盖升级期间其他旧进程写入的学习记录。首次安装失败会撤销本次创建的注册、任务和版本目录，不删除已有用户数据。
