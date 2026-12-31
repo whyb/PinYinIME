@@ -1068,6 +1068,62 @@ inline void CleanupOldInstallRoot(const std::wstring& oldRoot,
     RemoveDirectoryW(versions.c_str());
     RemoveDirectoryW(oldRoot.c_str());
 }
+inline void CleanupStaleAtInstallStart(const std::wstring& installRoot) {
+    const std::wstring root = NormalizeDir(installRoot);
+    if (root.empty()) return;
+    // Old ProgramData state is untrusted legacy data and is never parsed.
+    pinyin_file_ops::RemoveOrDefer(install_state::LegacyProgramDataPath(), true);
+    if (!DirExists(root)) return;
+
+    const std::wstring protectedVersion = NormalizeDir(ReadRegistryString(
+        HKEY_LOCAL_MACHINE, kUninstallKeyPath, L"CurrentVersionDir",
+        UninstallViewFlags()));
+    const std::wstring versions = pinyin_paths::JoinPath(root, L"versions");
+    const std::wstring dictRoot = pinyin_paths::GetPinyinDictRootW();
+    size_t deferred = 0;
+    WIN32_FIND_DATAW data = {};
+    HANDLE find = FindFirstFileW(
+        pinyin_paths::JoinPath(versions, L"*").c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (wcscmp(data.cFileName, L".") == 0 ||
+                wcscmp(data.cFileName, L"..") == 0) continue;
+            const std::wstring candidate =
+                pinyin_paths::JoinPath(versions, data.cFileName);
+            if (_wcsicmp(candidate.c_str(), protectedVersion.c_str()) == 0) continue;
+            CleanupOneSupersededVersion(
+                candidate, dictRoot, FileName(protectedVersion), &deferred);
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+
+    const std::wstring maintenance = pinyin_paths::JoinPath(root, L"maintenance");
+    if (DirExists(maintenance)) {
+        HANDLE maintenanceFind = FindFirstFileW(
+            pinyin_paths::JoinPath(maintenance, L"*").c_str(), &data);
+        if (maintenanceFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (wcscmp(data.cFileName, L".") == 0 ||
+                    wcscmp(data.cFileName, L"..") == 0) continue;
+                const std::wstring name = Lower(data.cFileName);
+                if (name.rfind(L"staging-", 0) != 0 &&
+                    name != L"backups") {
+                    continue;
+                }
+                const std::wstring path =
+                    pinyin_paths::JoinPath(maintenance, data.cFileName);
+                size_t failures = 0;
+                if (!pinyin_file_ops::DeleteTreeImmediate(path, &failures)) {
+                    deferred += pinyin_file_ops::ScheduleTreeDeleteAtReboot(path);
+                }
+            } while (FindNextFileW(maintenanceFind, &data));
+            FindClose(maintenanceFind);
+        }
+    }
+    CleanupSystemDirectoryLeftovers(&deferred);
+}
 inline void CleanupAfterCommit(const install_state::Record& record,
                                std::wstring* warning = nullptr) {
     if (warning != nullptr) warning->clear();
@@ -1379,6 +1435,22 @@ inline bool EnsureRebootFinalizeTasks(const install_state::Record& record,
     return true;
 }
 
+inline bool RollbackFailedInstall(install_state::Record* record,
+                                  const std::wstring& statePath,
+                                  bool deleteTargetDirectories,
+                                  std::wstring* error = nullptr) {
+    if (RevertActiveSwitch(record, deleteTargetDirectories, error)) {
+        install_state::Remove(statePath, nullptr);
+        return true;
+    }
+    if (record != nullptr) {
+        record->state = install_state::State::RepairRequired;
+        record->detail = Utf8Path(error != nullptr ? *error
+                                                   : std::wstring(L"安装回滚失败"));
+        SaveState(*record, statePath, nullptr);
+    }
+    return false;
+}
 inline bool EnterPendingReboot(install_state::Record* record,
                                const std::wstring& statePath,
                                std::wstring* error = nullptr) {
@@ -1510,7 +1582,7 @@ inline InstallSwitchResult ExecutePreparedInstall(
     record->detail = "replacing IMM32 image";
     if (!SaveState(*record, statePath, error)) return InstallSwitchResult::Failed;
     if (!TestTransactionStage("before_ime_replace")) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) *error = L"测试注入失败: before_ime_replace";
         return InstallSwitchResult::Failed;
     }
@@ -1528,7 +1600,7 @@ inline InstallSwitchResult ExecutePreparedInstall(
     }
 
     if (!TestTransactionStage("after_ime_replace")) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) *error = L"测试注入失败: after_ime_replace";
         return InstallSwitchResult::Failed;
     }
@@ -1538,14 +1610,14 @@ inline InstallSwitchResult ExecutePreparedInstall(
     }
     const std::wstring oldServiceRoot = oldRoot.empty() ? root : oldRoot;
     if (!RuntimeStopService(oldServiceRoot)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) *error = L"旧版本词库服务停止失败";
         return InstallSwitchResult::Failed;
     }
 
     record->detail = "switching registration";
     if (!SaveState(*record, statePath, error)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         return InstallSwitchResult::Failed;
     }
     if (!RuntimeInvokeMaintenance(
@@ -1553,7 +1625,7 @@ inline InstallSwitchResult ExecutePreparedInstall(
             firstInstall ? L"--maintenance-apply-first-install"
                          : L"--maintenance-update-registration-paths",
             L"", 180000, &stepError)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) {
             *error = stepError;
             if (!MaintenanceLogTail().empty()) *error += L"\r\n" + MaintenanceLogTail();
@@ -1564,7 +1636,7 @@ inline InstallSwitchResult ExecutePreparedInstall(
         !RuntimeInvokeMaintenance(
             versionDir, versionDir, L"--maintenance-install-service-task", L"",
             120000, &stepError)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) *error = stepError;
         return InstallSwitchResult::Failed;
     }
@@ -1572,12 +1644,12 @@ inline InstallSwitchResult ExecutePreparedInstall(
     record->state = install_state::State::Verifying;
     record->detail = "starting new service";
     if (!SaveState(*record, statePath, error)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         return InstallSwitchResult::Failed;
     }
     if (!TestTransactionStage("before_service_start") ||
         !RuntimeStartService(versionDir)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) *error = L"新版本词库服务启动或就绪失败";
         return InstallSwitchResult::Failed;
     }
@@ -1585,7 +1657,7 @@ inline InstallSwitchResult ExecutePreparedInstall(
     if (!TestTransactionStage("after_verify") ||
         !install_state::VerifyFiles(*record, &verifyError) ||
         !RuntimeVerifyInstalled(versionDir, &verifyError)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) *error = L"安装自检失败: " + verifyError;
         return InstallSwitchResult::Failed;
     }
@@ -1593,11 +1665,11 @@ inline InstallSwitchResult ExecutePreparedInstall(
     record->state = install_state::State::Committing;
     record->detail = "updating uninstaller and shortcuts";
     if (!SaveState(*record, statePath, error)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         return InstallSwitchResult::Failed;
     }
     if (!TestTransactionStage("before_uninstaller_replace")) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) *error = L"测试注入失败: before_uninstaller_replace";
         return InstallSwitchResult::Failed;
     }
@@ -1615,7 +1687,7 @@ inline InstallSwitchResult ExecutePreparedInstall(
         return InstallSwitchResult::PendingReboot;
     }
     if (!uninstallerReplace.ok) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) *error = stepError;
         return InstallSwitchResult::Failed;
     }
@@ -1624,7 +1696,7 @@ inline InstallSwitchResult ExecutePreparedInstall(
         !RuntimeCommonShortcuts(
             versionDir, root, record->create_start_menu,
             record->create_desktop, &stepError)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) *error = L"创建公共快捷方式失败: " + stepError;
         return InstallSwitchResult::Failed;
     }
@@ -1632,7 +1704,7 @@ inline InstallSwitchResult ExecutePreparedInstall(
         !RuntimeWriteUninstallEntry(
             root, versionDir, WidePath(record->version),
             uninstallerTarget, &stepError)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         if (error != nullptr) *error = stepError;
         return InstallSwitchResult::Failed;
     }
@@ -1651,7 +1723,7 @@ inline InstallSwitchResult ExecutePreparedInstall(
     record->state = install_state::State::Cleaning;
     record->detail = "cleaning superseded versions";
     if (!SaveState(*record, statePath, error)) {
-        RevertActiveSwitch(record, true, nullptr);
+        RollbackFailedInstall(record, statePath, true, nullptr);
         return InstallSwitchResult::Failed;
     }
 

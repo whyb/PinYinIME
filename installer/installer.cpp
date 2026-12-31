@@ -595,6 +595,13 @@ bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
         }
     }
 
+    installer_tx::CleanupStaleAtInstallStart(installRoot);
+    if (!registeredRoot.empty() &&
+        _wcsicmp(installer_tx::NormalizeDir(registeredRoot).c_str(),
+                  installRoot.c_str()) != 0) {
+        installer_tx::CleanupStaleAtInstallStart(registeredRoot);
+    }
+
     install_state::Record record;
     record.operation_id = pinyin_paths::Utf8FromWide(pinyin_file_ops::GuidHex());
     const std::wstring version = PINYINIME_VERSION;

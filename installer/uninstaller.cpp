@@ -561,7 +561,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
         bool rebootRequired = false;
         std::wstring error;
         UninstallOptions options;
-        options.preserveData = !purge;
+        bool pendingPreserve = !purge;
+        bool pendingFound = false;
+        ReadPendingUninstallPreserveChoice(location, &pendingPreserve, &pendingFound);
+        options.preserveData = pendingFound ? pendingPreserve : !purge;
         const bool ok = PerformUninstallCore(
             location, options, [](int, const std::wstring&, const std::wstring&) {},
             error, rebootRequired);
