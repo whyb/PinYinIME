@@ -226,7 +226,7 @@ bool CompileAndPublishDictionaries(const std::wstring& installDir,
         return false;
     }
 
-    const std::wstring dataDir = pinyin_paths::GetPinyinDataDirectoryW();
+    const std::wstring dataDir = pinyin_paths::GetPinyinDictDirectoryW();
     const std::wstring staging = pinyin_paths::JoinPath(
         pinyin_paths::GetPinyinCacheDirectoryW(),
         L"dict-build-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -1413,7 +1413,7 @@ int wmain(int argc, wchar_t* argv[])
     }
 
     // ── Verify or rebuild dictionary set ────────────────────────────────
-    const std::wstring dataDir = pinyin_paths::GetPinyinDataDirectoryW();
+    const std::wstring dataDir = pinyin_paths::GetPinyinDictDirectoryW();
     const std::wstring defaultDictPath = pinyin_paths::GetPinyinDictPathW();
     const bool customDict =
         _wcsicmp(dictPath.c_str(), defaultDictPath.c_str()) != 0;

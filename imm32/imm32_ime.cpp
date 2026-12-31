@@ -9,28 +9,18 @@
 namespace pinyin_imm32 {
 namespace {
 
-std::wstring InstalledDirectoryFromRegistry() {
-    HKEY key = nullptr;
-    const wchar_t* subkey =
-        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PinyinIME";
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0,
-                      KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
-        return {};
-    }
+std::wstring QueryUninstallString(HKEY key, const wchar_t* name) {
     DWORD type = 0;
     DWORD bytes = 0;
-    LONG error = RegQueryValueExW(key, L"InstallLocation", nullptr, &type,
-                                  nullptr, &bytes);
+    LONG error = RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes);
     if (error != ERROR_SUCCESS || type != REG_SZ ||
         bytes < sizeof(wchar_t) || bytes > 32768 * sizeof(wchar_t)) {
-        RegCloseKey(key);
         return {};
     }
     std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 1, L'\0');
     DWORD actual = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
-    error = RegQueryValueExW(key, L"InstallLocation", nullptr, &type,
+    error = RegQueryValueExW(key, name, nullptr, &type,
                              reinterpret_cast<BYTE*>(buffer.data()), &actual);
-    RegCloseKey(key);
     if (error != ERROR_SUCCESS || type != REG_SZ) return {};
     buffer.back() = L'\0';
     std::wstring value(buffer.data());
@@ -40,14 +30,34 @@ std::wstring InstalledDirectoryFromRegistry() {
     return value;
 }
 
+std::wstring InstalledDirectoryFromRegistry() {
+    HKEY key = nullptr;
+    const wchar_t* subkey =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PinyinIME";
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0,
+                      KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+        return {};
+    }
+    // CurrentVersionDir identifies the active version directory. Older
+    // releases wrote the flat binary/resource directory to InstallLocation;
+    // keep that as a fallback when upgrading from the old layout.
+    std::wstring value = QueryUninstallString(key, L"CurrentVersionDir");
+    if (value.empty()) value = QueryUninstallString(key, L"InstallLocation");
+    RegCloseKey(key);
+    return value;
+}
+
 bool DirectoryHasResources(const std::wstring& directory) {
     if (directory.empty()) return false;
     const std::wstring opencc =
         pinyin_paths::JoinPath(directory, L"opencc\\s2t.json");
     const std::wstring cn_dicts =
         pinyin_paths::JoinPath(directory, L"cn_dicts\\symbols_v.yaml");
-    return GetFileAttributesW(opencc.c_str()) != INVALID_FILE_ATTRIBUTES ||
-           GetFileAttributesW(cn_dicts.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const std::wstring emoji =
+        pinyin_paths::JoinPath(directory, L"cn_dicts\\emoji.txt");
+    return GetFileAttributesW(opencc.c_str()) != INVALID_FILE_ATTRIBUTES &&
+           GetFileAttributesW(cn_dicts.c_str()) != INVALID_FILE_ATTRIBUTES &&
+           GetFileAttributesW(emoji.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 } // namespace

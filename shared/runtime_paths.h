@@ -9,6 +9,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -72,12 +73,88 @@ inline std::wstring GetPinyinUserDictPathW() {
     return JoinPath(GetPinyinDataDirectoryW(), L"user.dict");
 }
 
-inline std::wstring GetPinyinDictPathW() {
-    return JoinPath(GetPinyinDataDirectoryW(), L"dict.bin");
+inline std::wstring GetPinyinInstallRootW() {
+    return JoinPath(GetProgramFilesRoot(), L"PinyinIME");
 }
 
+// Kept as the default-install-root helper for code that has no explicit root
+// (for example portable/test launches). Installed binaries live in
+// <root>\versions\<version>-<buildId>, not directly under <root>.
 inline std::wstring GetPinyinInstallDirectoryW() {
-    return JoinPath(GetProgramFilesRoot(), L"PinyinIME");
+    return GetPinyinInstallRootW();
+}
+
+inline std::wstring GetPinyinDictRootW() {
+    return JoinPath(GetPinyinDataDirectoryW(), L"dict");
+}
+
+inline std::wstring GetPinyinDictDirectoryForVersionW(
+    const std::wstring& version_id) {
+    if (version_id.empty()) return GetPinyinDataDirectoryW();
+    return JoinPath(GetPinyinDictRootW(), version_id);
+}
+
+inline std::wstring ModuleDirectoryW(HMODULE module);
+
+inline bool LeafEqualsNoCase(const std::wstring& path, const wchar_t* leaf) {
+    std::wstring trimmed = path;
+    while (!trimmed.empty() &&
+           (trimmed.back() == L'\\' || trimmed.back() == L'/')) {
+        trimmed.pop_back();
+    }
+    const size_t slash = trimmed.find_last_of(L"\\/");
+    const std::wstring name = slash == std::wstring::npos
+        ? trimmed : trimmed.substr(slash + 1);
+    return leaf != nullptr && _wcsicmp(name.c_str(), leaf) == 0;
+}
+
+// Return "<version>-<buildId>" when the module is running from
+// <InstallRoot>\versions\<id>; otherwise empty (portable/development mode).
+inline std::wstring GetPinyinVersionIdFromModuleDirectory(
+    const std::wstring& moduleDirectory) {
+    std::wstring dir = moduleDirectory;
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
+        dir.pop_back();
+    }
+    if (dir.empty()) return {};
+    const size_t lastSlash = dir.find_last_of(L"\\/");
+    if (lastSlash == std::wstring::npos) return {};
+    const std::wstring leaf = dir.substr(lastSlash + 1);
+    const std::wstring parent = dir.substr(0, lastSlash);
+    if (!LeafEqualsNoCase(parent, L"versions")) return {};
+    return leaf;
+}
+
+inline std::wstring GetPinyinInstallRootFromVersionDirectory(
+    const std::wstring& versionDirectory) {
+    std::wstring dir = versionDirectory;
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
+        dir.pop_back();
+    }
+    const size_t leafSlash = dir.find_last_of(L"\\/");
+    if (leafSlash == std::wstring::npos) return {};
+    const std::wstring versionsDir = dir.substr(0, leafSlash);
+    const size_t versionsSlash = versionsDir.find_last_of(L"\\/");
+    if (versionsSlash == std::wstring::npos) return {};
+    return versionsDir.substr(0, versionsSlash);
+}
+
+// Runtime dictionary directory:
+//   installed layout: %ProgramData%\PinyinIME\dict\<version>-<buildId>
+//   override/test run: PINYINIME_DICT_DIR when explicitly set
+//   portable/dev:     %ProgramData%\PinyinIME (legacy direct dict.bin)
+inline std::wstring GetPinyinDictDirectoryW(HMODULE module = nullptr) {
+    const std::wstring explicitDir = GetEnvironmentPath(L"PINYINIME_DICT_DIR");
+    if (!explicitDir.empty()) return explicitDir;
+    const std::wstring moduleDirectory = ModuleDirectoryW(module);
+    const std::wstring versionId =
+        GetPinyinVersionIdFromModuleDirectory(moduleDirectory);
+    if (!versionId.empty()) return GetPinyinDictDirectoryForVersionW(versionId);
+    return GetPinyinDataDirectoryW();
+}
+
+inline std::wstring GetPinyinDictPathW(HMODULE module = nullptr) {
+    return JoinPath(GetPinyinDictDirectoryW(module), L"dict.bin");
 }
 
 inline std::string Utf8FromWide(const std::wstring& value) {
@@ -166,6 +243,12 @@ inline bool EnsurePinyinDataDirectoriesW() {
     return EnsureDirectoryW(GetPinyinDataDirectoryW()) &&
            EnsureDirectoryW(GetPinyinLogsDirectoryW()) &&
            EnsureDirectoryW(GetPinyinCacheDirectoryW());
+}
+
+inline bool EnsurePinyinDictDirectoriesW() {
+    return EnsurePinyinDataDirectoriesW() &&
+           EnsureDirectoryW(GetPinyinDictRootW()) &&
+           EnsureDirectoryW(GetPinyinDictDirectoryW());
 }
 
 } // namespace pinyin_paths

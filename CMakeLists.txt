@@ -1699,6 +1699,46 @@ set_target_properties(test_theme PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
+# Transactional file replacement/deletion primitives shared by installer and
+# uninstaller. Reboot scheduling itself is exercised in an elevated VM.
+add_executable(test_file_operations
+    test/test_file_operations.cpp
+    shared/file_operations.h
+)
+
+target_include_directories(test_file_operations PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_file_operations PRIVATE kernel32 ole32)
+
+set_target_properties(test_file_operations PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Installed version directories map to a per-version ProgramData dictionary
+# directory while legacy/dev layouts remain readable.
+add_executable(test_runtime_paths
+    test/test_runtime_paths.cpp
+    shared/runtime_paths.h
+)
+
+target_include_directories(test_runtime_paths PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_runtime_paths PRIVATE kernel32)
+
+set_target_properties(test_runtime_paths PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
 # Pending installation state persistence and file fingerprint test
 add_executable(test_install_state
     test/test_install_state.cpp

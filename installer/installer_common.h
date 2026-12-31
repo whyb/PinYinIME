@@ -603,6 +603,13 @@ inline std::wstring InstalledVersion() {
     return ReadRegistryString(HKEY_LOCAL_MACHINE, UninstallKeyPath(), L"DisplayVersion");
 }
 
+inline std::wstring InstalledVersionDirectory() {
+    std::wstring path = ReadRegistryString(
+        HKEY_LOCAL_MACHINE, UninstallKeyPath(), L"CurrentVersionDir");
+    if (path.empty()) path = InstalledLocation();
+    return NormalizeDir(path);
+}
+
 inline bool WriteRegistryString(HKEY key, const wchar_t* name, const std::wstring& value) {
     return RegSetValueExW(key, name, 0, REG_SZ, (const BYTE*)value.c_str(),
         (DWORD)((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
@@ -633,7 +640,9 @@ inline DWORD DirectorySizeKB(const std::wstring& directory) {
 }
 
 inline bool WriteUninstallEntry(const std::wstring& installDirectory,
-                                const std::wstring& uninstallerPath) {
+                                const std::wstring& uninstallerPath,
+                                const std::wstring& versionDirectory = {},
+                                const std::wstring& displayVersion = {}) {
     HKEY key = nullptr;
     DWORD disposition = 0;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, UninstallKeyPath(), 0, nullptr,
@@ -641,13 +650,19 @@ inline bool WriteUninstallEntry(const std::wstring& installDirectory,
             nullptr, &key, &disposition) != ERROR_SUCCESS) return false;
 
     const std::wstring installDir = NormalizeDir(installDirectory);
-    const std::wstring appExe = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
+    const std::wstring versionDir =
+        versionDirectory.empty() ? installDir : NormalizeDir(versionDirectory);
+    const std::wstring appExe =
+        pinyin_paths::JoinPath(versionDir, L"PinyinIME.exe");
     const std::wstring quotedUninstaller = L"\"" + uninstallerPath + L"\"";
+    const std::wstring version =
+        displayVersion.empty() ? std::wstring(VersionString()) : displayVersion;
     bool ok = true;
     ok &= WriteRegistryString(key, L"DisplayName", L"极简拼音输入法");
     ok &= WriteRegistryString(key, L"Publisher", L"PinyinIME Project");
-    ok &= WriteRegistryString(key, L"DisplayVersion", VersionString());
+    ok &= WriteRegistryString(key, L"DisplayVersion", version);
     ok &= WriteRegistryString(key, L"InstallLocation", installDir);
+    ok &= WriteRegistryString(key, L"CurrentVersionDir", versionDir);
     ok &= WriteRegistryString(key, L"DisplayIcon", appExe);
     ok &= WriteRegistryString(key, L"UninstallString", quotedUninstaller);
     ok &= WriteRegistryString(key, L"QuietUninstallString", quotedUninstaller + L" /S");

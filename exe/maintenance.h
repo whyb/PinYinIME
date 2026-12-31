@@ -169,18 +169,20 @@ inline ProcessResult RunProcessCapture(const std::wstring& commandLine,
     return result;
 }
 
-inline bool CompileDictionary(const std::wstring& installDirectory,
-                              std::wstring* detail = nullptr) {
+inline bool CompileDictionaryTo(const std::wstring& installDirectory,
+                                const std::wstring& dataDir,
+                                const std::wstring& versionId,
+                                std::wstring* detail = nullptr) {
     const std::wstring installDir = NormalizeDirectory(installDirectory);
     const std::wstring compiler = pinyin_paths::JoinPath(installDir, L"dict_compiler.exe");
     const std::wstring cnDicts = pinyin_paths::JoinPath(installDir, L"cn_dicts");
     const std::wstring enDicts = pinyin_paths::JoinPath(installDir, L"en_dicts");
     const std::wstring professionalDicts =
         pinyin_paths::JoinPath(installDir, L"professional_dicts");
-    const std::wstring dataDir = pinyin_paths::GetPinyinDataDirectoryW();
 
-    if (!pinyin_paths::EnsurePinyinDataDirectoriesW()) {
-        if (detail) *detail = L"无法创建 ProgramData\\PinyinIME";
+    if (!pinyin_paths::EnsurePinyinDataDirectoriesW() ||
+        !pinyin_paths::EnsureDirectoryW(dataDir)) {
+        if (detail) *detail = L"无法创建词库输出目录";
         return false;
     }
     if (!FileExists(compiler) || !DirectoryExists(cnDicts) ||
@@ -284,7 +286,9 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
         return fail(L"专业词库编译失败", professional.output);
     }
 
-    const std::wstring stamp = PinyinDictionaryVersionStamp(VersionString());
+    const std::wstring stampSource =
+        versionId.empty() ? std::wstring(VersionString()) : versionId;
+    const std::wstring stamp = PinyinDictionaryVersionStamp(stampSource.c_str());
     std::wstring publishError;
     if (!pinyin_dict::PublishDictionaryStaging(staging, dataDir, stamp, &publishError)) {
         return fail(L"无法发布新词库: " + publishError);
@@ -295,6 +299,16 @@ inline bool CompileDictionary(const std::wstring& installDirectory,
     if (detail) *detail = L"词库编译完成";
     AppendLog(L"Dictionary compile succeeded");
     return true;
+}
+
+
+inline bool CompileDictionary(const std::wstring& installDirectory,
+                              std::wstring* detail = nullptr) {
+    return CompileDictionaryTo(
+        installDirectory,
+        pinyin_paths::GetPinyinDictDirectoryW(),
+        VersionString(),
+        detail);
 }
 
 inline bool RegisterInstallationFilesOnly(const std::wstring& installDirectory,
@@ -402,21 +416,32 @@ inline bool StopDictionaryService(std::wstring* detail = nullptr) {
 }
 
 inline int RunMaintenanceCommand(int argc, wchar_t** argv) {
-    std::wstring installDir = NormalizeDirectory(pinyin_paths::ModuleDirectoryW());
+    const std::wstring moduleDir = NormalizeDirectory(pinyin_paths::ModuleDirectoryW());
+    std::wstring installDir = moduleDir;
+    std::wstring dictDir = pinyin_paths::GetPinyinDictDirectoryW();
+    std::wstring versionId =
+        pinyin_paths::GetPinyinVersionIdFromModuleDirectory(moduleDir);
     std::wstring command;
     for (int i = 0; i < argc; ++i) {
         std::wstring arg = argv[i];
         if (arg == L"--install-dir" && i + 1 < argc) {
             installDir = NormalizeDirectory(argv[++i]);
+        } else if (arg == L"--dict-dir" && i + 1 < argc) {
+            dictDir = NormalizeDirectory(argv[++i]);
+        } else if (arg == L"--version-id" && i + 1 < argc) {
+            versionId = argv[++i];
         } else if (arg.rfind(L"--maintenance-", 0) == 0) {
             command = arg;
         }
     }
     if (command.empty()) return -1;
+    if (versionId.empty()) versionId = VersionString();
 
     std::wstring detail;
     bool ok = false;
-    if (command == L"--maintenance-compile-dict") ok = CompileDictionary(installDir, &detail);
+    if (command == L"--maintenance-compile-dict") {
+        ok = CompileDictionaryTo(installDir, dictDir, versionId, &detail);
+    }
     else if (command == L"--maintenance-register") ok = RegisterInstallation(installDir, &detail);
     else if (command == L"--maintenance-register-files") ok = RegisterInstallationFilesOnly(installDir, &detail);
     else if (command == L"--maintenance-register-files-machine") ok = RegisterInstallationFilesMachineOnly(installDir, &detail);
