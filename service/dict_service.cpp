@@ -26,6 +26,7 @@
 #include "../shared/hot_dict.h"
 #include "../shared/ipc_protocol.h"
 #include "../shared/ime_ipc.h"
+#include "../shared/service_mutex_security.h"
 #include "pinyin_version.h"
 #include "../shared/runtime_paths.h"
 #include "../shared/dictionary_version_stamp.h"
@@ -1246,27 +1247,44 @@ int wmain(int argc, wchar_t* argv[])
     // ── Single-instance check MUST happen before any dictionary work ────
     // Otherwise a second instance can race the active service while both try
     // to rebuild or replace the same dictionary files.
+    //
+    // The mutex is created by a SYSTEM boot task but inspected by elevated
+    // installers and maintenance processes. Give it an explicit DACL so an
+    // existing object is always distinguishable from a missing one, including
+    // after an upgrade from a build that used the default DACL.
 #ifdef PINYINIME_SERVICE_TESTING
     const std::wstring serviceMutexName =
         L"Local\\PinyinIME_" + testOptions.ipc_tag + L"_DictService_SingleInstance";
 #else
     const std::wstring serviceMutexName = PinyinIME_DICT_SERVICE_MUTEX;
 #endif
-    unique_handle hSingleInstance(CreateMutexW(nullptr, TRUE, serviceMutexName.c_str()));
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        DWORD waitResult = WaitForSingleObject(hSingleInstance.get(), 0);
+    ServiceMutexSecurityAttributes mutexSecurity;
+    SetLastError(ERROR_SUCCESS);
+    unique_handle hSingleInstance(CreateMutexW(
+        mutexSecurity.get(), TRUE, serviceMutexName.c_str()));
+    const DWORD mutexError = hSingleInstance.valid() ? GetLastError() : ERROR_SUCCESS;
+    if (!hSingleInstance.valid()) {
+        const DWORD error = GetLastError();
+        LOG_CRITICAL("Failed to create single-instance mutex (%ls, err=%lu)",
+                     serviceMutexName.c_str(), error);
+        return (error == ERROR_ACCESS_DENIED || error == ERROR_PRIVILEGE_NOT_HELD)
+                   ? 3
+                   : 2;
+    }
+    if (mutexError == ERROR_ALREADY_EXISTS) {
+        const DWORD waitResult = WaitForSingleObject(hSingleInstance.get(), 0);
         if (waitResult == WAIT_ABANDONED) {
             LOG("Took over abandoned mutex (previous instance crashed)");
         } else if (waitResult == WAIT_OBJECT_0) {
             LOG("Acquired existing mutex");
-        } else {
+        } else if (waitResult == WAIT_TIMEOUT) {
             LOG("Another instance is already running — exiting");
             return 0;
+        } else {
+            LOG_CRITICAL("Failed to acquire single-instance mutex (err=%lu)",
+                         GetLastError());
+            return 2;
         }
-    }
-    if (!hSingleInstance.valid()) {
-        LOG("Failed to create single-instance mutex");
-        return 0;
     }
 
     // ── Verify or rebuild dictionary set ────────────────────────────────

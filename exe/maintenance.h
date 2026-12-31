@@ -307,8 +307,20 @@ inline bool CompileDictionaryTo(const std::wstring& installDirectory,
 
 inline bool UnregisterInstallation(const std::wstring& installDirectory, std::wstring* detail = nullptr) {
     bool ok = true;
-    if (ServiceManager::isServiceRunning() && !ServiceManager::stopService(8000)) ok = false;
-    ServiceManager::uninstallAutoStart();
+    std::wstring stopRoot =
+        pinyin_paths::GetPinyinInstallRootFromVersionDirectory(installDirectory);
+    if (stopRoot.empty()) stopRoot = installDirectory;
+    std::wstring stopError;
+    if (!ServiceManager::stopService(8000, stopRoot, &stopError)) {
+        ok = false;
+        AppendLog(L"Dictionary service stop failed during unregister: " + stopError);
+    }
+    std::wstring taskError;
+    if (!ServiceManager::uninstallAutoStart(&taskError)) {
+        ok = false;
+        AppendLog(L"Dictionary service task delete failed during unregister: " +
+                  taskError);
+    }
 
     const TsfRegistrationResult registration = UnregisterTsfInstallation(
         NormalizeDirectory(installDirectory));
@@ -583,9 +595,10 @@ inline int RunMaintenanceCommand(int argc, wchar_t** argv) {
         else if (detail.empty()) detail = L"词库服务启动失败";
     } else if (command == L"--maintenance-stop-service") {
         const std::wstring allowed = installRoot.empty() ? installDir : installRoot;
-        ok = !ServiceManager::isServiceRunning() ||
-             ServiceManager::stopService(8000, allowed);
-        detail = ok ? L"词库服务已停止" : L"词库服务停止失败";
+        std::wstring stopError;
+        ok = ServiceManager::stopService(8000, allowed, &stopError);
+        detail = ok ? L"词库服务已停止"
+                    : L"词库服务停止失败: " + stopError;
     } else if (command == L"--maintenance-unregister") {
         ok = UnregisterInstallation(installDir, &detail);
     } else if (command == L"--maintenance-user-context") {

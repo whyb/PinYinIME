@@ -146,6 +146,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     bool feedback = false;
     bool previewDark = false;
     bool previewLight = false;
+    bool unsupportedMaintenanceCommand = false;
     {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(lpCmdLine, &argc);
@@ -156,6 +157,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                 return maintenanceExit;
             }
             for (int i = 0; i < argc; ++i) {
+                if (_wcsnicmp(argv[i], L"--maintenance-", 14) == 0) {
+                    unsupportedMaintenanceCommand = true;
+                }
                 if (_wcsicmp(argv[i], L"--tray") == 0) trayOnly = true;
                 if (_wcsicmp(argv[i], L"--feedback") == 0) feedback = true;
                 if (_wcsicmp(argv[i], L"--ui-preview-dark") == 0) previewDark = true;
@@ -163,6 +167,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
             }
             LocalFree(argv);
         }
+    }
+    if (unsupportedMaintenanceCommand) {
+        // A maintenance invocation must never degrade into an interactive
+        // settings window. Older packages that receive a newer maintenance
+        // switch used to fall through here and pop the settings UI in the
+        // middle of an installer/rollback.
+        maintenance::AppendLog(L"Unsupported maintenance command; refusing to open settings UI");
+        return 2;
     }
 
     const bool previewMode = previewDark || previewLight;

@@ -763,16 +763,18 @@ inline bool RuntimeInvokeMaintenance(const std::wstring& exeDir,
                                        timeout, detail);
 }
 
-inline bool StopOwnService(const std::wstring& allowedDirectory);
+inline bool StopOwnService(const std::wstring& allowedDirectory,
+                            std::wstring* detail = nullptr);
 
-inline bool RuntimeStopService(const std::wstring& allowedDirectory) {
+inline bool RuntimeStopService(const std::wstring& allowedDirectory,
+                               std::wstring* detail = nullptr) {
 #ifdef PINYINIME_INSTALLER_TESTING
     if (g_transaction_test_hooks != nullptr &&
         g_transaction_test_hooks->stop_service) {
         return g_transaction_test_hooks->stop_service(allowedDirectory);
     }
 #endif
-    return StopOwnService(allowedDirectory);
+    return StopOwnService(allowedDirectory, detail);
 }
 
 inline bool RuntimeUninstallServiceTask(std::wstring* error = nullptr) {
@@ -1233,9 +1235,9 @@ inline bool RuntimeRestorePreviousUserContext(
         WidePath(record.install_dir), WidePath(record.previous_install_root),
         record.create_start_menu, record.create_desktop, false, false, detail);
 }
-inline bool StopOwnService(const std::wstring& allowedDirectory) {
-    return !ServiceManager::isServiceRunning() ||
-           ServiceManager::stopService(8000, allowedDirectory);
+inline bool StopOwnService(const std::wstring& allowedDirectory,
+                            std::wstring* detail) {
+    return ServiceManager::stopService(8000, allowedDirectory, detail);
 }
 
 inline bool RuntimeVerifyInstalled(const std::wstring& versionDirectory,
@@ -1248,6 +1250,53 @@ inline bool RuntimeVerifyInstalled(const std::wstring& versionDirectory,
 #endif
     return VerifyTsfRegistrationForVersion(versionDirectory, error) &&
            VerifyInstalledImeFile(versionDirectory, error);
+}
+
+inline bool RuntimeUpdateRegistrationPathsFallback(
+        const std::wstring& versionDirectory,
+        std::wstring* detail = nullptr) {
+#ifdef PINYINIME_INSTALLER_TESTING
+    if (g_transaction_test_hooks != nullptr &&
+        g_transaction_test_hooks->maintenance) {
+        return g_transaction_test_hooks->maintenance(
+            versionDirectory, versionDirectory,
+            L"--maintenance-update-registration-paths");
+    }
+#endif
+    const TsfRegistrationResult registration =
+        UpdateTsfRegistrationPaths(versionDirectory);
+    if (TsfRegistrationFailed(registration)) {
+        if (detail != nullptr) {
+            *detail = L"更新旧版本 TSF/COM 注册路径失败: " +
+                      TsfRegistrationSummary(registration);
+        }
+        return false;
+    }
+    if (pinyin_tsf::FindLegacyImeKeys().empty()) {
+        std::wstring klid;
+        const HRESULT legacy =
+            pinyin_tsf::EnsureLegacyImeMachineRegistration(&klid);
+        if (FAILED(legacy) || klid.empty()) {
+            if (detail != nullptr) *detail = L"恢复旧版本 IMM32 键盘布局失败";
+            return false;
+        }
+    }
+    if (detail != nullptr) *detail = L"旧版本注册路径已恢复";
+    return true;
+}
+
+inline bool RuntimeInstallServiceTaskFallback(
+        const std::wstring& versionDirectory,
+        std::wstring* detail = nullptr) {
+#ifdef PINYINIME_INSTALLER_TESTING
+    if (g_transaction_test_hooks != nullptr &&
+        g_transaction_test_hooks->maintenance) {
+        return g_transaction_test_hooks->maintenance(
+            versionDirectory, versionDirectory,
+            L"--maintenance-install-service-task");
+    }
+#endif
+    return ServiceManager::installAutoStart(versionDirectory, detail);
 }
 
 inline void RuntimeCleanupAfterCommit(const install_state::Record& record,
@@ -1271,69 +1320,114 @@ inline bool RevertActiveSwitch(install_state::Record* record,
     const std::wstring newVersionDir = NormalizeDir(WidePath(record->install_dir));
     const std::wstring newDictDir = NormalizeDir(WidePath(record->dict_dir));
     const bool firstInstall = record->previous_version_dir.empty();
-    const std::wstring oldRoot = firstInstall
-        ? std::wstring() : NormalizeDir(WidePath(record->previous_install_root));
     const std::wstring oldVersionDir = firstInstall
         ? std::wstring() : NormalizeDir(WidePath(record->previous_version_dir));
 
+    auto appendError = [&](const std::wstring& message) {
+        ok = false;
+        if (error == nullptr || message.empty()) return;
+        if (!error->empty()) *error += L"\r\n";
+        *error += message;
+    };
+
     if (!RestoreUserDataIfTargetModified(*record, error)) return false;
 
-    if (!RuntimeStopService(newVersionDir)) {
-        ok = false;
-        if (error != nullptr) *error = L"无法停止新版本词库服务";
+    std::wstring stopDetail;
+    if (!RuntimeStopService(installRoot, &stopDetail)) {
+        std::wstring message = L"无法停止新版本词库服务";
+        if (!stopDetail.empty()) message += L": " + stopDetail;
+        appendError(message);
     }
 
     if (firstInstall) {
+        std::wstring userDetail;
         if (record->user_context_applied &&
             !RuntimeInvokeUserContext(newVersionDir, installRoot,
-                               record->create_start_menu, record->create_desktop,
-                               true, true, nullptr)) {
-            ok = false;
+                                      record->create_start_menu,
+                                      record->create_desktop,
+                                      true, true, &userDetail)) {
+            appendError(userDetail.empty() ? L"首次安装用户上下文回滚失败"
+                                           : L"首次安装用户上下文回滚失败: " +
+                                                 userDetail);
         }
         if (FileExists(pinyin_paths::JoinPath(newVersionDir, L"PinyinIME.exe"))) {
             std::wstring detail;
             if (!RuntimeInvokeMaintenance(
-                    newVersionDir, newVersionDir, L"--maintenance-unregister", L"",
-                    180000, &detail)) {
-                // Fall through to best-effort direct cleanup below.
-                if (error != nullptr) *error = detail;
+                    newVersionDir, newVersionDir, L"--maintenance-unregister",
+                    L"", 180000, &detail)) {
+                appendError(detail.empty() ? L"首次安装注册回滚失败"
+                                           : L"首次安装注册回滚失败: " + detail);
             }
         }
-        RuntimeUninstallServiceTask(nullptr);
+        std::wstring taskError;
+        if (!RuntimeUninstallServiceTask(&taskError)) {
+            appendError(taskError.empty() ? L"删除词典服务任务失败"
+                                          : L"删除词典服务任务失败: " + taskError);
+        }
         RuntimeRemoveCommonShortcuts();
     } else {
-        const std::wstring commandExe =
-            FileExists(pinyin_paths::JoinPath(newVersionDir, L"PinyinIME.exe"))
-                ? newVersionDir : oldVersionDir;
+        const bool haveNewHelper = FileExists(
+            pinyin_paths::JoinPath(newVersionDir, L"PinyinIME.exe"));
         std::wstring detail;
-        if (!RuntimeInvokeMaintenance(
-                commandExe, oldVersionDir,
-                L"--maintenance-update-registration-paths", L"", 120000, &detail)) {
-            ok = false;
-            if (error != nullptr) *error = detail;
+        // Never invoke an older PinyinIME.exe with maintenance switches it may
+        // not understand: older builds used to fall through to the settings UI.
+        // Use the new helper when available; otherwise restore registrations
+        // in-process with the shared registration APIs.
+        const bool registrationOk = haveNewHelper
+            ? RuntimeInvokeMaintenance(
+                  newVersionDir, oldVersionDir,
+                  L"--maintenance-update-registration-paths", L"", 120000,
+                  &detail)
+            : RuntimeUpdateRegistrationPathsFallback(oldVersionDir, &detail);
+        if (!registrationOk) {
+            appendError(detail.empty() ? L"恢复旧版本注册路径失败"
+                                       : L"恢复旧版本注册路径失败: " + detail);
         }
-        if (!RuntimeInvokeMaintenance(
-                commandExe, oldVersionDir,
-                L"--maintenance-install-service-task", L"", 120000, &detail)) {
-            ok = false;
-            if (error != nullptr) *error = detail;
+
+        detail.clear();
+        const bool serviceTaskOk = haveNewHelper
+            ? RuntimeInvokeMaintenance(
+                  newVersionDir, oldVersionDir,
+                  L"--maintenance-install-service-task", L"", 120000, &detail)
+            : RuntimeInstallServiceTaskFallback(oldVersionDir, &detail);
+        if (!serviceTaskOk) {
+            appendError(detail.empty() ? L"恢复旧版本词典服务任务失败"
+                                       : L"恢复旧版本词典服务任务失败: " + detail);
         }
+
         std::wstring uiError;
-        if (!RuntimeRestoreUninstallEntry(*record, &uiError)) ok = false;
-        if (!RuntimeRestoreCommonShortcuts(*record, &uiError)) ok = false;
+        if (!RuntimeRestoreUninstallEntry(*record, &uiError)) {
+            appendError(uiError.empty() ? L"恢复旧版本卸载项失败"
+                                        : L"恢复旧版本卸载项失败: " + uiError);
+        }
+        uiError.clear();
+        if (!RuntimeRestoreCommonShortcuts(*record, &uiError)) {
+            appendError(uiError.empty() ? L"恢复旧版本快捷方式失败"
+                                        : L"恢复旧版本快捷方式失败: " + uiError);
+        }
+        detail.clear();
         if (record->user_context_applied &&
             !RuntimeRestorePreviousUserContext(*record, &detail)) {
-            ok = false;
+            appendError(detail.empty() ? L"恢复旧版本用户上下文失败"
+                                       : L"恢复旧版本用户上下文失败: " + detail);
         }
     }
 
-    if (!RestoreTrackedReplacements(record, error)) ok = false;
+    std::wstring replaceError;
+    if (!RestoreTrackedReplacements(record, &replaceError)) {
+        appendError(replaceError.empty() ? L"恢复旧版本被替换文件失败"
+                                         : L"恢复旧版本被替换文件失败: " +
+                                               replaceError);
+    }
     if (firstInstall) RemoveFirstInstallStableFiles(*record);
 
-    if (!firstInstall && FileExists(pinyin_paths::JoinPath(oldVersionDir, L"PinyinIME.exe"))) {
-        if (!RuntimeStartService(oldVersionDir)) {
-            ok = false;
-            if (error != nullptr) *error = L"旧版本词库服务重启失败";
+    if (!firstInstall &&
+        FileExists(pinyin_paths::JoinPath(oldVersionDir, L"PinyinIME.exe"))) {
+        std::wstring startDetail;
+        if (!RuntimeStartService(oldVersionDir, &startDetail)) {
+            appendError(startDetail.empty() ? L"旧版本词库服务重启失败"
+                                            : L"旧版本词库服务重启失败: " +
+                                                  startDetail);
         }
     }
 
@@ -1610,9 +1704,13 @@ inline InstallSwitchResult ExecutePreparedInstall(
         record->old_service_task_disabled = false;
     }
     const std::wstring oldServiceRoot = oldRoot.empty() ? root : oldRoot;
-    if (!RuntimeStopService(oldServiceRoot)) {
+    std::wstring serviceStopError;
+    if (!RuntimeStopService(oldServiceRoot, &serviceStopError)) {
         RollbackFailedInstall(record, statePath, true, nullptr);
-        if (error != nullptr) *error = L"旧版本词库服务停止失败";
+        if (error != nullptr) {
+            *error = L"旧版本词库服务停止失败";
+            if (!serviceStopError.empty()) *error += L": " + serviceStopError;
+        }
         return InstallSwitchResult::Failed;
     }
 

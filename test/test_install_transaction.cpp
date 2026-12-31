@@ -234,6 +234,30 @@ int wmain() {
         Check(!IsDir(fx.newVersionDir), "rollback removes new version directory");
     }
 
+    // Rollback must keep the first root-cause error instead of overwriting it
+    // with a later registration/service failure.
+    CleanupTree(fx.root);
+    {
+        install_state::Record record;
+        Check(ResetFilesAndRecord(fx, &record), "prepare rollback error fixture");
+        std::string failStage;
+        installer_tx::TransactionTestHooks hooks = MakeHooks(fx, &failStage);
+        hooks.stop_service = [](const std::wstring&) { return false; };
+        hooks.maintenance = [](const std::wstring&, const std::wstring&,
+                               const std::wstring& command) {
+            return command != L"--maintenance-update-registration-paths";
+        };
+        installer_tx::g_transaction_test_hooks = &hooks;
+        std::wstring rollbackError;
+        const bool rolledBack =
+            installer_tx::RevertActiveSwitch(&record, true, &rollbackError);
+        installer_tx::g_transaction_test_hooks = nullptr;
+        Check(!rolledBack, "rollback reports failure");
+        Check(rollbackError.find(L"无法停止新版本词库服务") != std::wstring::npos &&
+                  rollbackError.find(L"恢复旧版本注册路径失败") != std::wstring::npos,
+              "rollback preserves all root-cause errors");
+    }
+
     // Recovery of a Prepared/BackedUp record (crash before switch) removes the
     // unpublished target directories and the state file.
     CleanupTree(fx.root);

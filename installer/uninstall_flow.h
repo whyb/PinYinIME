@@ -353,9 +353,11 @@ inline bool PerformUninstallCore(const std::wstring& requestedDirectory,
     }
 
     report(24, L"正在停止后台服务...", L"PinyinIME Dict Service");
-    if (!installer_tx::StopOwnService(normalizedRoot)) {
+    std::wstring stopServiceDetail;
+    if (!installer_tx::StopOwnService(normalizedRoot, &stopServiceDetail)) {
         if (!warning.empty()) warning += L"\r\n";
         warning += L"后台词库服务未能立即停止，相关文件将在重启后清理";
+        if (!stopServiceDetail.empty()) warning += L": " + stopServiceDetail;
     }
     std::wstring taskError;
     if (!ServiceManager::uninstallAutoStart(&taskError)) {

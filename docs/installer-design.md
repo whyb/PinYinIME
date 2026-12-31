@@ -127,6 +127,8 @@ sequenceDiagram
 
 词库 manifest 的 stamp 由产品版本 `PINYINIME_VERSION` 与编译策略 revision 组成，不包含每次安装唯一的 `<buildId>`；安装器、编译维护命令和词库服务共用 `shared/dictionary_version_stamp.h` 中的同一个定义，因此新服务不会把安装器刚编译好的词库再次判定为过期。
 
+词典服务的单实例互斥量使用 `shared/service_mutex_security.h` 中的显式 DACL，只允许 SYSTEM 和 Administrators 访问；普通令牌拿不到句柄，也就不能通过长期持有对象或抢先占用名称来阻断升级。SYSTEM 开机任务创建的互斥量对提权安装器可识别，其他令牌遇到 `ERROR_ACCESS_DENIED` 时按“服务仍存在”处理，而不是误判为未运行。停止服务时先发全局/本地停止事件等待优雅退出，再按唯一进程名 `PinyinIMEDictService.exe` 枚举所有版本目录和会话中的残留实例（同一产品只有一个全局单实例；必要时启用 `SeDebugPrivilege` 后终止），只有进程和互斥量都消失才返回成功；无法确认停止时安装停在切换注册前并回滚。服务就绪等待绑定本次启动的进程句柄，退出时报告具体退出码；未知 `--maintenance-*` 命令直接返回错误，绝不回退到设置界面。回滚优先使用新版本目录中的 `PinyinIME.exe`；若该文件缺失则安装器在当前进程内直接恢复旧注册和服务任务，绝不把新版维护命令交给旧版可执行文件。
+
 迁移/升级/修复/重装/降级都不卸载 TSF profile、CLSID 和键盘布局，只更新注册路径。降级在修改系统前比较 `settings.json` 的 `configVersion` 与目标版本支持值，并要求用户确认。
 
 回滚时，只有当 `user_data_modified_by_target=true` 时才用备份覆盖 `settings.json`/`user.dict`；本次切换和自检路径不写这两个文件，因此通常不会覆盖升级期间其他旧进程写入的学习记录。首次安装失败会撤销本次创建的注册、任务和版本目录，不删除已有用户数据。
@@ -197,6 +199,7 @@ sequenceDiagram
 - `test_install_state`：格式 2 往返、期望文件与待改名指纹校验、非法根/UNC/父目录拒绝、旧格式 1 拒绝。
 - `test_install_transaction`：通过编译期 `PINYINIME_INSTALLER_TESTING` 钩子注入步骤 5–7 失败并验证旧 `.ime`/`uninstaller.exe` 恢复、新目录删除、提交成功和 Prepared 事务恢复；测试钩子不进入发布安装器。
 - `test_uninstall_flow`：卸载根解析、中断卸载保留选项恢复、旧扁平文件清理、文件树删除。
+- `test_service_manager`：模拟 DACL 拒绝访问的 SYSTEM 式单实例互斥量，验证仍能识别旧服务、等待其退出后再启动新服务；覆盖停止事件不可打开时按进程名强制停止，以及启动前退出时的具体退出码。
 - `test_ipc_fail_open`：服务不可用放行规则、V 模式/修饰键/Caps Lock 不误放行、中文标点放行。
 - 既有 `test_dict_client_nonblocking`、`test_pinyin_settings`、`test_legacy_ime_registration` 等回归测试。
 

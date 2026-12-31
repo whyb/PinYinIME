@@ -150,6 +150,7 @@ set(SHARED_HEADERS
     shared/double_pinyin_tables_generated.h
     shared/pinyin_syllables.h
     shared/ime_ipc.h
+    shared/service_mutex_security.h
     shared/dpi_helper.h
     shared/system_theme.h
     shared/theme_utils.h
@@ -943,6 +944,60 @@ target_link_libraries(test_service_lifecycle PRIVATE user32 kernel32 advapi32)
 add_dependencies(test_service_lifecycle test_real_dict_service)
 
 set_target_properties(test_service_lifecycle PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Minimal fake dictionary service for service-manager lifecycle tests. The
+# production process name is unique, so tests use a dedicated executable name
+# and override all named synchronization objects.
+add_executable(test_service_manager_fake_service
+    test/test_service_manager_fake_service.cpp
+    shared/unique_handle.h
+)
+
+target_include_directories(test_service_manager_fake_service PRIVATE
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_service_manager_fake_service PRIVATE kernel32 advapi32)
+
+set_target_properties(test_service_manager_fake_service PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    OUTPUT_NAME "PinyinIMEDictServiceManagerTest"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Verify stale SYSTEM-owned mutexes are detected, old services are stopped,
+# and a replacement service is started only after the old one exits.
+add_executable(test_service_manager
+    test/test_service_manager.cpp
+    exe/service_manager.h
+    exe/task_scheduler.h
+    shared/ime_ipc.h
+    shared/runtime_paths.h
+    shared/unique_handle.h
+)
+
+target_compile_definitions(test_service_manager PRIVATE
+    PINYINIME_SERVICE_MANAGER_TESTING=1
+)
+
+target_include_directories(test_service_manager PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/exe
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_service_manager PRIVATE
+    kernel32 user32 advapi32 ole32 oleaut32 taskschd
+)
+add_dependencies(test_service_manager PinyinIME test_service_manager_fake_service)
+
+set_target_properties(test_service_manager PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
@@ -1805,7 +1860,7 @@ target_include_directories(test_install_transaction PRIVATE
 
 target_link_libraries(test_install_transaction PRIVATE
     kernel32 user32 advapi32 shell32 ole32 oleaut32 uuid taskschd
-    wtsapi32 userenv comctl32
+    wtsapi32 userenv comctl32 imm32
 )
 
 set_target_properties(test_install_transaction PROPERTIES
@@ -1834,7 +1889,7 @@ target_include_directories(test_uninstall_flow PRIVATE
 
 target_link_libraries(test_uninstall_flow PRIVATE
     kernel32 user32 advapi32 shell32 ole32 oleaut32 uuid taskschd
-    wtsapi32 userenv comctl32
+    wtsapi32 userenv comctl32 imm32
 )
 
 set_target_properties(test_uninstall_flow PROPERTIES
