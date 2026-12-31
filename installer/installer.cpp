@@ -3,6 +3,7 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <imm.h>
 #include <string>
 #include <vector>
 #include <functional>
@@ -11,7 +12,12 @@
 #include <map>
 
 #include "installer_common.h"
-#include "uninstall_flow.h"
+#include "install_transaction.h"
+#include "security_helpers.h"
+#include "transaction_utils.h"
+#include "../shared/file_operations.h"
+#include "../shared/install_state.h"
+#include "../shared/dictionary_manifest.h"
 #include "installer_resources.h"
 #include "installer_theme.h"
 #include "../shared/pinyin_settings.h"
@@ -29,25 +35,7 @@ namespace {
 
 constexpr UINT WM_APP_PROGRESS = WM_APP + 20;
 constexpr UINT WM_APP_DONE = WM_APP + 21;
-constexpr char kArchiveMagic[8] = { 'P','Y','I','M','E','A','R','1' };
 constexpr char kTrailerMagic[16] = { 'P','Y','I','M','E','_','S','E','T','U','P','_','V','1','!','!' };
-constexpr uint32_t kArchiveVersion = 1;
-constexpr const wchar_t* kCoreFileNames[] = {
-    L"PinyinIME.exe", L"PinyinIMEDictService.exe", L"dict_compiler.exe",
-    L"uninstaller.exe",
-    pinyin_platform::kTsfDllX86, pinyin_platform::kTsfDllX64,
-    pinyin_platform::kTsfDllArm64, pinyin_platform::kTsfDllArm64X,
-    pinyin_platform::kImeX86,
-    // Previous flat payload names remain recognized for replacement installs.
-    L"PinyinIMETSF.dll", L"PinyinIMETSF32.dll", L"PinyinIMEIMM32.ime"
-};
-
-struct PayloadEntry {
-    std::wstring path;
-    uint64_t offset = 0;
-    uint64_t size = 0;
-};
-
 class PayloadReader {
 public:
     ~PayloadReader() { Close(); }
@@ -100,6 +88,8 @@ public:
         return archiveOffset_ != 0 && archiveSize_ >= 22;
     }
 
+    uint64_t ArchiveSize() const { return archiveSize_; }
+
     bool Extract(const std::wstring& destination, std::wstring& error,
                  const std::function<void(uint64_t, uint64_t, const std::wstring&)>& progress) {
         if (!EnsureDirectory(destination)) {
@@ -138,11 +128,11 @@ public:
         GetSystemDirectoryW(systemDirectory, MAX_PATH);
         const std::wstring tarPath = pinyin_paths::JoinPath(systemDirectory, L"tar.exe");
         const std::wstring arguments = L"-xf \"" + zipPath + L"\" -C \"" + destination + L"\"";
-        ProcessRunResult extract = RunHiddenAndWait(tarPath, arguments, destination,
+        installer_tx::ProcessRunResult extract = installer_tx::RunHiddenAndWait(tarPath, arguments, destination,
             10 * 60 * 1000);
         DeleteFileW(zipPath.c_str());
-        if (!extract.started || extract.timedOut || extract.exitCode != 0) {
-            error = extract.timedOut ? L"解压安装文件超时" : L"解压安装文件失败";
+        if (!extract.started || extract.timed_out || extract.exit_code != 0) {
+            error = extract.timed_out ? L"解压安装文件超时" : L"解压安装文件失败";
             return false;
         }
         if (!RequiredFilesOnDisk(destination)) {
@@ -179,6 +169,14 @@ private:
             L"cn_dicts\\symbols_v.yaml", L"cn_dicts\\symbols_caps_v.yaml",
             L"cn_dicts\\emoji.txt", L"cn_dicts\\others.txt",
             L"cn_dicts\\Twemoji.Mozilla.ttf", L"cn_dicts\\pinyin_typo.tsv",
+            L"cn_dicts\\8105.dict.yaml", L"cn_dicts\\41448.dict.yaml",
+            L"cn_dicts\\base.dict.yaml", L"cn_dicts\\ext.dict.yaml",
+            L"cn_dicts\\others.dict.yaml", L"cn_dicts\\tencent.dict.yaml",
+            L"en_dicts\\en.dict.yaml", L"en_dicts\\en_ext.dict.yaml",
+            L"en_dicts\\cn_en.txt", L"en_dicts\\cn_en_abc.txt",
+            L"en_dicts\\cn_en_double_pinyin.txt", L"en_dicts\\cn_en_flypy.txt",
+            L"en_dicts\\cn_en_jiajia.txt", L"en_dicts\\cn_en_mspy.txt",
+            L"en_dicts\\cn_en_sogou.txt", L"en_dicts\\cn_en_ziguang.txt",
             L"TWEMOJI_LICENSE.md"
         };
         for (const wchar_t* name : required) {
@@ -276,46 +274,9 @@ std::wstring SelfPath() {
     }
 }
 
-std::wstring TempStagingDirectory() {
-    wchar_t temp[MAX_PATH] = {};
-    GetTempPathW(MAX_PATH, temp);
-    wchar_t suffix[64];
-    swprintf_s(suffix, L"PinyinIME-Setup-%lu", GetCurrentProcessId());
-    return pinyin_paths::JoinPath(temp, suffix);
-}
-
 void CleanupStaging(const std::wstring& staging) {
     size_t ignored = 0;
-    DeleteTreeImmediately(staging, &ignored);
-}
-
-bool HasProductInstallFiles(const std::wstring& directory) {
-    for (const wchar_t* name : kCoreFileNames) {
-        if (FileExists(pinyin_paths::JoinPath(directory, name))) return true;
-    }
-    return false;
-}
-
-bool SameDirectory(const std::wstring& left, const std::wstring& right) {
-    return _wcsicmp(NormalizeDir(left).c_str(), NormalizeDir(right).c_str()) == 0;
-}
-
-void AddUniqueDirectory(std::vector<std::wstring>* directories,
-                        const std::wstring& directory) {
-    const std::wstring normalized = NormalizeDir(directory);
-    if (normalized.empty()) return;
-    for (const auto& existing : *directories) {
-        if (SameDirectory(existing, normalized)) return;
-    }
-    directories->push_back(normalized);
-}
-
-void AppendCoreResources(const std::wstring& directory,
-                         std::vector<std::wstring>* resources) {
-    for (const wchar_t* name : kCoreFileNames) {
-        const std::wstring path = pinyin_paths::JoinPath(directory, name);
-        if (FileExists(path)) resources->push_back(path);
-    }
+    pinyin_file_ops::DeleteTreeImmediate(staging, &ignored);
 }
 
 using RelativePathMapper = std::function<bool(
@@ -493,359 +454,353 @@ bool DeployStagedPayload(const std::wstring& staging,
     return true;
 }
 
-bool LaunchDeferredInstaller(const std::wstring& installDir,
-                             bool createStartMenu,
-                             bool createDesktop,
-                             std::wstring& error) {
-    const std::wstring self = SelfPath();
-    if (self.empty()) {
-        error = L"无法定位安装程序自身，不能启动后台替换进程";
+bool CollectFilesRecursive(const std::wstring& directory,
+                           std::vector<std::wstring>* files,
+                           std::wstring& error) {
+    if (files == nullptr) return false;
+    WIN32_FIND_DATAW data = {};
+    HANDLE find = FindFirstFileW(
+        pinyin_paths::JoinPath(directory, L"*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) {
+        error = L"无法枚举目录: " + directory;
         return false;
     }
-    const std::wstring commandLine = BuildDeferredInstallerCommandLine(
-        self, GetCurrentProcessId(), installDir, createStartMenu, createDesktop);
-    std::vector<wchar_t> buffer(commandLine.begin(), commandLine.end());
-    buffer.push_back(L'\0');
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi = {};
-    const std::wstring workingDirectory = ParentDirectory(self);
-    if (!CreateProcessW(self.c_str(), buffer.data(), nullptr, nullptr, FALSE,
-                        0, nullptr,
-                        workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
-                        &si, &pi)) {
-        error = L"无法启动后台替换进程: " + FormatError(GetLastError());
+    do {
+        if (wcscmp(data.cFileName, L".") == 0 ||
+            wcscmp(data.cFileName, L"..") == 0) {
+            continue;
+        }
+        const std::wstring child = pinyin_paths::JoinPath(directory, data.cFileName);
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                FindClose(find);
+                error = L"部署目录包含重解析点: " + child;
+                return false;
+            }
+            if (!CollectFilesRecursive(child, files, error)) {
+                FindClose(find);
+                return false;
+            }
+        } else {
+            files->push_back(child);
+        }
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    return true;
+}
+
+bool CaptureDeployedFileHashes(install_state::Record* record,
+                               const std::wstring& versionDir,
+                               std::wstring& error) {
+    if (record == nullptr || !DirectoryExists(versionDir)) return false;
+    std::vector<std::wstring> files;
+    if (!CollectFilesRecursive(versionDir, &files, error)) return false;
+    record->expected_files.clear();
+    record->expected_files.reserve(files.size());
+    for (const std::wstring& file : files) {
+        install_state::FileFingerprint fingerprint;
+        if (!install_state::ComputeFileFingerprint(file, &fingerprint, &error)) {
+            error = L"计算部署文件指纹失败: " + file + L"\r\n" + error;
+            return false;
+        }
+        fingerprint.path = pinyin_paths::Utf8FromWide(file);
+        record->expected_files.push_back(std::move(fingerprint));
+    }
+    return true;
+}
+
+bool CheckFreeSpace(const std::wstring& targetDirectory,
+                    uint64_t requiredBytes,
+                    std::wstring& error) {
+    std::wstring volume = targetDirectory;
+    if (volume.size() >= 3 && volume[1] == L':') {
+        volume.resize(3);
+    }
+    ULARGE_INTEGER freeBytes = {};
+    ULARGE_INTEGER totalBytes = {};
+    ULARGE_INTEGER totalFree = {};
+    if (!GetDiskFreeSpaceExW(volume.c_str(), &freeBytes, &totalBytes, &totalFree)) {
+        error = L"无法检查目标磁盘可用空间: " + volume;
         return false;
     }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    if (freeBytes.QuadPart < requiredBytes) {
+        error = L"目标磁盘可用空间不足，至少需要 " +
+                std::to_wstring((requiredBytes + 1024 * 1024 - 1) / (1024 * 1024)) +
+                L" MiB";
+        return false;
+    }
     return true;
 }
 
 bool PerformInstall(const std::wstring& requestedDirectory, HWND owner,
                     bool createStartMenu, bool createDesktop,
                     const ProgressSink& sink, std::wstring& error,
-                    bool& rebootRequired, bool& registrationWarning,
+                    bool& rebootRequired, std::wstring& warning,
                     bool& explorerRestartWarning,
                     bool deferredMode = false,
                     bool* handedOffOut = nullptr) {
+    (void)owner;
+    (void)deferredMode;
     error.clear();
+    warning.clear();
     rebootRequired = false;
-    registrationWarning = false;
     explorerRestartWarning = false;
     if (handedOffOut) *handedOffOut = false;
 
-    const std::wstring installDir = NormalizeDir(requestedDirectory);
-    if (installDir.empty()) { error = L"安装路径不能为空"; return false; }
-    if (installDir.size() >= MAX_PATH) { error = L"安装路径过长"; return false; }
-    if (installDir.size() <= 3) { error = L"不能直接安装到磁盘根目录"; return false; }
+    std::wstring installRoot;
+    if (!installer_security::NormalizeLocalPath(
+            requestedDirectory, &installRoot, &error)) {
+        return false;
+    }
+    if (!installer_security::RejectReparsePointsInPath(installRoot, &error)) {
+        return false;
+    }
 
     const pinyin_platform::PlatformInfo platform = pinyin_platform::CurrentPlatform();
     sink(3, L"正在检查安装环境...",
-         std::wstring(L"管理员权限检查通过；目标架构: ") +
+         std::wstring(L"目标架构: ") +
              pinyin_platform::ArchitectureDirectoryName(platform.native_architecture));
-    std::wstring dataDetail;
-    if (!PrepareProgramData(&dataDetail)) { error = dataDetail; return false; }
 
-    const std::wstring registeredLocation = ReadRegistryString(
-        HKEY_LOCAL_MACHINE, UninstallKeyPath(), L"InstallLocation");
-    const std::wstring oldLocation = registeredLocation.empty()
-        ? installDir : NormalizeDir(registeredLocation);
-
-    // Preserve legacy settings/user dictionaries that still lived next to the
-    // old binaries before any explicit uninstall deletes that directory.
-    MigrateLegacyData(oldLocation, L"");
-
-    const std::wstring settingsPath = pinyin_paths::GetPinyinSettingsPathW();
-    if (!FileExists(settingsPath)) {
-        PinyinSettings firstInstall;
-        pinyin_theme::ApplyFirstInstallAppearance(firstInstall);
-        if (!firstInstall.saveToFile(pinyin_paths::Utf8FromWide(settingsPath))) {
-            error = L"无法创建首次安装主题设置";
-            return false;
-        }
-    }
-
-    // Validate and extract the complete new payload before touching the old
-    // installation. A broken package must never leave an uninstalled machine.
     PayloadReader payload;
     if (!payload.Open(SelfPath(), error) || !payload.HasRequiredFiles()) {
         if (error.empty()) error = L"安装包缺少必要文件";
         return false;
     }
-    const std::wstring staging = TempStagingDirectory();
-    CleanupStaging(staging);
-    sink(6, L"正在校验新安装包...", L"解压安装 payload");
-    if (!payload.Extract(staging, error,
-            [&](uint64_t done, uint64_t total, const std::wstring& path) {
-                const int percent = 6 + static_cast<int>(
-                    12 * done / (total ? total : 1));
-                sink(percent, L"正在校验新安装包...", FileName(path));
-            })) {
-        CleanupStaging(staging);
+    const uint64_t archiveBytes = payload.ArchiveSize();
+    const uint64_t requiredSpace =
+        (std::max<uint64_t>)(128ull * 1024ull * 1024ull, archiveBytes * 6ull);
+    if (!CheckFreeSpace(installRoot, requiredSpace, error) ||
+        !CheckFreeSpace(pinyin_paths::GetPinyinDataDirectoryW(), requiredSpace, error)) {
         return false;
     }
 
-    std::vector<std::wstring> upgradeDirectories;
-    auto addUpgradeDirectory = [&](const std::wstring& directory) {
-        const std::wstring normalized = NormalizeDir(directory);
-        if (normalized.empty() || normalized.size() <= 3) return;
-        // Only product-owned files justify deleting a directory. This guard
-        // prevents a stale/malicious Uninstall registry value from pointing at
-        // an unrelated directory such as Program Files itself.
-        if (!HasProductInstallFiles(normalized)) return;
-        AddUniqueDirectory(&upgradeDirectories, normalized);
-    };
-    addUpgradeDirectory(oldLocation);
-    addUpgradeDirectory(installDir);
-
-    std::vector<std::wstring> checkedDirectories = upgradeDirectories;
-    AddUniqueDirectory(&checkedDirectories, installDir);
-    for (const auto& directory : checkedDirectories) {
-        if (HasPendingFileRenameOperationsForDirectory(directory)) {
-            error = L"Windows 已安排在下次重启时清理或替换 "
-                    L"“" + directory + L"”中的文件。\n\n"
-                    L"为避免旧的重启任务以后删除新版本文件，安装已停止；"
-                    L"请先重启 Windows，再重新运行安装程序。";
-            CleanupStaging(staging);
-            return false;
-        }
-    }
-    std::vector<std::wstring> legacyImePaths;
-    const std::wstring legacyImeDirectory = pinyin_tsf::LegacyImeSystemDirectory();
-    for (const wchar_t* name : {pinyin_platform::kImeX86,
-                                pinyin_platform::kLegacyIme32,
-                                pinyin_platform::kOlderIme32}) {
-        const std::wstring path = pinyin_paths::JoinPath(legacyImeDirectory, name);
-        if (HasPendingFileRenameOperationsForPath(path)) {
-            error = L"Windows 已安排在下次重启时替换或删除 "
-                    L"“" + path + L"”。\n\n"
-                    L"为避免旧的重启任务删除新版本 IMM32 输入法，安装已停止；"
-                    L"请先重启 Windows，再重新运行安装程序。";
-            CleanupStaging(staging);
-            return false;
-        }
-        if (FileExists(path)) legacyImePaths.push_back(path);
-    }
-
-    RestartManagerSession restartManager;
-    struct RestartApplicationsOnExit {
-        RestartManagerSession* manager = nullptr;
-        ~RestartApplicationsOnExit() {
-            if (manager) manager->RestartApplications();
-        }
-    } restartApplicationsGuard{&restartManager};
-    if (!upgradeDirectories.empty()) {
-        EnableDebugPrivilegeBestEffort();
-
-        std::vector<std::wstring> lockedResources;
-        std::vector<std::wstring> autoCloseDirectories;
-        for (const auto& directory : upgradeDirectories) {
-            AppendCoreResources(directory, &lockedResources);
-            AddUniqueDirectory(&autoCloseDirectories, directory);
-        }
-        AddUniqueDirectory(&autoCloseDirectories, installDir);
-        // War3 and other 32-bit legacy hosts load the IME from SysWOW64, not
-        // from the Program Files copy. Track that path too so a running game
-        // cannot leave the replacement file locked or pending reboot deletion.
-        for (const std::wstring& legacyImePath : legacyImePaths) {
-            lockedResources.push_back(legacyImePath);
-        }
-
-        if (!restartManager.Open(lockedResources)) {
-            error = L"无法检查旧版本文件占用，安装已停止";
-            CleanupStaging(staging);
-            return false;
-        }
-        RestartManagerSession::AutoCloseOptions autoClose;
-        autoClose.directories = std::move(autoCloseDirectories);
-        sink(20, L"正在准备显式卸载旧版本...",
-             L"关闭占用程序；settings.json 和 user.dict 将自动保留");
-        const RestartManagerSession::Resolution resolution =
-            restartManager.Resolve(owner, L"替换安装", false, &autoClose,
-                                   true /*replacementMode*/,
-                                   deferredMode /*silentForce*/);
-        if (resolution == RestartManagerSession::Resolution::Cancelled) {
-            error = L"用户取消了替换安装，当前安装未更改";
-            CleanupStaging(staging);
-            return false;
-        }
-        if (resolution ==
-            RestartManagerSession::Resolution::DeferredReplacementRequired) {
-            if (deferredMode) {
-                error = L"后台安装进程仍无法独占旧输入法文件。"
-                        L"请先关闭所有正在使用旧输入法的程序，再重新运行安装程序。";
-                CleanupStaging(staging);
-                return false;
-            }
-            if (owner && IsWindow(owner)) {
-                MessageBoxW(owner,
-                    L"当前安装程序自身正在使用旧输入法组件。\n\n"
-                    L"将切换到后台安装进程，按旧流程强制结束占用程序、卸载旧版本并完成覆盖安装；"
-                    L"完成后会弹出结果提示，无需重启 Windows。",
-                    L"极简拼音输入法", MB_OK | MB_ICONINFORMATION);
-            }
-            sink(20, L"正在切换到后台安装进程...",
-                 L"强制关闭占用程序、卸载旧版并覆盖安装，无需重启 Windows");
-            if (!LaunchDeferredInstaller(installDir, createStartMenu, createDesktop,
-                                         error)) {
-                CleanupStaging(staging);
-                return false;
-            }
-            CleanupStaging(staging);
-            if (handedOffOut) *handedOffOut = true;
+    // Recover an interrupted transaction before making any new changes.
+    const std::wstring registeredRoot = InstalledLocation();
+    if (!registeredRoot.empty() && DirectoryExists(registeredRoot)) {
+        std::wstring recoveryDetail;
+        const installer_tx::RecoveryResult recovered =
+            installer_tx::RecoverInstallTransaction(registeredRoot, &recoveryDetail);
+        if (recovered == installer_tx::RecoveryResult::PendingReboot) {
+            rebootRequired = true;
+            warning = L"上一次安装正在等待重启完成，请重启 Windows 后再次运行安装程序。";
+            sink(100, L"等待重启完成...", warning);
             return true;
         }
-        if (resolution != RestartManagerSession::Resolution::Proceed) {
-            error = L"无法处理旧版本文件占用，安装已停止；当前安装未替换";
-            CleanupStaging(staging);
+        if (recovered == installer_tx::RecoveryResult::Failed) {
+            error = L"恢复上一次安装失败: " + recoveryDetail;
             return false;
         }
-        // explorer.exe can be relaunched automatically after a forced close.
-        // Keep it stopped through the explicit uninstall and clean install; the
-        // same session restores it after registration succeeds.
-        restartManager.CloseRestartedExplorers();
+        if (recovered == installer_tx::RecoveryResult::Recovered) {
+            sink(8, L"已恢复上次安装事务", recoveryDetail);
+        }
+    }
 
-        UninstallOptions uninstallOptions;
-        uninstallOptions.preserveData = true;
-        uninstallOptions.restartApplicationsAfter = false;
-        uninstallOptions.allowRebootCleanup = false;
-        uninstallOptions.forceOccupiedWithoutPrompt = true;
-        for (const auto& directory : upgradeDirectories) {
-            sink(22, L"正在显式卸载旧版本（保留设置和用户词库）...", directory);
-            bool uninstallReboot = false;
-            bool uninstallExplorerWarning = false;
-            std::wstring uninstallError;
-            const bool uninstalled = PerformUninstallCore(
-                directory, uninstallOptions, owner,
-                [&](int percent, const std::wstring& status,
-                    const std::wstring& logLine) {
-                    const int mapped = 22 + percent * 16 / 100;
-                    sink(mapped, status, logLine);
-                },
-                uninstallError, uninstallReboot, uninstallExplorerWarning);
-            if (!uninstalled || uninstallReboot) {
-                error = uninstallError.empty()
-                    ? L"显式卸载旧版本失败，安装已停止"
-                    : uninstallError;
-                CleanupStaging(staging);
+    install_state::Record record;
+    record.operation_id = pinyin_paths::Utf8FromWide(pinyin_file_ops::GuidHex());
+    const std::wstring version = PINYINIME_VERSION;
+    record.version = pinyin_paths::Utf8FromWide(version);
+    const std::wstring buildId = installer_tx::NewBuildId();
+    const std::wstring versionId = version + L"-" + buildId;
+    if (!installer_tx::IsValidBuildId(versionId)) {
+        error = L"无法生成有效的版本目录名";
+        return false;
+    }
+    record.version_id = pinyin_paths::Utf8FromWide(versionId);
+    record.install_root = pinyin_paths::Utf8FromWide(installRoot);
+    const std::wstring versionDir = pinyin_paths::JoinPath(
+        pinyin_paths::JoinPath(installRoot, L"versions"), versionId);
+    const std::wstring dictDir =
+        pinyin_paths::GetPinyinDictDirectoryForVersionW(versionId);
+    record.install_dir = pinyin_paths::Utf8FromWide(versionDir);
+    record.dict_dir = pinyin_paths::Utf8FromWide(dictDir);
+    record.create_start_menu = createStartMenu;
+    record.create_desktop = createDesktop;
+
+    std::wstring currentSessionSid;
+    DWORD currentSession = 0;
+    if (ProcessIdToSessionId(GetCurrentProcessId(), &currentSession) &&
+        installer_user_context::SessionUserSid(
+            currentSession, &currentSessionSid, nullptr, nullptr)) {
+        record.user_sid = pinyin_paths::Utf8FromWide(currentSessionSid);
+    } else {
+        installer_user_context::CurrentUserSid(&currentSessionSid, nullptr);
+        record.user_sid = pinyin_paths::Utf8FromWide(currentSessionSid);
+    }
+
+    if (!installer_tx::CapturePreviousInstallation(&record, &error)) return false;
+    const bool hasPrevious = !record.previous_version_dir.empty();
+    const std::wstring previousVersion =
+        hasPrevious ? installer_tx::WidePath(record.previous_version) : std::wstring();
+    record.operation = installer_tx::ClassifyInstallOperation(
+        hasPrevious, previousVersion, version);
+
+    if (record.operation == install_state::Operation::Downgrade) {
+        int existingConfigVersion = 0;
+        const int targetConfigVersion = PinyinSettings().configVersion;
+        if (installer_tx::ReadSettingsConfigVersion(&existingConfigVersion) &&
+            existingConfigVersion > targetConfigVersion) {
+            error = L"当前 settings.json 来自更新的格式版本（" +
+                std::to_wstring(existingConfigVersion) +
+                L"），目标版本最高支持 " + std::to_wstring(targetConfigVersion) +
+                L"，不能安全降级。";
+            return false;
+        }
+#ifndef PINYINIME_UI_PREVIEW
+        if (owner && IsWindow(owner)) {
+            const int answer = MessageBoxW(
+                owner,
+                L"检测到正在安装较旧版本的极简拼音输入法。\r\n\r\n"
+                L"用户设置和词库格式经检查兼容；将继续覆盖安装并保留用户数据。",
+                L"确认降级安装", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+            if (answer != IDYES) {
+                error = L"用户取消了降级安装";
                 return false;
             }
         }
+#endif
     }
 
-    std::wstring stateError;
-    if (!install_state::Remove(install_state::DefaultPath(), &stateError)) {
-        error = L"无法清除旧的安装状态";
-        if (!stateError.empty()) error += L"\r\n" + stateError;
-        CleanupStaging(staging);
+    std::wstring normalizedRoot;
+    if (!installer_security::PrepareInstallRoot(installRoot, &normalizedRoot, &error)) {
+        return false;
+    }
+    installRoot = normalizedRoot;
+    std::wstring maintenanceDir;
+    if (!installer_security::PrepareMaintenanceDirectory(
+            installRoot, &maintenanceDir, &error)) {
+        return false;
+    }
+    const std::wstring versionsRoot = pinyin_paths::JoinPath(installRoot, L"versions");
+    if (!installer_security::EnsureLocalDirectories(versionsRoot, &error) ||
+        !installer_security::ApplyInstallAcl(versionsRoot, &error)) {
         return false;
     }
 
-    sink(38, L"正在创建干净安装目录...", installDir);
-    if (!EnsureDirectory(installDir)) {
-        error = L"无法创建安装目录: " + installDir;
+    const std::wstring statePath = installer_tx::StatePathFor(installRoot);
+    record.state = install_state::State::Prepared;
+    record.detail = "deploying new version";
+    if (!installer_tx::SaveState(record, statePath, &error)) return false;
+
+    const std::wstring staging = pinyin_paths::JoinPath(
+        maintenanceDir, L"staging-" + pinyin_file_ops::GuidHex());
+    if (!installer_security::EnsureLocalDirectories(staging, &error) ||
+        !installer_security::ApplyMaintenanceAcl(staging, &error)) {
         CleanupStaging(staging);
+        install_state::Remove(statePath, nullptr);
         return false;
     }
 
-    if (!DeployStagedPayload(staging, installDir, platform, sink, error)) {
+    auto failTransaction = [&](const std::wstring& detail) {
         CleanupStaging(staging);
-        return false;
-    }
-
-    const std::wstring appExe = pinyin_paths::JoinPath(installDir, L"PinyinIME.exe");
-    auto failInstall = [&](const std::wstring& detail) {
-        CleanupStaging(staging);
+        size_t failures = 0;
+        if (!pinyin_file_ops::DeleteTreeImmediate(versionDir, &failures)) {
+            pinyin_file_ops::ScheduleTreeDeleteAtReboot(versionDir);
+        }
+        failures = 0;
+        if (!pinyin_file_ops::DeleteTreeImmediate(dictDir, &failures)) {
+            pinyin_file_ops::ScheduleTreeDeleteAtReboot(dictDir);
+        }
+        const std::wstring backupDir = pinyin_paths::JoinPath(
+            pinyin_paths::JoinPath(installRoot, L"maintenance\\backups"),
+            installer_tx::WidePath(record.operation_id));
+        pinyin_file_ops::DeleteTreeImmediate(backupDir, &failures);
+        install_state::Remove(statePath, nullptr);
         error = detail;
         return false;
     };
-    if (!FileExists(appExe)) {
-        return failInstall(L"安装后缺少 PinyinIME.exe");
-    }
-    for (const std::wstring& name :
-         pinyin_platform::RequiredInputComponentNames(platform)) {
-        if (!FileExists(pinyin_paths::JoinPath(installDir, name))) {
-            return failInstall(L"安装后缺少 " + name);
-        }
-    }
-
-    if (createStartMenu || createDesktop) {
-        sink(71, L"正在创建快捷方式...",
-             (createStartMenu ? L"开始菜单" : L"") +
-             std::wstring(createStartMenu && createDesktop ? L" / " : L"") +
-             (createDesktop ? L"桌面" : L""));
-        std::wstring shortcutError;
-        if (!CreateApplicationShortcuts(installDir, createStartMenu, createDesktop,
-                                        &shortcutError)) {
-            std::wstring message = L"无法创建快捷方式";
-            if (!shortcutError.empty()) message += L"\r\n\r\n" + shortcutError;
-            return failInstall(message);
-        }
+    sink(8, L"正在解压安装包...", L"验证并读取自包含 payload");
+    if (!payload.Extract(staging, error,
+            [&](uint64_t done, uint64_t total, const std::wstring& path) {
+                const int percent = 8 + static_cast<int>(
+                    12 * done / (total ? total : 1));
+                sink(percent, L"正在解压安装包...", FileName(path));
+            })) {
+        return failTransaction(error);
     }
 
-    sink(72, L"正在编译词库...", L"dict_compiler.exe");
-    const ProcessRunResult compile = RunHiddenAndWait(
-        appExe,
+    if (!installer_security::EnsureLocalDirectories(versionDir, &error) ||
+        !installer_security::ApplyInstallAcl(versionDir, &error)) {
+        return failTransaction(error);
+    }
+    sink(22, L"正在部署新版本目录...", versionDir);
+    if (!DeployStagedPayload(staging, versionDir, platform, sink, error)) {
+        return failTransaction(error);
+    }
+    if (!CaptureDeployedFileHashes(&record, versionDir, error)) {
+        return failTransaction(error);
+    }
+    record.detail = "new version deployed";
+    if (!installer_tx::SaveState(record, statePath, &error)) {
+        return failTransaction(error);
+    }
+
+    if (!installer_security::EnsureLocalDirectories(dictDir, &error) ||
+        !installer_security::ApplyInstallAcl(dictDir, &error)) {
+        return failTransaction(error);
+    }
+    sink(64, L"正在编译词库...", dictDir);
+    const std::wstring appExe = pinyin_paths::JoinPath(versionDir, L"PinyinIME.exe");
+    const std::wstring compileArgs =
         L"--maintenance-compile-dict --install-dir " +
-            pinyin_paths::QuoteCommandLineArgument(installDir),
-        installDir, 11 * 60 * 1000);
-    if (!compile.started || compile.timedOut || compile.exitCode != 0) {
-        std::wstring message = compile.timedOut ? L"词库编译超时" : L"词库编译失败";
-        if (compile.started && !compile.timedOut) {
-            message += L"（退出码 " + std::to_wstring(compile.exitCode) + L"）";
+        pinyin_paths::QuoteCommandLineArgument(versionDir) +
+        L" --dict-dir " + pinyin_paths::QuoteCommandLineArgument(dictDir) +
+        L" --version-id " + pinyin_paths::QuoteCommandLineArgument(versionId);
+    const installer_tx::ProcessRunResult compile = installer_tx::RunHiddenAndWait(
+        appExe, compileArgs, versionDir, 11 * 60 * 1000);
+    if (!compile.started || compile.timed_out || compile.exit_code != 0) {
+        std::wstring message = compile.timed_out ? L"词库编译超时"
+                                                 : L"词库编译失败";
+        if (compile.started && !compile.timed_out) {
+            message += L"（退出码 " + std::to_wstring(compile.exit_code) + L"）";
         }
-        const std::wstring log = ReadFileTailUtf8(pinyin_paths::JoinPath(
+        const std::wstring log = installer_tx::ReadFileTailUtf8(pinyin_paths::JoinPath(
             pinyin_paths::GetPinyinLogsDirectoryW(), L"maintenance.log"));
         if (!log.empty()) message += L"\r\n\r\n" + log;
-        return failInstall(message);
+        return failTransaction(message);
     }
+    std::wstring generation;
+    bool mixedOk = false;
+    std::wstring manifestError;
+    if (!pinyin_dict::VerifyManifestCore(
+            dictDir, PinyinDictionaryVersionStamp(versionId.c_str()),
+            &generation, &mixedOk, &manifestError)) {
+        return failTransaction(L"词库编译结果校验失败: " + manifestError);
+    }
+    record.detail = "dictionary compiled";
+    if (!installer_tx::SaveState(record, statePath, &error)) {
+        return failTransaction(error);
+    }
+
+    sink(76, L"正在备份用户数据...", L"settings.json / user.dict");
+    if (!installer_tx::BackupUserData(&record, &error)) {
+        return failTransaction(error);
+    }
+    if (record.previous_flat_layout && !record.previous_version_dir.empty()) {
+        installer_tx::MigrateLegacyFlatData(installer_tx::WidePath(record.previous_version_dir));
+    }
+    record.state = install_state::State::BackedUp;
+    record.detail = "user data backed up";
+    if (!installer_tx::SaveState(record, statePath, &error)) {
+        return failTransaction(error);
+    }
+
+    sink(82, L"正在切换注册并自检...", L"版本目录已就绪，旧版本保持可回滚");
+    const installer_tx::InstallSwitchResult switchResult =
+        installer_tx::ExecutePreparedInstall(&record, statePath, &warning, &error);
     CleanupStaging(staging);
-
-    sink(85, L"正在注册输入法...", L"COM / TSF / IMM32 / 开机启动 / 后台服务");
-    const ProcessRunResult registrationResult = RunHiddenAndWait(
-        appExe,
-        L"--maintenance-register --install-dir " +
-            pinyin_paths::QuoteCommandLineArgument(installDir),
-        installDir, 3 * 60 * 1000);
-    if (!registrationResult.started || registrationResult.timedOut ||
-        registrationResult.exitCode != 0) {
-        registrationWarning = true;
-        std::wstring message =
-            registrationResult.timedOut
-                ? L"输入法注册超时"
-                : L"输入法注册或后台服务启动失败";
-        if (registrationResult.started && !registrationResult.timedOut) {
-            message += L"（退出码 " +
-                       std::to_wstring(registrationResult.exitCode) + L"）";
-        }
-        const std::wstring log = ReadFileTailUtf8(pinyin_paths::JoinPath(
-            pinyin_paths::GetPinyinLogsDirectoryW(), L"maintenance.log"));
-        const std::wstring serviceLog = ReadFileTailUtf8(pinyin_paths::JoinPath(
-            pinyin_paths::GetPinyinLogsDirectoryW(), L"service.log"));
-        if (!log.empty()) message += L"\r\n\r\n" + log;
-        if (!serviceLog.empty()) message += L"\r\n\r\n" + serviceLog;
-        return failInstall(message);
-    }
-
-    sink(95, L"正在写入卸载信息...", L"HKLM\\...\\Uninstall\\PinyinIME");
-    const std::wstring uninstaller =
-        pinyin_paths::JoinPath(installDir, L"uninstaller.exe");
-    if (!WriteUninstallEntry(installDir, uninstaller)) {
-        return failInstall(L"无法写入卸载注册表项");
-    }
-
-    if (!install_state::Remove(install_state::DefaultPath(), &stateError)) {
-        error = L"无法清除旧的安装状态";
-        if (!stateError.empty()) error += L"\r\n" + stateError;
+    if (switchResult == installer_tx::InstallSwitchResult::Failed) {
         return false;
     }
-
+    if (switchResult == installer_tx::InstallSwitchResult::PendingReboot) {
+        rebootRequired = true;
+        sink(100, L"等待重启完成安装...", L"系统将在重启后自动收尾");
+        return true;
+    }
     rebootRequired = false;
-    explorerRestartWarning = !restartManager.RestartApplications();
-    sink(100, L"安装完成",
-         explorerRestartWarning ? L"部分程序未能自动恢复" : L"安装成功");
+    sink(100, L"安装完成", L"新版本已切换，旧版本将在空闲时清理");
     return true;
 }
+
 enum class Page { Welcome, Progress, Error, Finish };
 Page g_page = Page::Welcome;
 
@@ -895,172 +850,46 @@ void SetUiProgress(UiState* state, int percent, const std::wstring& status,
 DWORD WINAPI InstallThread(LPVOID parameter) {
     UiState* state = (UiState*)parameter;
     bool reboot = false;
-    bool registrationWarning = false;
     bool explorerRestartWarning = false;
     bool handedOff = false;
     std::wstring error;
-    bool success = PerformInstall(state->installDir, state->hwnd,
+    std::wstring warning;
+    const bool success = PerformInstall(
+        state->installDir, state->hwnd,
         state->createStartMenu, state->createDesktop,
-        [state](int percent, const std::wstring& status, const std::wstring& logLine) {
+        [state](int percent, const std::wstring& status,
+                const std::wstring& logLine) {
             SetUiProgress(state, percent, status, logLine);
-        }, error, reboot, registrationWarning, explorerRestartWarning,
-        false, &handedOff);
+        },
+        error, reboot, warning, explorerRestartWarning, false, &handedOff);
 
     EnterCriticalSection(&state->lock);
     state->running = false;
     state->success = success;
     state->handedOff = handedOff;
     state->rebootRequired = reboot;
-    state->registrationWarning = registrationWarning;
+    state->registrationWarning = !warning.empty();
     state->explorerRestartWarning = explorerRestartWarning;
     state->error = error;
     if (success) {
-        if (handedOff) {
-            state->finishMessage.clear();
-        } else if (reboot) {
+        if (reboot) {
             state->finishMessage =
-                L"极简拼音输入法已完成安装，但部分正在使用的组件尚未更新。\r\n\r\n"
-                L"需要重启 Windows。重启后，新版本输入法才能完整生效。\r\n\r\n"
-                L"如果选择稍后重启，请在方便时保存工作并重启计算机。";
-            if (explorerRestartWarning) {
-                state->finishMessage +=
-                    L"\r\n\r\n注意：explorer.exe 未能自动重新启动，"
-                    L"请在重启并登录 Windows 后确认桌面已恢复。";
-            }
-        } else if (registrationWarning && explorerRestartWarning) {
-            state->finishMessage =
-                L"文件安装与卸载信息已写入，但组件注册和 explorer.exe "
-                L"自动重新启动均未完全成功。\r\n\r\n"
-                L"请按 Ctrl+Shift+Esc 打开任务管理器，选择“运行新任务”并输入 "
-                L"explorer.exe，然后重启 Windows 完成组件注册。";
-        } else if (registrationWarning) {
-            state->finishMessage =
-                L"文件安装与卸载信息已写入，但组件注册未完全成功。\r\n"
-                L"请重启 Windows 后再次运行安装程序完成注册。";
-        } else if (explorerRestartWarning) {
-            state->finishMessage =
-                L"极简拼音输入法已安装到本机，但 explorer.exe 未能自动重新启动。\r\n\r\n"
-                L"请按 Ctrl+Shift+Esc 打开任务管理器，选择“运行新任务”并输入 "
-                L"explorer.exe。";
+                L"安装尚未完成，重启后自动完成。\r\n\r\n"
+                L"新版本文件已经部署，Windows 将在下次启动时完成注册切换和旧版本清理；"
+                L"无需立即重启，可以继续当前工作。";
         } else {
             state->finishMessage =
-                L"极简拼音输入法已安装到本机。\r\n\r\n"
-                L"升级安装已保留 settings.json 和 user.dict。";
+                L"极简拼音输入法已安装到新版本目录。\r\n\r\n"
+                L"settings.json 和 user.dict 已保留，旧版本会在空闲时清理。";
+        }
+        if (!warning.empty()) {
+            state->finishMessage += L"\r\n\r\n" + warning;
         }
     }
     LeaveCriticalSection(&state->lock);
     PostMessageW(state->hwnd, WM_APP_DONE, 0, 0);
     return 0;
 }
-
-bool WaitForDeferredParentExit(DWORD waitPid) {
-    if (waitPid == 0) return true;
-    HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, waitPid);
-    if (!parent) {
-        const DWORD error = GetLastError();
-        return error == ERROR_INVALID_PARAMETER;  // The parent already exited.
-    }
-    const DWORD wait = WaitForSingleObject(parent, 60000);
-    CloseHandle(parent);
-    return wait == WAIT_OBJECT_0;
-}
-
-int RunDeferredInstaller(HINSTANCE, const DeferredInstallerOptions& options) {
-    // Do not create any window, control, dialog, or message loop before
-    // PerformInstall has force-closed occupying processes, uninstalled the old
-    // IME, and replaced the files. TSF can inject the active IME DLL into a GUI
-    // process, which would immediately re-lock the files being replaced.
-    if (!WaitForDeferredParentExit(options.waitPid)) {
-        MessageBoxW(nullptr,
-            L"等待原安装程序退出超时，无法开始替换文件。请重新运行安装程序。",
-            L"极简拼音输入法安装失败",
-            MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
-        return 1;
-    }
-    Sleep(300);
-
-    std::wstring error;
-    bool rebootRequired = false;
-    bool registrationWarning = false;
-    bool explorerRestartWarning = false;
-    bool handedOff = false;
-    const bool success = PerformInstall(
-        options.installDir, nullptr, options.createStartMenu, options.createDesktop,
-        [](int, const std::wstring&, const std::wstring&) {},
-        error, rebootRequired, registrationWarning, explorerRestartWarning,
-        true /*deferredMode: force-close without any UI*/, &handedOff);
-    if (!success || handedOff) {
-        if (handedOff) error = L"后台安装进程未能获得独占文件访问。";
-        MessageBoxW(nullptr, error.empty() ? L"安装失败" : error.c_str(),
-                    L"极简拼音输入法安装失败",
-                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
-        return 1;
-    }
-
-    std::wstring activationWarning;
-    if (FAILED(pinyin_tsf::ActivateLegacyImeForCurrentSession(nullptr))) {
-        activationWarning =
-            L"\r\n\r\n未能自动切换当前输入法，请按 Win+Space 选择"
-            L"“极简拼音输入法（IMM32 32位）”。";
-    }
-    std::wstring message =
-        L"极简拼音输入法已完成覆盖安装，新词库和后台服务已启动。";
-    if (registrationWarning) {
-        message += L"\r\n\r\n组件注册存在警告，请重启后重新运行安装程序修复。";
-    }
-    if (explorerRestartWarning) {
-        message += L"\r\n\r\n部分程序未能自动恢复，请手动重新打开。";
-    }
-    message += activationWarning;
-    MessageBoxW(nullptr, message.c_str(), L"极简拼音输入法",
-                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
-    return 0;
-}
-
-bool EnableShutdownPrivilege(std::wstring& error) {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(),
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
-        error = L"无法获取关机权限: " + FormatError(GetLastError());
-        return false;
-    }
-
-    TOKEN_PRIVILEGES privileges = {};
-    privileges.PrivilegeCount = 1;
-    privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-    const BOOL found = LookupPrivilegeValueW(
-        nullptr, SE_SHUTDOWN_NAME, &privileges.Privileges[0].Luid);
-    BOOL adjusted = FALSE;
-    if (found) {
-        SetLastError(ERROR_SUCCESS);
-        adjusted = AdjustTokenPrivileges(token, FALSE, &privileges, 0, nullptr, nullptr);
-    }
-    const DWORD adjustError = GetLastError();
-    CloseHandle(token);
-    if (!found || !adjusted || adjustError == ERROR_NOT_ALL_ASSIGNED) {
-        error = L"无法启用系统重启权限: " + FormatError(adjustError);
-        return false;
-    }
-    return true;
-}
-
-bool RestartWindows(HWND owner) {
-    std::wstring error;
-    if (!EnableShutdownPrivilege(error)) {
-        MessageBoxW(owner, error.c_str(), L"无法立即重启", MB_OK | MB_ICONERROR);
-        return false;
-    }
-    if (!ExitWindowsEx(EWX_REBOOT,
-            SHTDN_REASON_MAJOR_SOFTWARE | SHTDN_REASON_MINOR_INSTALLATION |
-            SHTDN_REASON_FLAG_PLANNED)) {
-        const std::wstring message = L"Windows 未能开始重启。请保存工作后手动重启计算机。\r\n\r\n" +
-            FormatError(GetLastError());
-        MessageBoxW(owner, message.c_str(), L"无法立即重启", MB_OK | MB_ICONERROR);
-        return false;
-    }
-    return true;
-}
-
 std::wstring GetDialogText(HWND dialog, int id) {
     HWND control = GetDlgItem(dialog, id);
     int length = control ? GetWindowTextLengthW(control) : 0;
@@ -1184,19 +1013,13 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
 
         install_state::Record pendingRecord;
         std::wstring stateError;
-        if (install_state::Load(&pendingRecord, install_state::DefaultPath(), &stateError)) {
-            if (pendingRecord.state == install_state::State::RebootCompleted) {
-                install_state::Remove(install_state::DefaultPath(), nullptr);
-            } else if (pendingRecord.state != install_state::State::Normal) {
-                SetDlgItemTextW(dialog, IDC_HEADER_SUBTITLE,
-                    L"检测到上次安装未完整结束");
-                SetDlgItemTextW(dialog, IDC_WELCOME_TITLE,
-                    L"重新安装并清理旧状态");
-                SetDlgItemTextW(dialog, IDC_MODE_HINT,
-                    L"本次安装会先显式卸载旧版本并清理安装状态，再重新安装；"
-                    L"settings.json 和 user.dict 会自动保留。"
-                    L"若 Windows 仍有待重启删除操作，请先重启。");
-            }
+        const std::wstring statePath = install_state::StatePathForRoot(installed);
+        if (install_state::Load(&pendingRecord, statePath, &stateError) &&
+            pendingRecord.state != install_state::State::Normal) {
+            SetDlgItemTextW(dialog, IDC_HEADER_SUBTITLE,
+                L"检测到上次安装事务尚未完成");
+            SetDlgItemTextW(dialog, IDC_WELCOME_TITLE,
+                L"恢复并重新安装极简拼音输入法");
         }
         installer_theme::MakeFrameless(dialog);
         installer_theme::Apply(dialog);
@@ -1208,9 +1031,9 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
             state->success = true;
             state->rebootRequired = true;
             state->finishMessage =
-                L"极简拼音输入法已完成安装，但部分正在使用的组件尚未更新。\r\n\r\n"
-                L"需要重启 Windows。重启后，新版本输入法才能完整生效。\r\n\r\n"
-                L"如果选择稍后重启，请在方便时保存工作并重启计算机。";
+                L"安装尚未完成，重启后自动完成。\r\n\r\n"
+                L"新版本文件已经部署，Windows 将在下次启动时完成注册切换和旧版本清理；"
+                L"无需立即重启，可以继续当前工作。";
             PostMessageW(dialog, WM_APP_DONE, 0, 0);
         }
         return TRUE;
@@ -1337,12 +1160,10 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
                     PostMessageW(dialog, WM_APP_DONE, 0, 0);
                 }
             } else if (g_page == Page::Finish) {
-                if (state->rebootRequired) {
-                    if (RestartWindows(dialog)) EndDialog(dialog, 1);
-                    return TRUE;
+                if (!state->rebootRequired &&
+                    installer_theme::GetCheckState(dialog, IDC_LAUNCH_SETTINGS)) {
+                    LaunchSettings(InstalledVersionDirectory());
                 }
-                if (installer_theme::GetCheckState(dialog, IDC_LAUNCH_SETTINGS))
-                    LaunchSettings(state->installDir);
                 EndDialog(dialog, 1);
             } else if (g_page == Page::Error) {
                 EndDialog(dialog, 0);
@@ -1379,32 +1200,17 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
             return TRUE;
         }
         if (success) {
-            std::wstring activationWarning;
-            if (!reboot &&
-                FAILED(pinyin_tsf::ActivateLegacyImeForCurrentSession(dialog))) {
-                activationWarning =
-                    L"\r\n\r\n未能自动切换当前输入法，请按 Win+Space 选择"
-                    L"“极简拼音输入法（IMM32 32位）”。";
-            }
             g_page = Page::Finish;
             ShowProgress(dialog, false);
             ShowFinish(dialog, true);
             SetDlgItemTextW(dialog, IDC_FINISH_TITLE,
-                            reboot ? L"安装完成，需要重启" : L"安装完成");
-            SetDlgItemTextW(dialog, IDC_FINISH_MESSAGE,
-                            (finish + activationWarning).c_str());
+                            reboot ? L"安装尚未完成，重启后自动完成" : L"安装完成");
+            SetDlgItemTextW(dialog, IDC_FINISH_MESSAGE, finish.c_str());
             installer_theme::SetCheckState(dialog, IDC_LAUNCH_SETTINGS, !(reboot || warning));
             EnableWindow(GetDlgItem(dialog, IDC_LAUNCH_SETTINGS), reboot || warning ? FALSE : TRUE);
-            if (reboot) {
-                SetDlgItemTextW(dialog, IDC_PRIMARY_BUTTON, L"立即重启计算机");
-                SetDlgItemTextW(dialog, IDC_CANCEL_BUTTON, L"稍后重启");
-                ShowWindow(GetDlgItem(dialog, IDC_CANCEL_BUTTON), SW_SHOW);
-                EnableWindow(GetDlgItem(dialog, IDC_CANCEL_BUTTON), TRUE);
-            } else {
-                SetDlgItemTextW(dialog, IDC_PRIMARY_BUTTON, L"完成");
-                SetDlgItemTextW(dialog, IDC_CANCEL_BUTTON, L"取消");
-                ShowWindow(GetDlgItem(dialog, IDC_CANCEL_BUTTON), SW_HIDE);
-            }
+            SetDlgItemTextW(dialog, IDC_PRIMARY_BUTTON, L"完成");
+            SetDlgItemTextW(dialog, IDC_CANCEL_BUTTON, L"取消");
+            ShowWindow(GetDlgItem(dialog, IDC_CANCEL_BUTTON), SW_HIDE);
             EnableWindow(GetDlgItem(dialog, IDC_PRIMARY_BUTTON), TRUE);
             SetFocus(GetDlgItem(dialog, IDC_PRIMARY_BUTTON));
         } else {
@@ -1432,32 +1238,27 @@ INT_PTR CALLBACK InstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, L
 }
 
 bool HasArgument(const wchar_t* commandLine, const wchar_t* argument) {
-    return wcsstr(commandLine, argument) != nullptr;
+    if (commandLine == nullptr || argument == nullptr || *argument == L'\0') return false;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(commandLine, &argc);
+    if (argv == nullptr) return false;
+    bool found = false;
+    for (int i = 0; i < argc; ++i) {
+        if (_wcsicmp(argv[i], argument) == 0) {
+            found = true;
+            break;
+        }
+    }
+    LocalFree(argv);
+    return found;
 }
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
-#ifndef PINYINIME_UI_PREVIEW
-    if (!IsUserAdmin()) {
-        RelaunchElevated(instance, commandLine ? commandLine : L"");
-        return 0;
-    }
-#endif
-
-    DeferredInstallerOptions deferredOptions;
-    std::wstring deferredError;
-    const bool deferredParsed = ParseDeferredInstallerCommandLine(
-        GetCommandLineW(), &deferredOptions, &deferredError);
-    if (!deferredParsed) {
-        if (HasArgument(commandLine, L"--deferred-replace")) {
-            MessageBoxW(nullptr, deferredError.c_str(), L"极简拼音输入法",
-                        MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
-            return 1;
-        }
-    } else if (deferredOptions.requested) {
-        return RunDeferredInstaller(instance, deferredOptions);
-    }
+    // The setup process itself must never load the IME it is replacing.
+    ImmDisableIME(static_cast<DWORD>(-1));
+    ImmDisableTextFrameService(static_cast<DWORD>(-1));
 
     if (HasArgument(commandLine, L"--verify-payload")) {
         PayloadReader payload;
@@ -1465,6 +1266,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
         return payload.Open(SelfPath(), error) && payload.HasRequiredFiles() ? 0 : 1;
     }
 
+#ifndef PINYINIME_UI_PREVIEW
+    if (!IsUserAdmin()) {
+        RelaunchElevated(instance, commandLine ? commandLine : L"");
+        return 0;
+    }
+#endif
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX controls = { sizeof(controls), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
     InitCommonControlsEx(&controls);

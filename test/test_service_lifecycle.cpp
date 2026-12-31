@@ -16,7 +16,6 @@
 #include "shared/dictionary_build.h"
 #include "shared/dictionary_manifest.h"
 #include "shared/ime_ipc.h"
-#include "shared/install_state.h"
 #include "shared/ipc_protocol.h"
 #include "shared/runtime_paths.h"
 
@@ -190,8 +189,6 @@ struct Fixture {
     std::wstring dataDir;
     std::wstring generation;
     std::wstring generationDir;
-    std::wstring statePath;
-    std::wstring installDir;
 };
 
 bool PrepareFixture(const std::wstring& fixtureDir, const std::wstring& workRoot,
@@ -205,9 +202,7 @@ bool PrepareFixture(const std::wstring& fixtureDir, const std::wstring& workRoot
     out->generation = L"gen_t14";
     out->generationDir = pinyin_paths::JoinPath(
         pinyin_paths::JoinPath(out->dataDir, L"dicts"), out->generation);
-    out->statePath = pinyin_paths::JoinPath(out->dataDir, L"install-state.ini");
-    out->installDir = pinyin_paths::JoinPath(out->scenarioDir, L"pending_install");
-    if (!EnsureDir(out->generationDir) || !EnsureDir(out->installDir)) return false;
+    if (!EnsureDir(out->generationDir)) return false;
 
     const wchar_t* required[] = {
         L"dict.bin", L"dict_hotwords.bin", L"dict_mixed.bin", L"en_dict.bin",
@@ -265,37 +260,6 @@ bool PrepareFixture(const std::wstring& fixtureDir, const std::wstring& workRoot
         return false;
     }
     return true;
-}
-
-bool WriteRepairState(const Fixture& fx) {
-    install_state::Record record;
-    record.state = install_state::State::RepairRequired;
-    record.version = "0.0.9";
-    record.install_dir = pinyin_paths::Utf8FromWide(fx.installDir);
-    record.detail = "t14 repair required";
-    std::wstring error;
-    return install_state::Save(record, fx.statePath, &error);
-}
-
-bool WritePendingState(const Fixture& fx, bool corrupt_file) {
-    const std::wstring pendingFile = pinyin_paths::JoinPath(fx.installDir, L"pending.bin");
-    if (!WriteBytes(pendingFile, "pending-good\n")) return false;
-    install_state::PendingFile fingerprint;
-    std::wstring error;
-    if (!install_state::ComputeFileFingerprint(pendingFile, &fingerprint, &error)) {
-        return false;
-    }
-    fingerprint.relative_path = "pending.bin";
-    if (corrupt_file) {
-        if (!WriteBytes(pendingFile, "pending-bad\n")) return false;
-    }
-    install_state::Record record;
-    record.state = install_state::State::PendingReboot;
-    record.version = "0.0.9";
-    record.install_dir = pinyin_paths::Utf8FromWide(fx.installDir);
-    record.detail = "t14 pending reboot";
-    record.pending_files.push_back(fingerprint);
-    return install_state::Save(record, fx.statePath, &error);
 }
 
 struct ServiceProcess {
@@ -493,52 +457,6 @@ bool RunExpectedStartupFailure(const std::wstring& serviceExe,
     return true;
 }
 
-void SetupRepairRequired(const Fixture& fx) {
-    WriteRepairState(fx);
-}
-
-void SetupInvalidState(const Fixture& fx) {
-    WriteBytes(fx.statePath, "not-a-valid-install-state\n");
-}
-
-void SetupPendingApplied(const Fixture& fx) {
-    WritePendingState(fx, false);
-}
-
-void SetupPendingNotApplied(const Fixture& fx) {
-    WritePendingState(fx, true);
-}
-
-bool RunPendingAppliedSuccess(const std::wstring& serviceExe,
-                              const std::wstring& fixtureDir,
-                              const std::wstring& workRoot) {
-    Fixture fx;
-    if (!PrepareFixture(fixtureDir, workRoot, L"pending_applied", &fx)) return false;
-    if (!WritePendingState(fx, false)) return false;
-    const std::wstring tag = NextTag();
-    const IpcEndpoint ep = MakeEndpoint(tag);
-    ServiceProcess process;
-    if (!process.Start(serviceExe, tag, fx.programData,
-                       {L"--test-skip-pending-rebuild"})) return false;
-    DWORD exitCode = 0;
-    const WaitResult wait = WaitReadyOrExit(process, ep, 5000, &exitCode);
-    const bool finalizedBeforeReady =
-        GetFileAttributesW(fx.statePath.c_str()) == INVALID_FILE_ATTRIBUTES;
-    IpcClient client(ep);
-    const bool connected = client.connect();
-    const auto lookup = client.query("xian", IPC_QUERY_MODE_LOOKUP);
-    const bool legacyOk = client.lastQuerySucceeded();
-    client.disconnect();
-    const bool stopOk = SignalStopAndWait(process, ep, tag, &exitCode);
-    Sleep(100);
-    const bool noObjects = !AnyObjects(ep, tag);
-    const bool ok = wait == WaitResult::Ready && finalizedBeforeReady &&
-                    connected && legacyOk && stopOk && exitCode == 0 && noObjects;
-    Check(ok, "PendingRebootApplied is finalized before Ready is observable");
-    if (wait != WaitResult::Ready) process.Stop();
-    return true;
-}
-
 bool RunLegacyOnlyScenario(const std::wstring& serviceExe,
                            const std::wstring& fixtureDir,
                            const std::wstring& workRoot) {
@@ -598,19 +516,7 @@ int wmain(int argc, wchar_t** argv) {
     };
     requireScenario(RunNormalScenario(serviceExe, fixtureDir, workRoot),
                     "normal scenario completed");
-    requireScenario(RunExpectedStartupFailure(serviceExe, fixtureDir, workRoot, L"repair_required", {}, SetupRepairRequired),
-                    "repair_required scenario completed");
-    requireScenario(RunExpectedStartupFailure(serviceExe, fixtureDir, workRoot, L"invalid_state", {}, SetupInvalidState),
-                    "invalid_state scenario completed");
-    requireScenario(RunExpectedStartupFailure(serviceExe, fixtureDir, workRoot, L"pending_not_applied", {}, SetupPendingNotApplied),
-                    "pending_not_applied scenario completed");
-    requireScenario(RunPendingAppliedSuccess(serviceExe, fixtureDir, workRoot),
-                    "pending_applied scenario completed");
-    requireScenario(RunExpectedStartupFailure(serviceExe, fixtureDir, workRoot,
-                                              L"pending_final_check_failure",
-                                              {L"--test-skip-pending-rebuild", L"--test-mutate-state-after-prepare"},
-                                              SetupPendingApplied),
-                    "pending_final_check_failure scenario completed");
+
     requireScenario(RunExpectedStartupFailure(serviceExe, fixtureDir, workRoot, L"prepare_failure",
                                               {L"--test-fail-prepare"}, nullptr),
                     "prepare_failure scenario completed");

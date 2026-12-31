@@ -32,9 +32,17 @@ if not exist "%BUILD_DIR%\Release\dict.bin" (
         exit /b 1
     )
 )
-
+if not exist "%TEST_DIR%\cn_en.bin" (
+    echo Building mixed-pinyin test sidecars...
+    "%BUILD_DIR%\Release\dict_compiler.exe" "%BUILD_DIR%\Release\en_dicts" "%TEST_DIR%\en_dict.bin" --schema en --outdir "%TEST_DIR%"
+    if %ERRORLEVEL% NEQ 0 exit /b 1
+    "%BUILD_DIR%\Release\dict_compiler.exe" "%BUILD_DIR%\Release\en_dicts" "%TEST_DIR%\cn_en.bin" --schema mixed --outdir "%TEST_DIR%"
+    if %ERRORLEVEL% NEQ 0 exit /b 1
+    "%BUILD_DIR%\Release\dict_compiler.exe" "%BUILD_DIR%\Release\en_dicts" "%TEST_DIR%\cn_en.bin" --schema mixed-csv --outdir "%TEST_DIR%"
+    if %ERRORLEVEL% NEQ 0 exit /b 1
+)
 echo [1/5] Building test targets...
-cmake --build "%BUILD_DIR%" --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_legacy_ime_registration --target test_installer_restart_policy --target test_theme --target test_compose --target test_mixed_perf --target test_mixed_index --target test_mixed_ipc --target test_mixed_pinyin --target test_candidate_policy --target test_composition_dict --target test_dictionary_compile_policy
+cmake --build "%BUILD_DIR%" --config Release --target test_service --target test_client --target test_partial --target test_double_pinyin --target test_double_pinyin_dict --target test_pinyin_settings --target test_legacy_ime_registration --target test_file_operations --target test_runtime_paths --target test_install_state --target test_install_transaction --target test_uninstall_flow --target test_ipc_fail_open --target test_theme --target test_compose --target test_mixed_perf --target test_mixed_index --target test_mixed_ipc --target test_mixed_pinyin --target test_candidate_policy --target test_composition_dict --target test_dictionary_compile_policy
 if %ERRORLEVEL% NEQ 0 (
     echo [ERROR] Build failed!
     exit /b 1
@@ -73,7 +81,17 @@ if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 "%TEST_DIR%\test_legacy_ime_registration.exe"
 if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
-"%TEST_DIR%\test_installer_restart_policy.exe"
+"%TEST_DIR%\test_file_operations.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_runtime_paths.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_install_state.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_install_transaction.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_uninstall_flow.exe"
+if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
+"%TEST_DIR%\test_ipc_fail_open.exe"
 if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 "%TEST_DIR%\test_theme.exe"
 if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
@@ -93,9 +111,9 @@ if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 if %ERRORLEVEL% NEQ 0 set TEST_RESULT=1
 "%TEST_DIR%\test_partial.exe" nihao >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
-    echo   ✅ dict lookup OK
+    echo   ? dict lookup OK
 ) else (
-    echo   ❌ dict lookup FAILED
+    echo   ? dict lookup FAILED
     set TEST_RESULT=1
 )
 
@@ -107,11 +125,11 @@ taskkill /F /IM test_service.exe >nul 2>&1
 echo.
 if %TEST_RESULT% EQU 0 (
     echo ==========================================
-    echo   ✅ All tests PASSED
+    echo   ? All tests PASSED
     echo ==========================================
 ) else (
     echo ==========================================
-    echo   ❌ Tests FAILED (exit code %TEST_RESULT%)
+    echo   ? Tests FAILED (exit code %TEST_RESULT%)
     echo ==========================================
 )
 
@@ -139,6 +157,6 @@ echo.
 echo Stopping any leftover test service...
 taskkill /F /IM test_service.exe >nul 2>&1
 echo ==========================================
-echo   ❌ Mixed-pinyin tests FAILED
+echo   ? Mixed-pinyin tests FAILED
 echo ==========================================
 exit /b 1

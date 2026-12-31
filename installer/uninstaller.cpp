@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <imm.h>
 #include <string>
 #include <vector>
 #include <functional>
@@ -33,7 +34,9 @@ struct UiState {
     std::wstring error;
     std::wstring finishMessage;
     int percent = 0;
-    bool preserveData = false;
+    bool preserveData = true;
+    bool resumePending = false;
+    bool completed = false;
     bool running = false;
     bool success = false;
     bool rebootRequired = false;
@@ -55,38 +58,40 @@ void SetUiProgress(UiState* state, int percent, const std::wstring& status,
 DWORD WINAPI UninstallThread(LPVOID parameter) {
     UiState* state = (UiState*)parameter;
     bool reboot = false;
-    bool explorerRestartWarning = false;
     std::wstring error;
     UninstallOptions options;
     options.preserveData = state->preserveData;
-    bool success = PerformUninstallCore(state->installDir, options, state->hwnd,
-        [state](int percent, const std::wstring& status, const std::wstring& line) {
+    const bool success = PerformUninstallCore(
+        state->installDir, options,
+        [state](int percent, const std::wstring& status,
+                const std::wstring& line) {
             SetUiProgress(state, percent, status, line);
-        }, error, reboot, explorerRestartWarning);
+        },
+        error, reboot);
 
     EnterCriticalSection(&state->lock);
     state->running = false;
     state->success = success;
+    state->completed = success;
     state->rebootRequired = reboot;
     state->error = error;
     if (success) {
-        std::wstring finishMessage = reboot
-            ? L"部分文件当前被系统占用。\r\n\r\n这些文件将在下次重启 Windows 时自动删除。"
-            : (state->preserveData
-                ? L"安装文件已全部删除，用户设置和词库已保留。"
-                : L"安装文件、用户设置和词库已全部删除。");
-        if (explorerRestartWarning) {
-            finishMessage +=
-                L"\r\n\r\n注意：explorer.exe 未能自动重新启动。"
-                L"请按 Ctrl+Shift+Esc 打开任务管理器，选择“运行新任务”并输入 explorer.exe。";
+        if (reboot) {
+            state->finishMessage =
+                L"已卸载，残留文件将在下次重启时清除。\r\n\r\n"
+                L"无需立即重启，也可以在当前会话中重新安装。";
+        } else if (state->preserveData) {
+            state->finishMessage =
+                L"安装文件、组件和注册信息已清理，用户设置和词库已保留。";
+        } else {
+            state->finishMessage =
+                L"安装文件、组件、注册信息、用户设置和词库已全部清理。";
         }
-        state->finishMessage = std::move(finishMessage);
     }
     LeaveCriticalSection(&state->lock);
     PostMessageW(state->hwnd, WM_APP_DONE, 0, 0);
     return 0;
 }
-
 void ShowControl(HWND dialog, int id, bool visible) {
     HWND control = GetDlgItem(dialog, id);
     if (control) ShowWindow(control, visible ? SW_SHOW : SW_HIDE);
@@ -191,6 +196,27 @@ void RequestUninstallCancel(HWND dialog, UiState* state) {
     }
 }
 
+void StartUninstall(HWND dialog, UiState* state) {
+    g_page = Page::Progress;
+    ShowConfirm(dialog, false);
+    ShowProgress(dialog, true);
+    ShowFinish(dialog, false);
+    SetDlgItemTextW(dialog, IDC_PRIMARY_BUTTON, L"卸载中...");
+    EnableWindow(GetDlgItem(dialog, IDC_PRIMARY_BUTTON), FALSE);
+    EnterCriticalSection(&state->lock);
+    state->running = true;
+    state->log.clear();
+    LeaveCriticalSection(&state->lock);
+    HANDLE thread = CreateThread(nullptr, 0, UninstallThread, state, 0, nullptr);
+    if (thread) {
+        CloseHandle(thread);
+        return;
+    }
+    state->running = false;
+    state->success = false;
+    state->error = L"无法创建工作线程";
+    PostMessageW(dialog, WM_APP_DONE, 0, 0);
+}
 INT_PTR CALLBACK UninstallerDialogProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     UiState* state = (UiState*)GetWindowLongPtrW(dialog, DWLP_USER);
     if (message == WM_INITDIALOG) {
@@ -205,12 +231,16 @@ INT_PTR CALLBACK UninstallerDialogProc(HWND dialog, UINT message, WPARAM wParam,
         ShowProgress(dialog, false);
         ShowFinish(dialog, false);
         ShowConfirm(dialog, true);
-        installer_theme::SetCheckState(dialog, IDC_PRESERVE_DATA, false);
-        std::wstring location = ReadRegistryString(HKEY_LOCAL_MACHINE,
-            UninstallKeyPath(), L"InstallLocation");
-        if (location.empty()) location = pinyin_paths::ModuleDirectoryW();
-        state->installDir = NormalizeDir(location);
-        std::wstring message = L"将停止后台服务并注销 TSF 与 COM 组件。\r\n安装位置：";
+        state->installDir = ResolveUninstallRoot({});
+        bool pendingPreserve = true;
+        bool pendingFound = false;
+        ReadPendingUninstallPreserveChoice(state->installDir, &pendingPreserve, &pendingFound);
+        state->resumePending = pendingFound;
+        if (pendingFound) state->preserveData = pendingPreserve;
+        installer_theme::SetCheckState(dialog, IDC_PRESERVE_DATA, state->preserveData);
+        std::wstring message = pendingFound
+            ? L"检测到未完成卸载，将继续上次卸载操作。\r\n安装位置："
+            : L"将停止后台服务并注销 TSF 与 COM 组件。\r\n安装位置：";
         message += state->installDir;
         SetDlgItemTextW(dialog, IDC_CONFIRM_MESSAGE, message.c_str());
         installer_theme::MakeFrameless(dialog);
@@ -220,6 +250,7 @@ INT_PTR CALLBACK UninstallerDialogProc(HWND dialog, UINT message, WPARAM wParam,
         CenterDialog(dialog);
         SetForegroundWindow(dialog);
         SetFocus(dialog);
+        if (state->resumePending) StartUninstall(dialog, state);
         return TRUE;
     }
     if (!state) return FALSE;
@@ -295,24 +326,7 @@ INT_PTR CALLBACK UninstallerDialogProc(HWND dialog, UINT message, WPARAM wParam,
         case IDC_PRIMARY_BUTTON:
             if (g_page == Page::Confirm) {
                 state->preserveData = installer_theme::GetCheckState(dialog, IDC_PRESERVE_DATA);
-                g_page = Page::Progress;
-                ShowConfirm(dialog, false);
-                ShowProgress(dialog, true);
-                ShowFinish(dialog, false);
-                SetDlgItemTextW(dialog, IDC_PRIMARY_BUTTON, L"卸载中...");
-                EnableWindow(GetDlgItem(dialog, IDC_PRIMARY_BUTTON), FALSE);
-                EnterCriticalSection(&state->lock);
-                state->running = true;
-                state->log.clear();
-                LeaveCriticalSection(&state->lock);
-                HANDLE thread = CreateThread(nullptr, 0, UninstallThread, state, 0, nullptr);
-                if (thread) CloseHandle(thread);
-                else {
-                    state->running = false;
-                    state->success = false;
-                    state->error = L"无法创建工作线程";
-                    PostMessageW(dialog, WM_APP_DONE, 0, 0);
-                }
+                StartUninstall(dialog, state);
             } else if (g_page == Page::Finish || g_page == Page::Error) {
                 EndDialog(dialog, g_page == Page::Finish ? 1 : 0);
             }
@@ -342,7 +356,7 @@ INT_PTR CALLBACK UninstallerDialogProc(HWND dialog, UINT message, WPARAM wParam,
             ShowProgress(dialog, false);
             ShowFinish(dialog, true);
             SetDlgItemTextW(dialog, IDC_FINISH_TITLE,
-                reboot ? L"极简拼音输入法已卸载，需要重启" : L"极简拼音输入法已成功卸载");
+                reboot ? L"已卸载，残留文件将在下次重启时清除" : L"极简拼音输入法已成功卸载");
             SetDlgItemTextW(dialog, IDC_FINISH_DETAIL, finish.c_str());
             SetDlgItemTextW(dialog, IDC_PRIMARY_BUTTON, L"完成");
             EnableWindow(GetDlgItem(dialog, IDC_PRIMARY_BUTTON), TRUE);
@@ -451,6 +465,10 @@ bool ShouldRelocateFromInstalledDirectory() {
     if (!installedDir.empty() && _wcsicmp(selfDir.c_str(), installedDir.c_str()) == 0) {
         return true;
     }
+    if (DirectoryExists(pinyin_paths::JoinPath(selfDir, L"maintenance")) ||
+        DirectoryExists(pinyin_paths::JoinPath(selfDir, L"versions"))) {
+        return true;
+    }
     if (!FileExists(pinyin_paths::JoinPath(selfDir, L"PinyinIME.exe"))) return false;
     for (const wchar_t* name : {pinyin_platform::kTsfDllX86,
                                 pinyin_platform::kTsfDllX64,
@@ -501,56 +519,12 @@ bool LaunchRelocatedUninstaller(LPWSTR originalCommandLine) {
     return true;
 }
 
-bool ScheduleCmdSelfDelete(const std::wstring& selfPath) {
-    if (selfPath.empty()) return false;
-    SetCurrentDirectoryW(L"C:\\");
-
-    wchar_t systemDirectory[MAX_PATH] = {};
-    const UINT systemLength = GetSystemDirectoryW(systemDirectory, ARRAYSIZE(systemDirectory));
-    const std::wstring comspec = (systemLength > 0 && systemLength < ARRAYSIZE(systemDirectory))
-        ? pinyin_paths::JoinPath(systemDirectory, L"cmd.exe")
-        : std::wstring(L"C:\\Windows\\System32\\cmd.exe");
-
-    // The uninstaller returns immediately after launching this hidden helper.
-    // The short ping delay gives the current process time to release its image handle.
-    std::wstring command =
-        L"/d /s /c \"for /l %i in (1,1,30) do @(del /f /q \"";
-    command += selfPath;
-    command += L"\" >nul 2>&1 & if not exist \"";
-    command += selfPath;
-    command += L"\" exit /b 0 & ping 127.0.0.1 -n 2 >nul)\"";
-    std::vector<wchar_t> buffer(command.begin(), command.end());
-    buffer.push_back(L'\0');
-
-    STARTUPINFOW si = {sizeof(si)};
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi = {};
-    const BOOL started = CreateProcessW(
-        comspec.c_str(), buffer.data(), nullptr, nullptr, FALSE,
-        CREATE_NO_WINDOW, nullptr, L"C:\\", &si, &pi);
-    if (!started) return false;
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-}
-
-class RelocatedSelfDeleteScope {
-public:
-    explicit RelocatedSelfDeleteScope(bool active)
-        : active_(active), selfPath_(active ? CurrentExecutablePath() : std::wstring()) {}
-    ~RelocatedSelfDeleteScope() {
-        if (active_ && !selfPath_.empty()) ScheduleCmdSelfDelete(selfPath_);
-    }
-
-private:
-    bool active_ = false;
-    std::wstring selfPath_;
-};
-
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
+    ImmDisableIME(static_cast<DWORD>(-1));
+    ImmDisableTextFrameService(static_cast<DWORD>(-1));
+
 #ifndef PINYINIME_UI_PREVIEW
     if (!IsUserAdmin()) {
         RelaunchElevated(instance, commandLine ? commandLine : L"");
@@ -559,8 +533,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
 #endif
 
     const std::wstring currentExe = CurrentExecutablePath();
-    const bool relocated = HasCommandLineArgument(commandLine, kRelocatedUninstallerFlag) &&
-                           IsWithinDirectory(currentExe, TempDirectory());
+    const bool relocated =
+        HasCommandLineArgument(commandLine, kRelocatedUninstallerFlag) &&
+        IsWithinDirectory(currentExe, TempDirectory());
     if (relocated) {
         SetCurrentDirectoryW(L"C:\\");
         const DWORD parentProcessId = RelocatedParentProcessId(commandLine);
@@ -577,9 +552,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
                            L"falling back to the current executable.\n");
     }
 
-    RelocatedSelfDeleteScope selfDelete(relocated);
-    const bool silent = commandLine && wcsstr(commandLine, L"/S");
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool silent = HasCommandLineArgument(commandLine, L"/S");
+    const bool purge = HasCommandLineArgument(commandLine, L"/PURGE");
+
+    if (silent) {
+        std::wstring location = ResolveUninstallRoot({});
+        bool rebootRequired = false;
+        std::wstring error;
+        UninstallOptions options;
+        options.preserveData = !purge;
+        const bool ok = PerformUninstallCore(
+            location, options, [](int, const std::wstring&, const std::wstring&) {},
+            error, rebootRequired);
+        if (relocated && !currentExe.empty()) {
+            pinyin_file_ops::RemoveOrDefer(currentExe, true);
+        }
+        CoUninitialize();
+        if (!ok) return 1;
+        return rebootRequired ? 3010 : 0;
+    }
+
     INITCOMMONCONTROLSEX controls = { sizeof(controls), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
     InitCommonControlsEx(&controls);
     installer_theme::GdiplusSession gdiplus;
@@ -595,39 +588,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
         pinyin_theme::ApplyFirstInstallAppearance(appearanceSettings);
     }
 #ifdef PINYINIME_UI_PREVIEW
-    if (commandLine && wcsstr(commandLine, L"--ui-preview-dark")) {
+    if (HasCommandLineArgument(commandLine, L"--ui-preview-dark")) {
         appearanceSettings.followSystemTheme = false;
         appearanceSettings.applySkin(3);
-    } else if (commandLine && wcsstr(commandLine, L"--ui-preview-light")) {
+    } else if (HasCommandLineArgument(commandLine, L"--ui-preview-light")) {
         appearanceSettings.followSystemTheme = false;
         appearanceSettings.applySkin(8);
     }
 #endif
     installer_theme::SetPalette(pinyin_theme::ResolveUiPalette(appearanceSettings));
 
-    if (silent) {
-        std::wstring location = ReadRegistryString(HKEY_LOCAL_MACHINE,
-            UninstallKeyPath(), L"InstallLocation");
-        if (location.empty()) location = pinyin_paths::ModuleDirectoryW();
-        bool reboot = false;
-        bool explorerRestartWarning = false;
-        std::wstring error;
-        UninstallOptions options;
-        options.preserveData = false;
-        bool ok = PerformUninstallCore(NormalizeDir(location), options, nullptr,
-            [](int, const std::wstring&, const std::wstring&) {}, error, reboot,
-            explorerRestartWarning);
-        CoUninitialize();
-        return ok ? 0 : 1;
-    }
-
     UiState state;
+    state.preserveData = !purge;
     InitializeCriticalSection(&state.lock);
     state.instance = instance;
     g_page = Page::Confirm;
-    INT_PTR result = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_UNINSTALLER), nullptr,
-        UninstallerDialogProc, (LPARAM)&state);
+    const INT_PTR result = DialogBoxParamW(
+        instance, MAKEINTRESOURCEW(IDD_UNINSTALLER), nullptr,
+        UninstallerDialogProc, reinterpret_cast<LPARAM>(&state));
     DeleteCriticalSection(&state.lock);
+    if (relocated && !currentExe.empty()) {
+        pinyin_file_ops::RemoveOrDefer(currentExe, true);
+    }
     CoUninitialize();
-    return result == -1 ? 1 : 0;
+    if (result == -1) return 1;
+    if (result == 1 && state.completed && state.rebootRequired) return 3010;
+    return 0;
 }

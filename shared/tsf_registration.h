@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "tsf_guids.h"
+#include "file_operations.h"
 #include "windows_architecture.h"
 
 namespace pinyin_tsf {
@@ -124,6 +125,37 @@ inline HRESULT RegisterComServerClass(const wchar_t* dllPath) {
     return error == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(error);
 }
 
+// Update only InprocServer32 for an existing registration in an explicit
+// registry view. Upgrade uses this instead of unregister/re-register so TSF
+// profiles, keyboard layout choices and default input-method state survive.
+inline HRESULT SetComServerClassPathInView(const wchar_t* dllPath,
+                                            bool wow64) {
+    if (dllPath == nullptr || *dllPath == L'\0') return E_INVALIDARG;
+    const std::wstring clsid = GuidToString(CLSID_PinyinIME);
+    if (clsid.empty()) return E_UNEXPECTED;
+    const REGSAM viewFlags = RegistryViewFlags(wow64);
+    HKEY clsidKey = nullptr;
+    LONG error = RegOpenKeyExW(HKEY_CLASSES_ROOT, (L"CLSID\\" + clsid).c_str(),
+                               0, KEY_SET_VALUE | viewFlags, &clsidKey);
+    if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
+    HKEY inprocKey = nullptr;
+    error = RegOpenKeyExW(clsidKey, L"InprocServer32", 0,
+                          KEY_SET_VALUE | viewFlags, &inprocKey);
+    RegCloseKey(clsidKey);
+    if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
+    const DWORD bytes = static_cast<DWORD>(
+        (std::wcslen(dllPath) + 1) * sizeof(wchar_t));
+    error = RegSetValueExW(inprocKey, nullptr, 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(dllPath), bytes);
+    if (error == ERROR_SUCCESS) {
+        static constexpr wchar_t kThreadingModel[] = L"Apartment";
+        error = RegSetValueExW(inprocKey, L"ThreadingModel", 0, REG_SZ,
+                               reinterpret_cast<const BYTE*>(kThreadingModel),
+                               static_cast<DWORD>(sizeof(kThreadingModel)));
+    }
+    RegCloseKey(inprocKey);
+    return error == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(error);
+}
 inline HRESULT DeleteComServerClassPath(const std::wstring& path) {
     LONG error = RegDeleteTreeW(HKEY_CLASSES_ROOT, path.c_str());
     if (error != ERROR_SUCCESS && !IsMissingRegistryError(error)) {
@@ -470,7 +502,7 @@ inline HRESULT QueryRegistryDefaultString(HKEY root,
     return S_OK;
 }
 
-inline HRESULT QueryRegistryEnableValue(HKEY root,
+inline HRESULT QueryRegistryProfilePresence(HKEY root,
                                         const std::wstring& subKey,
                                         REGSAM viewFlags = 0) {
     HKEY key = nullptr;
@@ -486,7 +518,7 @@ inline HRESULT QueryRegistryEnableValue(HKEY root,
     RegCloseKey(key);
     if (error == ERROR_FILE_NOT_FOUND) return S_OK;
     if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
-    return (type == REG_DWORD && value != 0) ? S_OK : E_FAIL;
+    return (type == REG_DWORD) ? S_OK : E_FAIL;
 }
 
 // Verification uses explicit registry view flags so it works from native
@@ -507,7 +539,7 @@ inline HRESULT VerifyTsfRegistrationInView(const std::wstring& dllPath,
     if (_wcsicmp(registeredPath.c_str(), dllPath.c_str()) != 0) return E_FAIL;
 
     const std::wstring tipRoot = L"SOFTWARE\\Microsoft\\CTF\\TIP\\" + clsid;
-    result = QueryRegistryEnableValue(
+    result = QueryRegistryProfilePresence(
         HKEY_LOCAL_MACHINE,
         tipRoot + L"\\LanguageProfile\\0x00000804\\" + profileGuid,
         viewFlags);
@@ -1482,6 +1514,43 @@ inline std::wstring AllocateLegacyImeKlid(
     return SelectLegacyImeKlid(unavailable);
 }
 
+inline void RemoveLegacyImeUserState(const std::wstring& klid) {
+    if (klid.empty()) return;
+    RemovePreloadEntry(klid);
+    UnloadLoadedLegacyImeLayout(klid);
+    (void)InvokeInstallLayoutOrTip(klid, kIlotUninstall);
+    RemoveLegacyImeUserProfileEntry(klid);
+    ClearInputMethodOverrideIfMatches(klid);
+}
+
+inline void RemoveAllLegacyImeUserState() {
+    for (const std::wstring& klid : FindLegacyImeKeys()) {
+        RemoveLegacyImeUserState(klid);
+    }
+}
+
+inline HRESULT ActivateLegacyImeForCurrentUser(const std::wstring& klid) {
+    if (klid.empty()) return E_INVALIDARG;
+    HRESULT result = EnsurePreloadEntry(klid);
+    if (FAILED(result)) return result;
+    result = InvokeInstallLayoutOrTip(klid, 0u);
+    if (FAILED(result)) return result;
+    for (int attempt = 0;
+         attempt < 20 && !UserProfileContainsLegacyLayout(klid); ++attempt) {
+        Sleep(100);
+    }
+    if (!UserProfileContainsLegacyLayout(klid)) return E_FAIL;
+    if (FAILED(VerifyLegacyImeRuntimeMapping(klid))) return E_FAIL;
+    if (!SetLegacyImeAsUserDefault(klid)) return E_FAIL;
+    (void)InvokeInstallLayoutOrTip(klid, 0u);
+    if (!SetLegacyImeAsUserDefault(klid)) return E_FAIL;
+    SendMessageTimeoutW(
+        HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+        reinterpret_cast<LPARAM>(L"InputMethod"),
+        SMTO_ABORTIFHUNG, 1000, nullptr);
+    return S_OK;
+}
+
 inline void RemoveLegacyImeRegistration(const std::wstring& klid,
                                         bool requireOwnership = true) {
     if (klid.empty()) return;
@@ -1495,11 +1564,7 @@ inline void RemoveLegacyImeRegistration(const std::wstring& klid,
         }
     }
     if (requireOwnership && !owned) return;
-    RemovePreloadEntry(klid);
-    UnloadLoadedLegacyImeLayout(klid);
-    (void)InvokeInstallLayoutOrTip(klid, kIlotUninstall);
-    RemoveLegacyImeUserProfileEntry(klid);
-    ClearInputMethodOverrideIfMatches(klid);
+    RemoveLegacyImeUserState(klid);
     const std::wstring keyPath =
         std::wstring(kKeyboardLayoutsKey) + L"\\" + klid;
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, keyPath.c_str());
@@ -1513,34 +1578,9 @@ inline std::wstring LegacyImeSourcePathFor(const std::wstring& path) {
     return DirectoryOf(path) + L"\\" + kLegacyImeFileName;
 }
 
-// Copy the legacy IMM32 image into System32/SysWOW64 when needed. A sharing
-// violation leaves an already-installed copy in place and returns S_FALSE so
-// callers can decide whether an existing copy is acceptable.
-inline HRESULT EnsureLegacyImeFileInstalled(const std::wstring& imePathOrDirectory) {
-    const std::wstring sourcePath = LegacyImeSourcePathFor(imePathOrDirectory);
-    if (sourcePath.empty() ||
-        GetFileAttributesW(sourcePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-    }
-
-    const std::wstring installedPath = LegacyImeInstalledPath();
-    if (SamePathNoCase(sourcePath, installedPath)) return S_OK;
-    if (CopyFileW(sourcePath.c_str(), installedPath.c_str(), FALSE)) return S_OK;
-    const DWORD error = GetLastError();
-    if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION ||
-        error == ERROR_ACCESS_DENIED) {
-        const DWORD attributes = GetFileAttributesW(installedPath.c_str());
-        if (attributes != INVALID_FILE_ATTRIBUTES &&
-            !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            return S_FALSE;
-        }
-    }
-    return HRESULT_FROM_WIN32(error);
-}
-
-inline HRESULT RegisterLegacyIme32(const std::wstring& imePathOrDirectory) {
-    const HRESULT fileResult = EnsureLegacyImeFileInstalled(imePathOrDirectory);
-    if (FAILED(fileResult)) return fileResult;
+inline HRESULT EnsureLegacyImeMachineRegistration(std::wstring* klidOut) {
+    if (klidOut == nullptr) return E_POINTER;
+    klidOut->clear();
     const std::wstring installedPath = LegacyImeInstalledPath();
 
     const auto existing = FindLegacyImeKeys();
@@ -1550,15 +1590,7 @@ inline HRESULT RegisterLegacyIme32(const std::wstring& imePathOrDirectory) {
         states.push_back(QueryLegacyImeRegistrationState(key));
     }
     std::wstring klid = SelectReusableLegacyImeKlid(states);
-    struct NewKlidRollback {
-        bool armed = false;
-        std::wstring klid;
-        ~NewKlidRollback() {
-            if (armed && !klid.empty()) {
-                RemoveLegacyImeRegistration(klid, false);
-            }
-        }
-    } rollback;
+    bool createdNew = false;
     if (klid.empty()) {
         std::vector<std::wstring> reserved = existing;
         for (const auto& loaded : loadedBefore) {
@@ -1568,8 +1600,7 @@ inline HRESULT RegisterLegacyIme32(const std::wstring& imePathOrDirectory) {
         }
         klid = AllocateLegacyImeKlid(reserved);
         if (klid.empty()) return E_FAIL;
-        rollback.klid = klid;
-        rollback.armed = true;
+        createdNew = true;
     }
 
     const std::wstring keyPath =
@@ -1597,50 +1628,11 @@ inline HRESULT RegisterLegacyIme32(const std::wstring& imePathOrDirectory) {
     result = WriteRegistryStringValue(
         HKEY_LOCAL_MACHINE, keyPath.c_str(), kLegacyImeInstalledFileValue,
         installedPath);
-    if (FAILED(result)) return result;
-
-    result = EnsurePreloadEntry(klid);
-    if (FAILED(result)) return result;
-    // Add the layout to the current user's input-method list. Windows 11 may
-    // not persist its profile priority here, so SetLegacyImeAsUserDefault
-    // below restores the v0.1.5 promotion/override behavior.
-    result = InvokeInstallLayoutOrTip(klid, 0u);
-    if (FAILED(result)) return result;
-    for (int attempt = 0;
-         attempt < 20 && !UserProfileContainsLegacyLayout(klid); ++attempt) {
-        Sleep(100);
+    if (FAILED(result)) {
+        if (createdNew) RemoveLegacyImeRegistration(klid, false);
+        return result;
     }
-    if (!UserProfileContainsLegacyLayout(klid)) return E_FAIL;
-    // The new KLID must resolve to the renamed IME at runtime before the old
-    // registration is removed. This catches a stale IMM mapping without
-    // deleting the previous working entry.
-    if (FAILED(VerifyLegacyImeRuntimeMapping(klid))) return E_FAIL;
-    // Restore the v0.1.5 behavior required for the IMM32 32-bit entry to show
-    // up in the Windows input-method switcher: promote it in the current
-    // user's zh-CN profile and persist InputMethodOverride.
-    if (!SetLegacyImeAsUserDefault(klid)) return E_FAIL;
-    // The first pass above notifies before the explicit zh-Hans-CN promotion.
-    // Re-install/re-promote and broadcast after the direct write so the language
-    // bar and ctfmon see the promoted entry immediately on the first install.
-    (void)InvokeInstallLayoutOrTip(klid, 0u);
-    if (!SetLegacyImeAsUserDefault(klid)) return E_FAIL;
-    SendMessageTimeoutW(
-        HWND_BROADCAST, WM_SETTINGCHANGE, 0,
-        reinterpret_cast<LPARAM>(L"InputMethod"),
-        SMTO_ABORTIFHUNG, 1000, nullptr);
-    rollback.armed = false;
-
-    std::vector<std::wstring> obsolete;
-    auto addObsolete = [&](const std::wstring& id) {
-        if (id.empty() || _wcsicmp(id.c_str(), klid.c_str()) == 0) return;
-        for (const auto& seen : obsolete) {
-            if (_wcsicmp(seen.c_str(), id.c_str()) == 0) return;
-        }
-        obsolete.push_back(id);
-    };
-    for (const auto& id : existing) addObsolete(id);
-    for (const auto& id : loadedBefore) addObsolete(id);
-    for (const auto& id : obsolete) RemoveLegacyImeRegistration(id);
+    *klidOut = klid;
     return S_OK;
 }
 
@@ -1675,20 +1667,21 @@ inline HRESULT VerifyLegacyIme32(const std::wstring& imePathOrDirectory) {
     return S_OK;
 }
 
-inline HRESULT UnregisterLegacyIme32(const std::wstring& /*imePathOrDirectory*/) {
+inline HRESULT UnregisterLegacyIme32(const std::wstring& /*imePathOrDirectory*/,
+                                     bool include_user_state = true) {
     std::vector<std::wstring> ids = FindLegacyImeKeys();
     for (const auto& loaded : FindLoadedLegacyImeKlids()) {
-        bool seen = false;
-        for (const auto& id : ids) {
-            if (_wcsicmp(id.c_str(), loaded.c_str()) == 0) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) ids.push_back(loaded);
+        if (!LegacyImeKlidInList(ids, loaded)) ids.push_back(loaded);
     }
-    for (const auto& klid : ids) RemoveLegacyImeRegistration(klid);
+    for (const std::wstring& klid : ids) {
+        if (include_user_state) RemoveLegacyImeUserState(klid);
+        const std::wstring keyPath =
+            std::wstring(kKeyboardLayoutsKey) + L"\\" + klid;
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, keyPath.c_str());
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, keyPath.c_str());
+    }
 
+    HRESULT result = S_OK;
     const std::wstring systemDirectory = LegacyImeSystemDirectory();
     const wchar_t* installedNames[] = {
         kLegacyImeFileName,
@@ -1696,26 +1689,15 @@ inline HRESULT UnregisterLegacyIme32(const std::wstring& /*imePathOrDirectory*/)
         pinyin_platform::kOlderIme32,
     };
     for (const wchar_t* name : installedNames) {
-        const std::wstring installedPath = systemDirectory + L"\\" + name;
-        if (DeleteFileW(installedPath.c_str())) continue;
-        const DWORD error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
-            continue;
-        }
-        // Rename first so a delayed delete can never race with a newly
-        // installed file under the same name.
-        wchar_t oldPath[MAX_PATH] = {};
-        swprintf_s(oldPath, L"%s.old.%lu", installedPath.c_str(),
-                   static_cast<unsigned long>(GetCurrentProcessId()));
-        if (MoveFileExW(installedPath.c_str(), oldPath,
-                        MOVEFILE_REPLACE_EXISTING)) {
-            MoveFileExW(oldPath, nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-        } else {
-            MoveFileExW(installedPath.c_str(), nullptr,
-                        MOVEFILE_DELAY_UNTIL_REBOOT);
+        const std::wstring path = systemDirectory + L"\\" + name;
+        const pinyin_file_ops::RemoveResult removed =
+            pinyin_file_ops::RemoveOrDefer(path, true);
+        if (removed.outcome == pinyin_file_ops::RemoveOutcome::Failed &&
+            SUCCEEDED(result)) {
+            result = HRESULT_FROM_WIN32(
+                removed.error != 0 ? removed.error : ERROR_ACCESS_DENIED);
         }
     }
-    return S_OK;
+    return result;
 }
-
 } // namespace pinyin_tsf

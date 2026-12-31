@@ -8,6 +8,7 @@
 #include <commctrl.h>
 #include <gdiplus.h>
 #include <shellapi.h>
+#include <imm.h>
 #include <string>
 #include "../shared/pinyin_settings.h"
 #include "../shared/theme_utils.h"
@@ -35,6 +36,34 @@ void EnsureHelperAutostart() {
     const DWORD length = GetModuleFileNameW(g_hInst, exePath, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) return;
 
+    const std::wstring selfPath(exePath, length);
+    const size_t slash = selfPath.find_last_of(L"\\/");
+    const std::wstring selfDir =
+        slash == std::wstring::npos ? std::wstring() : selfPath.substr(0, slash);
+    HKEY uninstall = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PinyinIME",
+            0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &uninstall) == ERROR_SUCCESS) {
+        wchar_t current[MAX_PATH * 2] = {};
+        DWORD type = 0;
+        DWORD bytes = sizeof(current);
+        if (RegQueryValueExW(uninstall, L"CurrentVersionDir", nullptr, &type,
+                reinterpret_cast<BYTE*>(current), &bytes) == ERROR_SUCCESS &&
+            type == REG_SZ && current[0] != L'\0') {
+            std::wstring currentDir(current);
+            while (currentDir.size() > 3 &&
+                   (currentDir.back() == L'\\' || currentDir.back() == L'/')) {
+                currentDir.pop_back();
+            }
+            if (_wcsicmp(currentDir.c_str(), selfDir.c_str()) != 0) {
+                RegCloseKey(uninstall);
+                // An older version that is still loaded must not overwrite the
+                // newer version's HKCU Run entry.
+                return;
+            }
+        }
+        RegCloseKey(uninstall);
+    }
     const std::wstring command = L"\"" + std::wstring(exePath) + L"\" --tray";
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER,
@@ -111,6 +140,8 @@ void PostToExistingInstance(bool feedback) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
+    ImmDisableIME(static_cast<DWORD>(-1));
+    ImmDisableTextFrameService(static_cast<DWORD>(-1));
     bool trayOnly = false;
     bool feedback = false;
     bool previewDark = false;

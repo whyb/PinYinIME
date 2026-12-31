@@ -10,6 +10,7 @@
 #include "../shared/utf_utils.h"
 #include "../shared/runtime_paths.h"
 #include "../shared/chinese_punctuation.h"
+#include "../shared/ipc_fail_open.h"
 #include "../shared/emoji_text_renderer.h"
 
 // 中文标点映射与引号开闭状态由 shared/chinese_punctuation.h 统一维护。
@@ -34,6 +35,12 @@ static bool isChinesePunctVK(DWORD vk) {
            vk == VK_OEM_MINUS || vk == VK_OEM_PLUS || vk == VK_OEM_102;
 }
 
+static bool isFailOpenTextKey(DWORD vk, bool shiftDown, bool capsLock,
+                              bool chinesePunctuationEnabled) {
+    return pinyin_ipc::ShouldFailOpenTextInput(
+        vk, shiftDown, capsLock, true, false, false, false, false,
+        chinesePunctuationEnabled, false);
+}
 static bool isPrintableKeyboardKey(DWORD vk) {
     return (vk >= '0' && vk <= '9') ||
            (vk >= 'A' && vk <= 'Z') ||
@@ -2604,6 +2611,19 @@ STDMETHODIMP CPinyinTextService::OnTestKeyDown(ITfContext* pContext, WPARAM wPar
         return S_OK;
     }
 
+    const bool vModeOwnsFailOpenKey =
+        m_engine.isVModeInputActive() ||
+        canStartDoublePinyinVMode(vk, shiftDown, ctrlDown, altDown, winDown,
+                                  chineseMode, capsLock) ||
+        (m_settings.enableVMode && m_settings.inputMode == InputMode::FullPinyin &&
+         !shiftDown && !m_engine.hasInput() && vk == 'V');
+    if (chineseMode && !ctrlDown && !altDown && !winDown &&
+        !vModeOwnsFailOpenKey &&
+        isFailOpenTextKey(vk, shiftDown, capsLock, useChinesePunctuation) &&
+        !m_engine.tryConnectDictionary()) {
+        return S_OK;
+    }
+
     if (shiftDown) {
         m_shiftToggle.modifierUsed = true;
 
@@ -2857,6 +2877,29 @@ STDMETHODIMP CPinyinTextService::OnKeyDown(ITfContext* pContext, WPARAM wParam, 
         m_candidateWin.m_selectedIndex = 0;
         showCandidateWindow();
         *pfEaten = TRUE;
+        return S_OK;
+    }
+
+    const bool vModeOwnsFailOpenKey =
+        m_engine.isVModeInputActive() ||
+        canStartDoublePinyinVMode(vk, shiftDown, ctrlDown, altDown, winDown,
+                                  chineseMode, capsLock) ||
+        (m_settings.enableVMode && m_settings.inputMode == InputMode::FullPinyin &&
+         !shiftDown && !m_engine.hasInput() && vk == 'V');
+    if (chineseMode && !ctrlDown && !altDown && !winDown &&
+        !vModeOwnsFailOpenKey &&
+        isFailOpenTextKey(vk, shiftDown, capsLock, useChinesePunctuation) &&
+        !m_engine.tryConnectDictionary()) {
+        // The dictionary service is unavailable. Finish any existing raw
+        // composition so it is not stranded, then let the host receive the
+        // current key exactly like an English keyboard.
+        if (m_engine.hasInput() && !commitRawInputBuffer(pContext)) {
+            cancelComposition();
+            m_engine.clear();
+        }
+        m_candidateNavigationActive = false;
+        hideCandidateWindow();
+        *pfEaten = FALSE;
         return S_OK;
     }
 

@@ -26,7 +26,6 @@
 #include "../shared/hot_dict.h"
 #include "../shared/ipc_protocol.h"
 #include "../shared/ime_ipc.h"
-#include "../shared/install_state.h"
 #include "pinyin_version.h"
 #include "../shared/runtime_paths.h"
 #include "../shared/dictionary_build.h"
@@ -153,64 +152,6 @@ bool RunDictionaryCompilerCommand(const std::wstring& commandLine,
     return true;
 }
 
-bool RunPostRebootRegistration(const std::wstring& installDir) {
-#ifdef PINYINIME_SERVICE_TESTING
-    (void)installDir;
-    LOG("TEST: skipping post-reboot registration");
-    return true;
-#else
-    const std::wstring normalizedDir =
-        pinyin_paths::TrimTrailingDirectorySeparators(installDir);
-    const std::wstring maintenance =
-        pinyin_paths::JoinPath(normalizedDir, L"PinyinIME.exe");
-    if (GetFileAttributesW(maintenance.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        LOG_CRITICAL("FAIL: post-reboot maintenance executable missing: %ls",
-                     maintenance.c_str());
-        return false;
-    }
-    const std::wstring commandLine =
-        pinyin_paths::QuoteCommandLineArgument(maintenance) +
-        L" --maintenance-register-files-machine --install-dir " +
-        pinyin_paths::QuoteCommandLineArgument(normalizedDir);
-    LOG("Running post-reboot maintenance registration: %ls",
-        commandLine.c_str());
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi = {};
-    std::vector<wchar_t> buffer(commandLine.begin(), commandLine.end());
-    buffer.push_back(L'\0');
-    if (!CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, normalizedDir.c_str(), &si,
-                        &pi)) {
-        LOG_CRITICAL("FAIL: cannot launch post-reboot maintenance registration (err=%lu)",
-                     GetLastError());
-        return false;
-    }
-    CloseHandle(pi.hThread);
-    const DWORD wait = WaitForSingleObject(pi.hProcess, 60000);
-    DWORD exitCode = 1;
-    if (wait == WAIT_OBJECT_0) {
-        GetExitCodeProcess(pi.hProcess, &exitCode);
-    } else if (wait == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 124);
-        WaitForSingleObject(pi.hProcess, 5000);
-    }
-    CloseHandle(pi.hProcess);
-    if (wait != WAIT_OBJECT_0) {
-        LOG_CRITICAL("FAIL: post-reboot maintenance registration timeout");
-        return false;
-    }
-    if (exitCode != 0) {
-        LOG_CRITICAL("FAIL: post-reboot maintenance registration exit=%lu",
-                     exitCode);
-        return false;
-    }
-    LOG("OK: post-reboot COM/TSF/IMM32 registration refreshed");
-    return true;
-#endif
-}
 bool CompileAndPublishDictionaries(const std::wstring& installDir,
                                    std::wstring* error) {
     const std::wstring compiler = pinyin_paths::JoinPath(installDir, L"dict_compiler.exe");
@@ -294,75 +235,6 @@ bool CompileAndPublishDictionaries(const std::wstring& installDir,
     return true;
 }
 
-bool FinalizeInstallStateBeforePublish(bool dictionaryVersionVerified,
-                                       bool customDict,
-                                       const std::wstring& installDir) {
-    const std::wstring statePath = install_state::DefaultPath();
-    const pinyin_service::InstallStateDecision decision =
-        pinyin_service::EvaluateInstallState(statePath);
-    if (!pinyin_service::ShouldStartService(decision)) {
-        LOG_CRITICAL("FAIL: post-init install state %ls: %ls",
-            pinyin_service::InstallStateDispositionName(decision.disposition),
-            decision.detail.c_str());
-        return false;
-    }
-    if (!pinyin_service::ShouldFinalizePendingReboot(decision)) return true;
-    if (customDict) {
-        LOG("NOTE: custom dictionary startup leaves PendingReboot state unchanged");
-        return true;
-    }
-    if (!dictionaryVersionVerified) {
-        LOG_CRITICAL("FAIL: dictionary version is not verified; cannot finalize PendingReboot");
-        return false;
-    }
-
-    install_state::Record record;
-    std::wstring error;
-    if (!install_state::Load(&record, statePath, &error)) {
-        LOG("WARN: could not reload install state before publish: %ls", error.c_str());
-        return false;
-    }
-    if (record.state == install_state::State::RepairRequired) {
-        LOG_CRITICAL("FAIL: install state changed to RepairRequired during startup");
-        return false;
-    }
-    if (record.state != install_state::State::PendingReboot) {
-        return true;
-    }
-    if (!install_state::VerifyFiles(record, &error)) {
-        LOG_CRITICAL("FAIL: pending install files no longer verify: %ls",
-                     error.c_str());
-        return false;
-    }
-    const bool registrationOk = RunPostRebootRegistration(installDir);
-    if (!registrationOk) {
-        // The staged upgrade did not unregister the working input method.
-        // Never let a secondary machine-registration refresh block the
-        // dictionary service and leave the user with no usable IME.
-        LOG("WARN: post-reboot registration refresh failed; "
-            "verified files and dictionary will still start the service");
-    }
-
-    record.state = install_state::State::RebootCompleted;
-    record.detail = pinyin_paths::Utf8FromWide(
-        registrationOk
-            ? L"待替换文件、词库版本与服务发布前校验均已通过"
-            : L"待替换文件、词库版本已通过；启动后注册刷新有警告");
-    if (!install_state::Save(record, statePath, &error)) {
-        LOG("WARN: could not record RebootCompleted install state: %ls", error.c_str());
-        return true;
-    }
-    if (!install_state::Remove(statePath, &error)) {
-        LOG("WARN: post-reboot install verification passed, but state cleanup failed; "
-            "RebootCompleted retained: %ls", error.c_str());
-        return true;
-    }
-    LOG("OK: post-reboot install verification passed for %zu pending files; "
-        "dictionary version verified; RebootCompleted recorded and state cleared",
-        record.pending_files.size());
-    return true;
-}
-
 struct IpcCreationResult {
     unique_handle   handle;
     IpcNamespace    usedNamespace;
@@ -415,9 +287,7 @@ IpcCreationResult createMappingWithFallback(
 #ifdef PINYINIME_SERVICE_TESTING
 struct ServiceTestOptions {
     std::wstring ipc_tag;
-    bool skip_pending_rebuild = false;
     bool fail_prepare = false;
-    bool mutate_state_after_prepare = false;
     bool fail_ipc_channel = false;
     bool fail_stop_event = false;
     bool fail_ready_event = false;
@@ -1347,12 +1217,8 @@ int wmain(int argc, wchar_t* argv[])
 #ifdef PINYINIME_SERVICE_TESTING
         else if (wcscmp(argv[i], L"--test-ipc-tag") == 0 && i + 1 < argc) {
             testOptions.ipc_tag = argv[++i];
-        } else if (wcscmp(argv[i], L"--test-skip-pending-rebuild") == 0) {
-            testOptions.skip_pending_rebuild = true;
         } else if (wcscmp(argv[i], L"--test-fail-prepare") == 0) {
             testOptions.fail_prepare = true;
-        } else if (wcscmp(argv[i], L"--test-mutate-state-after-prepare") == 0) {
-            testOptions.mutate_state_after_prepare = true;
         } else if (wcscmp(argv[i], L"--test-fail-ipc-channel") == 0) {
             testOptions.fail_ipc_channel = true;
         } else if (wcscmp(argv[i], L"--test-fail-stop-event") == 0) {
@@ -1397,21 +1263,6 @@ int wmain(int argc, wchar_t* argv[])
         return 0;
     }
 
-    // ── Installation state gates all core loading ────────────────────────
-    const pinyin_service::InstallStateDecision installDecision =
-        pinyin_service::EvaluateInstallState(install_state::DefaultPath());
-    if (!pinyin_service::ShouldStartService(installDecision)) {
-        LOG_CRITICAL("FAIL: Service startup blocked by install state %ls: %ls",
-            pinyin_service::InstallStateDispositionName(installDecision.disposition),
-            installDecision.detail.c_str());
-        return 1;
-    }
-    const bool pendingReboot =
-        pinyin_service::ShouldFinalizePendingReboot(installDecision);
-    if (pendingReboot) {
-        LOG("PendingReboot core files are in place; dictionary verification/rebuild required");
-    }
-
     // ── Verify or rebuild dictionary set ────────────────────────────────
     const std::wstring dataDir = pinyin_paths::GetPinyinDictDirectoryW();
     const std::wstring defaultDictPath = pinyin_paths::GetPinyinDictPathW();
@@ -1435,20 +1286,10 @@ int wmain(int argc, wchar_t* argv[])
         }
     }
 
-    bool dictionaryRebuildRequired = !customDict &&
-        (pendingReboot || !dictionaryVersionVerified);
-#ifdef PINYINIME_SERVICE_TESTING
-    if (testOptions.skip_pending_rebuild && pendingReboot &&
-        dictionaryVersionVerified) {
-        // Test-only: the fixture manifest was already verified; avoid a full
-        // dict_compiler rebuild while still exercising pre-publish finalization.
-        dictionaryRebuildRequired = false;
-        LOG("TEST: skipping PendingReboot dictionary rebuild for already verified manifest");
-    }
-#endif
+    const bool dictionaryRebuildRequired = !customDict &&
+        !dictionaryVersionVerified;
     if (dictionaryRebuildRequired) {
-        LOG("Dictionary rebuild required (%s): %ls",
-            pendingReboot ? "PendingReboot" : "invalid dictionary set",
+        LOG("Dictionary rebuild required (invalid dictionary set): %ls",
             plan.detail.c_str());
 
         HANDLE compileMutex = nullptr;
@@ -1464,7 +1305,7 @@ int wmain(int argc, wchar_t* argv[])
         plan = pinyin_service::PlanDictionaryStartup(
             dataDir, expectedStamp, false, L"");
         const bool validNow = plan.legacyReady;
-        if (pendingReboot || !validNow) {
+        if (!validNow) {
             DeleteFileW(pinyin_paths::JoinPath(dataDir, L"dict.bin.lock").c_str());
             std::wstring compileError;
             if (!CompileAndPublishDictionaries(dir, &compileError)) {
@@ -1505,17 +1346,6 @@ int wmain(int argc, wchar_t* argv[])
             dictPath.c_str());
     }
 
-    // Re-check installation state after a potentially long dictionary
-    // verification/rebuild so a repair-required state cannot be raced.
-    const pinyin_service::InstallStateDecision preStartDecision =
-        pinyin_service::EvaluateInstallState(install_state::DefaultPath());
-    if (!pinyin_service::ShouldStartService(preStartDecision)) {
-        LOG_CRITICAL("FAIL: install state changed during dictionary startup (%ls): %ls",
-            pinyin_service::InstallStateDispositionName(preStartDecision.disposition),
-            preStartDecision.detail.c_str());
-        return 1;
-    }
-
     // ── Prepare dictionary resources before exposing any IPC object ─────
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
     DictService service;
@@ -1532,40 +1362,6 @@ int wmain(int argc, wchar_t* argv[])
         SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
         return 1;
     }
-
-#ifdef PINYINIME_SERVICE_TESTING
-    if (testOptions.mutate_state_after_prepare) {
-        install_state::Record forced;
-        forced.state = install_state::State::RepairRequired;
-        forced.version = "T14-test";
-        forced.install_dir = "C:\\";
-        forced.detail = "forced final install-state check failure";
-        std::wstring saveError;
-        if (!install_state::Save(forced, install_state::DefaultPath(), &saveError)) {
-            LOG_CRITICAL("TEST: failed to inject final-state failure: %ls",
-                         saveError.c_str());
-            service.shutdown();
-            g_pService = nullptr;
-            SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
-            return 1;
-        }
-    }
-#endif
-
-    if (!FinalizeInstallStateBeforePublish(dictionaryVersionVerified, customDict, dir)) {
-        LOG_CRITICAL("FAIL: install-state finalization failed; stopping service before publish");
-        service.shutdown();
-        g_pService = nullptr;
-        SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
-        return 1;
-    }
-
-    if (!customDict) {
-        // The current generation is verified. Older generations can now be
-        // removed best-effort before any client can observe ServiceReady.
-        pinyin_dict::CleanupOtherDictionaryGenerations(dataDir, plan.generation);
-    }
-
     if (!service.publish()) {
         LOG_CRITICAL("=== PUBLISH FAILED ===");
         service.shutdown();

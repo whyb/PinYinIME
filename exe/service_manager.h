@@ -20,10 +20,12 @@
 #include <tlhelp32.h>
 #include <taskschd.h>
 #include <comdef.h>
+#include "task_scheduler.h"
 #include <algorithm>
 #include <string>
 #include <vector>
 #include "../shared/ime_ipc.h"
+#include "../shared/runtime_paths.h"
 #include "../shared/unique_handle.h"
 
 #pragma comment(lib, "taskschd.lib")
@@ -166,7 +168,7 @@ public:
         // 先停掉可能存在的旧实例 (含僵尸进程), and require confirmation.
         if (isServiceRunning()) {
             OutputDebugStringW(L"[PinyinIME] Stopping existing dict service instance...\n");
-            if (!stopService(8000) || isServiceRunning()) {
+            if (!stopService(8000, exeDir) || isServiceRunning()) {
                 OutputDebugStringW(L"[PinyinIME] Failed to stop existing dict service\n");
                 return false;
             }
@@ -207,182 +209,30 @@ public:
     //
     // 返回 true 表示注册成功
 
-    static bool installAutoStart(const std::wstring& exeDir) {
-        // 规范化路径: 去掉末尾多余的反斜杠
+    static bool installAutoStart(const std::wstring& exeDir,
+                                 std::wstring* error = nullptr) {
         std::wstring dir = exeDir;
         while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
             dir.pop_back();
         }
-        std::wstring servicePath = dir + L"\\" + PinyinIME_DICT_SERVICE_EXE;
-
-        // 初始化 COM (可能已被调用方初始化, S_FALSE 表示已初始化)
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        bool needUninit = (hr == S_OK);
-
-        bool result = false;
-        ITaskService* pService = nullptr;
-        ITaskFolder* pRootFolder = nullptr;
-        ITaskDefinition* pTask = nullptr;
-        IActionCollection* pActionCollection = nullptr;
-        IAction* pAction = nullptr;
-        IExecAction* pExecAction = nullptr;
-        ITriggerCollection* pTriggerCollection = nullptr;
-        ITrigger* pTrigger = nullptr;
-        IBootTrigger* pBootTrigger = nullptr;
-        IRegisteredTask* pRegisteredTask = nullptr;
-        ITaskSettings* pSettings = nullptr;
-        IPrincipal* pPrincipal = nullptr;
-
-        hr = CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
-                              IID_ITaskService, (void**)&pService);
-        if (FAILED(hr)) {
-            OutputDebugStringW(L"[PinyinIME] Failed to create TaskScheduler instance\n");
-            goto cleanup;
-        }
-
-        hr = pService->Connect(_variant_t(), _variant_t(), _variant_t(), _variant_t());
-        if (FAILED(hr)) {
-            OutputDebugStringW(L"[PinyinIME] Failed to connect to Task Scheduler\n");
-            goto cleanup;
-        }
-
-        hr = pService->GetFolder(_bstr_t(L"\\"), &pRootFolder);
-        if (FAILED(hr)) {
-            OutputDebugStringW(L"[PinyinIME] Failed to get root task folder\n");
-            goto cleanup;
-        }
-
-        // 如果同名任务已存在, 先删除
-        pRootFolder->DeleteTask(_bstr_t(L"PinyinIME Dict Service"), 0);
-
-        hr = pService->NewTask(0, &pTask);
-        if (FAILED(hr)) goto cleanup;
-
-        // SYSTEM boot task: set the principal explicitly so Task Scheduler does not depend on the interactive caller identity.
-        hr = pTask->get_Principal(&pPrincipal);
-        if (FAILED(hr)) goto cleanup;
-        pPrincipal->put_LogonType(TASK_LOGON_SERVICE_ACCOUNT);
-        pPrincipal->put_RunLevel(TASK_RUNLEVEL_HIGHEST);
-        pPrincipal->put_UserId(_bstr_t(L"SYSTEM"));
-
-        // ── 设置触发器: BOOT ────────────────────────────────────────────
-        hr = pTask->get_Triggers(&pTriggerCollection);
-        if (FAILED(hr)) goto cleanup;
-
-        hr = pTriggerCollection->Create(TASK_TRIGGER_BOOT, &pTrigger);
-        if (FAILED(hr)) goto cleanup;
-
-        hr = pTrigger->QueryInterface(IID_IBootTrigger, (void**)&pBootTrigger);
-        if (FAILED(hr)) goto cleanup;
-
-        pBootTrigger->put_Id(_bstr_t(L"BootTrigger"));
-
-        // ── 设置执行动作 ──────────────────────────────────────────────────
-        hr = pTask->get_Actions(&pActionCollection);
-        if (FAILED(hr)) goto cleanup;
-
-        hr = pActionCollection->Create(TASK_ACTION_EXEC, &pAction);
-        if (FAILED(hr)) goto cleanup;
-
-        hr = pAction->QueryInterface(IID_IExecAction, (void**)&pExecAction);
-        if (FAILED(hr)) goto cleanup;
-
-        // 程序路径 (对应界面上的 "程序或脚本")
-        hr = pExecAction->put_Path(_bstr_t(servicePath.c_str()));
-        if (FAILED(hr)) goto cleanup;
-
-        // ★ 工作目录 (对应界面上的 "起始于(可选)")
-        // 不设置此项时, CWD 默认为 C:\Windows\System32,
-        // 可能导致相对路径依赖 (如 dict_compiler.exe 子进程) 找不到文件
-        hr = pExecAction->put_WorkingDirectory(_bstr_t(dir.c_str()));
-        if (FAILED(hr)) {
-            OutputDebugStringW(L"[PinyinIME] Failed to set WorkingDirectory\n");
-            goto cleanup;
-        }
-
-        // ── 设置任务属性 ──────────────────────────────────────────────────
-        hr = pTask->get_Settings(&pSettings);
-        if (SUCCEEDED(hr)) {
-            pSettings->put_StartWhenAvailable(VARIANT_TRUE);
-            pSettings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
-            pSettings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
-            pSettings->put_ExecutionTimeLimit(_bstr_t(L"PT0S"));  // 无时间限制
-            pSettings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW);
-        }
-
-        // ── 注册任务 ──────────────────────────────────────────────────────
-        hr = pRootFolder->RegisterTaskDefinition(
-            _bstr_t(L"PinyinIME Dict Service"),
-            pTask,
-            TASK_CREATE_OR_UPDATE,
-            _variant_t(L"SYSTEM"),                    // machine-wide service account
-            _variant_t(),                             // password
-            TASK_LOGON_SERVICE_ACCOUNT,               // boot task, independent of user sessions
-            _variant_t(L""),
-            &pRegisteredTask);
-
-        if (SUCCEEDED(hr)) {
-            OutputDebugStringW(L"[PinyinIME] Auto-start scheduled task created "
-                               L"(with WorkingDirectory)\n");
-            result = true;
-        } else {
-            wchar_t buf[64];
-            swprintf(buf, 64, L"[PinyinIME] RegisterTaskDefinition failed: 0x%08X\n", hr);
-            OutputDebugStringW(buf);
-        }
-
-    cleanup:
-        if (pRegisteredTask) pRegisteredTask->Release();
-        if (pSettings) pSettings->Release();
-        if (pPrincipal) pPrincipal->Release();
-        if (pBootTrigger) pBootTrigger->Release();
-        if (pTrigger) pTrigger->Release();
-        if (pTriggerCollection) pTriggerCollection->Release();
-        if (pExecAction) pExecAction->Release();
-        if (pAction) pAction->Release();
-        if (pActionCollection) pActionCollection->Release();
-        if (pTask) pTask->Release();
-        if (pRootFolder) pRootFolder->Release();
-        if (pService) pService->Release();
-        if (needUninit) CoUninitialize();
-
-        return result;
+        const std::wstring servicePath =
+            pinyin_paths::JoinPath(dir, PinyinIME_DICT_SERVICE_EXE);
+        return pinyin_tasks::EnsureSystemTask(
+            pinyin_tasks::kServiceTaskName, pinyin_tasks::TriggerKind::Boot,
+            servicePath, L"", dir, error);
     }
 
-    // ── 卸载开机自启 ────────────────────────────────────────────────────
-
-    static bool uninstallAutoStart() {
-        std::wstring cmd = L"schtasks.exe /Delete /TN \"PinyinIME Dict Service\" /F";
-
-        // CreateProcessW may modify lpCommandLine, so copy to mutable buffer
-        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-        cmdBuf.push_back(L'\0');
-
-        STARTUPINFOW si = {};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-
-        PROCESS_INFORMATION pi = {};
-
-        BOOL ok = CreateProcessW(
-            nullptr,
-            cmdBuf.data(),
-            nullptr, nullptr, FALSE,
-            CREATE_NO_WINDOW,
-            nullptr, nullptr,
-            &si, &pi);
-
-        if (!ok) return false;
-
-        DWORD wait = WaitForSingleObject(pi.hProcess, 10000);
-        DWORD exitCode = 1;
-        GetExitCodeProcess(pi.hProcess, &exitCode);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        return wait == WAIT_OBJECT_0 && (exitCode == 0 || exitCode == 1);
+    static bool setAutoStartEnabled(bool enabled,
+                                    std::wstring* error = nullptr) {
+        return pinyin_tasks::SetTaskEnabled(
+            pinyin_tasks::kServiceTaskName, enabled, error);
     }
 
+    // Strictly delete the dictionary service task. Unlike the old schtasks
+    // wrapper, every failure is reported and verified.
+    static bool uninstallAutoStart(std::wstring* error = nullptr) {
+        return pinyin_tasks::DeleteTask(pinyin_tasks::kServiceTaskName, error);
+    }
     // ── 停止服务进程 ────────────────────────────────────────────────────
     //
     // Two-phase shutdown:
@@ -393,12 +243,10 @@ public:
     //
     // Returns true if the service is confirmed stopped.
 
-    static bool stopService(DWORD timeoutMs = 5000) {
-        if (!isServiceRunning()) {
-            return true;  // Already stopped
-        }
+    static bool stopService(DWORD timeoutMs = 5000,
+                            const std::wstring& expectedDirectory = {}) {
+        if (!isServiceRunning()) return true;
 
-        // ── Phase 1: Graceful shutdown via named event ──────────────────
         {
             unique_handle hStopEvent(
                 OpenEventW(EVENT_MODIFY_STATE, FALSE, PinyinIME_SERVICE_STOP_EVENT));
@@ -406,86 +254,74 @@ public:
                 hStopEvent.reset(OpenEventW(
                     EVENT_MODIFY_STATE, FALSE, L"Local\\PinyinIME_EvtStop"));
             }
-
-            if (hStopEvent.valid()) {
-                SetEvent(hStopEvent.get());
-                OutputDebugStringW(L"[ServiceManager] Signaled stop event\n");
-            } else {
-                OutputDebugStringW(L"[ServiceManager] Stop event not found "
-                                   L"(service may be old version without stop support)\n");
-            }
+            if (hStopEvent.valid()) SetEvent(hStopEvent.get());
         }
 
-        // ── Phase 2: Wait for the service to exit ───────────────────────
         DWORD elapsed = 0;
-        const DWORD pollInterval = 200;
-
         while (elapsed < timeoutMs) {
-            Sleep(pollInterval);
-            elapsed += pollInterval;
-
-            if (!isServiceRunning()) {
-                OutputDebugStringW(L"[ServiceManager] Service stopped gracefully\n");
-                return true;
-            }
+            Sleep(200);
+            elapsed += 200;
+            if (!isServiceRunning()) return true;
         }
 
-        // ── Phase 3: Force terminate ────────────────────────────────────
-        OutputDebugStringW(L"[ServiceManager] Graceful stop timed out, force terminating\n");
-
-        DWORD svcPid = findServiceProcessId();
-        if (svcPid == 0) {
-            OutputDebugStringW(L"[ServiceManager] Could not find service process\n");
-            return !isServiceRunning();  // May have exited between checks
-        }
-
+        const DWORD svcPid = findServiceProcessId(expectedDirectory);
+        if (svcPid == 0) return !isServiceRunning();
         unique_handle hProc(OpenProcess(
-            PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION,
-            FALSE, svcPid));
-
-        if (!hProc.valid()) {
-            OutputDebugStringW(L"[ServiceManager] Cannot open service process for termination\n");
-            return false;
-        }
-
-        if (!TerminateProcess(hProc.get(), 0)) {
-            OutputDebugStringW(L"[ServiceManager] TerminateProcess failed\n");
-            return false;
-        }
-
-        // Wait for process to actually exit
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, svcPid));
+        if (!hProc.valid()) return false;
+        if (!TerminateProcess(hProc.get(), 0)) return false;
         WaitForSingleObject(hProc.get(), 3000);
-        CloseHandle(hProc.release());
-
-        bool stopped = !isServiceRunning();
-        if (stopped) {
-            OutputDebugStringW(L"[ServiceManager] Service force-terminated\n");
-        }
-        return stopped;
+        return !isServiceRunning();
     }
-
 private:
     // Find the PID of PinyinIMEDictService.exe by enumerating processes.
-    static DWORD findServiceProcessId() {
-        DWORD pid = 0;
-        HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (hSnapshot == INVALID_HANDLE_VALUE) return 0;
-
-        PROCESSENTRY32W pe = {};
-        pe.dwSize = sizeof(pe);
-
-        if (Process32FirstW(hSnapshot, &pe)) {
-            do {
-                if (_wcsicmp(pe.szExeFile, PinyinIME_DICT_SERVICE_EXE) == 0) {
-                    pid = pe.th32ProcessID;
-                    break;
-                }
-            } while (Process32NextW(hSnapshot, &pe));
+    static bool PathWithinDirectory(const std::wstring& path,
+                                    const std::wstring& directory) {
+        if (path.empty() || directory.empty()) return false;
+        std::wstring dir = directory;
+        while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
+            dir.pop_back();
         }
-
-        CloseHandle(hSnapshot);
-        return pid;
+        std::wstring normalized = path;
+        while (!normalized.empty() &&
+               (normalized.back() == L'\\' || normalized.back() == L'/')) {
+            normalized.pop_back();
+        }
+        if (normalized.size() < dir.size()) return false;
+        if (_wcsnicmp(normalized.c_str(), dir.c_str(), dir.size()) != 0) return false;
+        return normalized.size() == dir.size() ||
+               normalized[dir.size()] == L'\\' || normalized[dir.size()] == L'/';
     }
 
+    static DWORD findServiceProcessId(const std::wstring& expectedDirectory) {
+        std::wstring allowedDirectory = expectedDirectory;
+        if (allowedDirectory.empty()) {
+            allowedDirectory = pinyin_paths::ModuleDirectoryW();
+        }
+        DWORD pid = 0;
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) return 0;
+        PROCESSENTRY32W entry = {};
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                if (_wcsicmp(entry.szExeFile, PinyinIME_DICT_SERVICE_EXE) != 0) {
+                    continue;
+                }
+                unique_handle process(OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID));
+                if (!process.valid()) continue;
+                wchar_t image[MAX_PATH] = {};
+                DWORD length = MAX_PATH;
+                if (QueryFullProcessImageNameW(process.get(), 0, image, &length) &&
+                    PathWithinDirectory(image, allowedDirectory)) {
+                    pid = entry.th32ProcessID;
+                    break;
+                }
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+        return pid;
+    }
 public:
 };

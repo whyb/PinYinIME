@@ -188,6 +188,12 @@ public:
         return reply;
     }
 
+    bool tryConnect() {
+        if (m_ipc.isConnected()) return true;
+        ensureConnected();
+        return m_ipc.isConnected();
+    }
+
     bool isReady() const {
         return m_ipc.isConnected();
     }

@@ -169,7 +169,8 @@ inline bool IsReparsePoint(const std::wstring& path) {
 // FallbackRequired so the transaction can schedule a reboot rename without
 // ever touching the stable destination path in PendingFileRenameOperations.
 inline ReplaceResult ReplaceFileInUse(const std::wstring& source,
-                                      const std::wstring& destination) {
+                                      const std::wstring& destination,
+                                      const std::wstring& preferred_backup = {}) {
     ReplaceResult result;
     if (source.empty() || destination.empty()) {
         result.error = ERROR_INVALID_PARAMETER;
@@ -196,7 +197,8 @@ inline ReplaceResult ReplaceFileInUse(const std::wstring& source,
         return result;
     }
 
-    const std::wstring backup = UniqueSiblingPath(destination, L"old");
+    const std::wstring backup = preferred_backup.empty()
+        ? UniqueSiblingPath(destination, L"old") : preferred_backup;
     if (backup.empty()) {
         result.error = ERROR_FILE_EXISTS;
         return result;

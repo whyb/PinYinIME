@@ -295,6 +295,7 @@ public:
     const InputSession& session() const { return m_session; }
 
     bool hasInput() const { return m_session.hasInput(); }
+    bool tryConnectDictionary() { return m_dict.tryConnect(); }
     std::string rawInput() const { return m_session.rawInput(); }
     bool isVModeInputActive() const {
         if (!m_pSettings || !m_pSettings->enableVMode || !m_session.hasInput()) {

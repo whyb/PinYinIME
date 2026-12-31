@@ -68,48 +68,6 @@ inline HRESULT RegisterTsfView(const std::wstring& dllPath, bool wow64) {
 //   x64 Windows  : x64 DLL in the 64-bit view + x86 DLL in the WOW64 view
 //   Windows 10   : ARM64 DLL in the 64-bit view + x86 DLL in the WOW64 view
 //   Windows 11   : ARM64X hybrid in the shared 64-bit view + x86 WOW64 DLL
-inline TsfRegistrationResult RegisterTsfInstallation(
-    const std::wstring& installDirectory) {
-    TsfRegistrationResult result;
-    const auto& platform = pinyin_platform::CurrentPlatform();
-    const std::wstring ime = pinyin_registration_detail::ResolveExisting(
-        installDirectory, {pinyin_platform::kImeX86, pinyin_platform::kLegacyIme32});
-    result.legacyRequired = true;
-
-    if (platform.native_architecture == pinyin_platform::Architecture::X86) {
-        const std::wstring dll = pinyin_registration_detail::ResolveExisting(
-            installDirectory,
-            {pinyin_platform::kTsfDllX86, pinyin_platform::kLegacyTsfDll32});
-        result.primaryRequired = true;
-        result.primary = pinyin_registration_detail::RegisterTsfView(dll, false);
-        result.wow32 = S_FALSE;
-    } else {
-        const std::wstring primaryDll = pinyin_paths::JoinPath(
-            installDirectory, pinyin_platform::PrimaryTsfDllName(platform));
-        const std::wstring x86Dll = pinyin_registration_detail::ResolveExisting(
-            installDirectory,
-            {pinyin_platform::kTsfDllX86, pinyin_platform::kLegacyTsfDll32});
-        result.primaryRequired = true;
-        result.wow32Required = true;
-        result.primary = pinyin_registration_detail::RegisterTsfView(primaryDll, false);
-        result.wow32 = pinyin_registration_detail::RegisterTsfView(x86Dll, true);
-    }
-
-    if (ime.empty()) {
-        result.legacy = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-    } else {
-        result.legacy = pinyin_tsf::RegisterLegacyIme32(ime);
-        if (SUCCEEDED(result.legacy)) {
-            result.legacy = pinyin_tsf::VerifyLegacyIme32(ime);
-        }
-    }
-    return result;
-}
-
-// Refresh only machine-wide COM/CTF registration and the installed IMM32 image.
-// This is safe to run from the SYSTEM dictionary service during recovery from
-// a legacy PendingReboot state because it never writes HKCU, InputMethodOverride,
-// or the interactive user's keyboard-layout profile.
 inline TsfRegistrationResult RegisterTsfInstallationMachineOnly(
     const std::wstring& installDirectory) {
     TsfRegistrationResult result;
@@ -140,16 +98,65 @@ inline TsfRegistrationResult RegisterTsfInstallationMachineOnly(
     if (ime.empty()) {
         result.legacy = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     } else {
-        result.legacy = pinyin_tsf::EnsureLegacyImeFileInstalled(ime);
+        result.legacy = pinyin_registration_detail::FileExists(pinyin_tsf::LegacyImeInstalledPath())
+            ? S_OK : HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     }
     return result;
 }
 
+// Update COM InprocServer32 paths for an already-registered installation
+// without unregistering the TSF profile, categories or keyboard layout. Used
+// on upgrade/repair/rollback; a missing profile is repaired only if needed.
+inline TsfRegistrationResult UpdateTsfRegistrationPaths(
+        const std::wstring& versionDirectory) {
+    TsfRegistrationResult result;
+    const auto& platform = pinyin_platform::CurrentPlatform();
+    const std::wstring primaryDll = pinyin_paths::JoinPath(
+        versionDirectory, pinyin_platform::PrimaryTsfDllName(platform));
+    result.primaryRequired = true;
+    HRESULT update = pinyin_tsf::SetComServerClassPathInView(
+        primaryDll.c_str(), false);
+    if (SUCCEEDED(update)) {
+        update = pinyin_tsf::VerifyTsfRegistrationInView(primaryDll, false);
+    }
+    if (FAILED(update)) {
+        update = pinyin_registration_detail::RegisterTsfView(primaryDll, false);
+    }
+    result.primary = update;
+
+    if (platform.native_architecture == pinyin_platform::Architecture::X86) {
+        result.wow32 = S_FALSE;
+    } else {
+        result.wow32Required = true;
+        const std::wstring x86Dll = pinyin_registration_detail::ResolveExisting(
+            versionDirectory,
+            {pinyin_platform::kTsfDllX86, pinyin_platform::kLegacyTsfDll32});
+        HRESULT update32 = x86Dll.empty()
+            ? HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            : pinyin_tsf::SetComServerClassPathInView(x86Dll.c_str(), true);
+        if (SUCCEEDED(update32)) {
+            update32 = pinyin_tsf::VerifyTsfRegistrationInView(x86Dll, true);
+        }
+        if (FAILED(update32) && !x86Dll.empty()) {
+            update32 = pinyin_registration_detail::RegisterTsfView(x86Dll, true);
+        }
+        result.wow32 = update32;
+    }
+
+    const std::wstring ime = pinyin_registration_detail::ResolveExisting(
+        versionDirectory, {pinyin_platform::kImeX86, pinyin_platform::kLegacyIme32});
+    result.legacy = (!ime.empty() &&
+                     pinyin_registration_detail::FileExists(
+                         pinyin_tsf::LegacyImeInstalledPath()))
+        ? S_OK : HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    return result;
+}
 // Unregister the native view through the current process and the x86 view
 // through the WOW64 registration host. Cleanup is attempted even if a newer
 // name has replaced an older installed DLL name.
 inline TsfRegistrationResult UnregisterTsfInstallation(
-    const std::wstring& installDirectory) {
+    const std::wstring& installDirectory,
+    bool include_legacy_user_state = true) {
     TsfRegistrationResult result;
     const auto& platform = pinyin_platform::CurrentPlatform();
     const std::wstring ime = pinyin_registration_detail::ResolveExisting(
@@ -183,7 +190,7 @@ inline TsfRegistrationResult UnregisterTsfInstallation(
         result.wow32 = S_FALSE;
     }
 
-    result.legacy = pinyin_tsf::UnregisterLegacyIme32(ime);
+    result.legacy = pinyin_tsf::UnregisterLegacyIme32(ime, include_legacy_user_state);
     return result;
 }
 

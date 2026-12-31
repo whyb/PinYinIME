@@ -372,7 +372,7 @@ target_include_directories(PinyinIME PRIVATE
 
 target_link_libraries(PinyinIME PRIVATE
     user32 gdi32 kernel32 comctl32 shell32 comdlg32
-    ole32 oleaut32 gdiplus advapi32 imm32 taskschd d2d1 dwrite windowscodecs
+    ole32 oleaut32 gdiplus advapi32 imm32 taskschd wtsapi32 d2d1 dwrite windowscodecs
 )
 
 set_target_properties(PinyinIME PROPERTIES
@@ -517,7 +517,7 @@ target_include_directories(PinyinIMEInstaller PRIVATE
 )
 target_link_options(PinyinIMEInstaller PRIVATE /MANIFEST:NO)
 target_link_libraries(PinyinIMEInstaller PRIVATE
-    user32 gdi32 gdiplus kernel32 comctl32 shell32 comdlg32 ole32 oleaut32 advapi32 imm32 taskschd uuid rstrtmgr userenv
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 comdlg32 ole32 oleaut32 advapi32 imm32 taskschd wtsapi32 uuid userenv
 )
 set_target_properties(PinyinIMEInstaller PROPERTIES
     OUTPUT_NAME "installer_base"
@@ -543,7 +543,7 @@ target_include_directories(PinyinIMEUninstaller PRIVATE
 )
 target_link_options(PinyinIMEUninstaller PRIVATE /MANIFEST:NO)
 target_link_libraries(PinyinIMEUninstaller PRIVATE
-    user32 gdi32 gdiplus kernel32 comctl32 shell32 ole32 advapi32 imm32 rstrtmgr userenv
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 ole32 oleaut32 advapi32 imm32 taskschd wtsapi32 userenv
 )
 set_target_properties(PinyinIMEUninstaller PROPERTIES
     OUTPUT_NAME "uninstaller"
@@ -570,7 +570,7 @@ target_include_directories(PinyinIMEInstallerUiPreview PRIVATE
 )
 target_link_options(PinyinIMEInstallerUiPreview PRIVATE /MANIFEST:NO)
 target_link_libraries(PinyinIMEInstallerUiPreview PRIVATE
-    user32 gdi32 gdiplus kernel32 comctl32 shell32 comdlg32 ole32 oleaut32 advapi32 imm32 taskschd uuid rstrtmgr userenv
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 comdlg32 ole32 oleaut32 advapi32 imm32 taskschd wtsapi32 uuid userenv
 )
 set_target_properties(PinyinIMEInstallerUiPreview PROPERTIES
     OUTPUT_NAME "installer_ui_preview"
@@ -598,7 +598,7 @@ target_include_directories(PinyinIMEUninstallerUiPreview PRIVATE
 )
 target_link_options(PinyinIMEUninstallerUiPreview PRIVATE /MANIFEST:NO)
 target_link_libraries(PinyinIMEUninstallerUiPreview PRIVATE
-    user32 gdi32 gdiplus kernel32 comctl32 shell32 ole32 advapi32 imm32 rstrtmgr userenv
+    user32 gdi32 gdiplus kernel32 comctl32 shell32 ole32 oleaut32 advapi32 imm32 taskschd wtsapi32 userenv
 )
 set_target_properties(PinyinIMEUninstallerUiPreview PROPERTIES
     OUTPUT_NAME "uninstaller_ui_preview"
@@ -1739,6 +1739,26 @@ set_target_properties(test_runtime_paths PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
+# Dictionary-service outage must pass text keys to the host instead of eating
+# them or leaving a stranded composition.
+add_executable(test_ipc_fail_open
+    test/test_ipc_fail_open.cpp
+    shared/ipc_fail_open.h
+    shared/chinese_punctuation.h
+)
+
+target_include_directories(test_ipc_fail_open PRIVATE
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_ipc_fail_open PRIVATE kernel32)
+
+set_target_properties(test_ipc_fail_open PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
 # Pending installation state persistence and file fingerprint test
 add_executable(test_install_state
     test/test_install_state.cpp
@@ -1750,7 +1770,7 @@ target_include_directories(test_install_state PRIVATE
     ${CMAKE_SOURCE_DIR}
 )
 
-target_link_libraries(test_install_state PRIVATE kernel32 shell32)
+target_link_libraries(test_install_state PRIVATE kernel32 shell32 ole32)
 
 set_target_properties(test_install_state PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
@@ -1758,7 +1778,69 @@ set_target_properties(test_install_state PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 
-# Legacy IMM32 KLID migration must never reuse a KLID whose filename changed,
+# Versioned install transaction rollback and recovery with compile-time test
+# hooks. The hooks are not compiled into release installer binaries.
+add_executable(test_install_transaction
+    test/test_install_transaction.cpp
+    installer/install_transaction.h
+    installer/transaction_utils.h
+    installer/security_helpers.h
+    installer/shortcuts.h
+    installer/user_context.h
+    shared/file_operations.h
+    shared/install_state.h
+)
+
+target_compile_definitions(test_install_transaction PRIVATE
+    PINYINIME_INSTALLER_TESTING=1
+)
+
+target_include_directories(test_install_transaction PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/installer
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_install_transaction PRIVATE
+    kernel32 user32 advapi32 shell32 ole32 oleaut32 uuid taskschd
+    wtsapi32 userenv comctl32
+)
+
+set_target_properties(test_install_transaction PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)
+
+# Uninstall flow helpers that do not require a live machine-wide install.
+add_executable(test_uninstall_flow
+    test/test_uninstall_flow.cpp
+    installer/uninstall_flow.h
+    installer/install_transaction.h
+)
+
+target_compile_definitions(test_uninstall_flow PRIVATE
+    PINYINIME_INSTALLER_TESTING=1
+)
+
+target_include_directories(test_uninstall_flow PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/installer
+    ${CMAKE_SOURCE_DIR}/shared
+    ${CMAKE_SOURCE_DIR}
+)
+
+target_link_libraries(test_uninstall_flow PRIVATE
+    kernel32 user32 advapi32 shell32 ole32 oleaut32 uuid taskschd
+    wtsapi32 userenv comctl32
+)
+
+set_target_properties(test_uninstall_flow PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
+)# Legacy IMM32 KLID migration must never reuse a KLID whose filename changed,
 # even when the registry was previously rewritten in place.
 add_executable(test_legacy_ime_registration
     test/test_legacy_ime_registration.cpp
@@ -1776,31 +1858,6 @@ target_link_libraries(test_legacy_ime_registration PRIVATE
 )
 
 set_target_properties(test_legacy_ime_registration PROPERTIES
-    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
-)
-
-# The setup process itself may have the previous IME DLL loaded. It must be a
-# protected Restart Manager process and switch to the reboot path, never spin
-# trying to terminate its own PID.
-add_executable(test_installer_restart_policy
-    test/test_installer_restart_policy.cpp
-    installer/installer_common.h
-)
-
-target_include_directories(test_installer_restart_policy PRIVATE
-    ${CMAKE_BINARY_DIR}/generated
-    ${CMAKE_SOURCE_DIR}/installer
-    ${CMAKE_SOURCE_DIR}/shared
-    ${CMAKE_SOURCE_DIR}
-)
-
-target_link_libraries(test_installer_restart_policy PRIVATE
-    kernel32 user32 advapi32 shell32 ole32 rstrtmgr comctl32 userenv
-)
-
-set_target_properties(test_installer_restart_policy PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release/test"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
@@ -2030,33 +2087,50 @@ set_target_properties(test_prefix_tsv PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/test"
 )
 # ==================== 安装 ====================
-install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler PinyinIMEUninstaller
-    RUNTIME DESTINATION .
-    LIBRARY DESTINATION .
+# Developer convenience only: formal installs use the self-contained setup and
+# always allocate a unique <version>-<buildId> directory. cmake --install uses
+# a fixed -dev id so it never masquerades as a production build id.
+set(PINYINIME_DEV_VERSION_ID "${PINYINIME_DISPLAY_VERSION}-dev")
+set(PINYINIME_DEV_INSTALL_DIR "versions/${PINYINIME_DEV_VERSION_ID}")
+
+install(TARGETS PinyinIMEUninstaller RUNTIME DESTINATION .)
+install(TARGETS PinyinIMETSF PinyinIME PinyinIMEDictService dict_compiler
+    RUNTIME DESTINATION "${PINYINIME_DEV_INSTALL_DIR}"
+    LIBRARY DESTINATION "${PINYINIME_DEV_INSTALL_DIR}"
 )
 if(PINYINIME_TARGET_ARCH STREQUAL "x86")
-    install(TARGETS PinyinIMEIMM32 RUNTIME DESTINATION .)
+    install(TARGETS PinyinIMEIMM32 RUNTIME DESTINATION "${PINYINIME_DEV_INSTALL_DIR}")
 endif()
 
+install(DIRECTORY "${PINYINIME_OPENCC_RUNTIME}/"
+    DESTINATION "${PINYINIME_DEV_INSTALL_DIR}/opencc"
+)
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/rime-ice/cn_dicts/
-    DESTINATION cn_dicts
+    DESTINATION "${PINYINIME_DEV_INSTALL_DIR}/cn_dicts"
     FILES_MATCHING PATTERN "*.dict.yaml"
 )
-
-install(FILES ${PINYINIME_CN_DICT_RESOURCE_FILES} DESTINATION cn_dicts)
-install(FILES ${PINYINIME_PROFESSIONAL_DICT_RESOURCE_FILES} DESTINATION professional_dicts)
-
-install(FILES ${CMAKE_SOURCE_DIR}/assets/TWEMOJI_LICENSE.md DESTINATION .)
-
+install(FILES ${PINYINIME_CN_DICT_RESOURCE_FILES}
+    DESTINATION "${PINYINIME_DEV_INSTALL_DIR}/cn_dicts"
+)
+install(DIRECTORY "${PINYINIME_CN_DICT_RUNTIME}/"
+    DESTINATION "${PINYINIME_DEV_INSTALL_DIR}/cn_dicts"
+)
+install(FILES ${PINYINIME_PROFESSIONAL_DICT_RESOURCE_FILES}
+    DESTINATION "${PINYINIME_DEV_INSTALL_DIR}/professional_dicts"
+)
+install(FILES ${CMAKE_SOURCE_DIR}/assets/TWEMOJI_LICENSE.md
+          ${CMAKE_SOURCE_DIR}/LICENSE
+    DESTINATION "${PINYINIME_DEV_INSTALL_DIR}"
+)
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/rime-ice/en_dicts/
-    DESTINATION en_dicts
+    DESTINATION "${PINYINIME_DEV_INSTALL_DIR}/en_dicts"
     FILES_MATCHING PATTERN "*.dict.yaml" PATTERN "*.txt"
 )
-
 if(PINYINIME_BATCH_FILES)
-    install(FILES ${PINYINIME_BATCH_FILES} DESTINATION .)
+    install(FILES ${PINYINIME_BATCH_FILES}
+        DESTINATION "${PINYINIME_DEV_INSTALL_DIR}"
+    )
 endif()
-
 # ==================== 输出信息 ====================
 message(STATUS "PinyinIME — 三层分立架构 (DLL + Service + EXE)")
 message(STATUS "  ARCH: ${PINYINIME_TARGET_ARCH}")

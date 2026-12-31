@@ -1,393 +1,195 @@
-// Persistence, corruption handling, and FNV-1a verification tests.
-#include <windows.h>
-#include <shellapi.h>
-
-#include <cstdint>
-#include <cstdio>
-#include <string>
-#include <vector>
-
 #include "../shared/install_state.h"
+#include "../shared/file_operations.h"
+
+#include <windows.h>
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+
 #include "../shared/runtime_paths.h"
-#include "../service/service_startup.h"
 
 namespace {
 
 int g_failures = 0;
 
 void Check(bool condition, const char* message) {
-    if (condition) {
-        std::printf("PASS: %s\n", message);
-    } else {
+    if (!condition) {
         std::fprintf(stderr, "FAIL: %s\n", message);
         ++g_failures;
     }
 }
 
-std::string WideToUtf8(const std::wstring& value) {
-    if (value.empty()) return {};
-    const int length = WideCharToMultiByte(
-        CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    if (length <= 0) return {};
-    std::string result(static_cast<size_t>(length), '\0');
-    WideCharToMultiByte(
-        CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
-        static_cast<int>(value.size()), result.data(), length, nullptr, nullptr);
-    return result;
-}
-
-bool WriteBytes(const std::wstring& path, const std::string& bytes) {
-    HANDLE file = CreateFileW(
-        path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
+bool WriteText(const std::wstring& path, const char* text) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
-    size_t total = 0;
-    bool ok = true;
-    while (total < bytes.size()) {
-        const DWORD request = static_cast<DWORD>(
-            std::min<size_t>(bytes.size() - total, 64u * 1024u));
-        DWORD written = 0;
-        if (!WriteFile(file, bytes.data() + total, request, &written, nullptr) ||
-            written == 0) {
-            ok = false;
-            break;
-        }
-        total += written;
-    }
+    const DWORD size = static_cast<DWORD>(std::strlen(text));
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, text, size, &written, nullptr);
     CloseHandle(file);
-    return ok;
+    return ok && written == size;
 }
 
-bool ReadBytes(const std::wstring& path, std::string* bytes) {
-    if (!bytes) return false;
-    bytes->clear();
-    HANDLE file = CreateFileW(
-        path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size = {};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 ||
-        size.QuadPart > 1024 * 1024) {
-        CloseHandle(file);
-        return false;
-    }
-    bytes->resize(static_cast<size_t>(size.QuadPart));
-    size_t total = 0;
-    bool ok = true;
-    while (total < bytes->size()) {
-        const DWORD request = static_cast<DWORD>(
-            std::min<size_t>(bytes->size() - total, 64u * 1024u));
-        DWORD read = 0;
-        if (!ReadFile(file, bytes->data() + total, request, &read, nullptr) ||
-            read == 0) {
-            ok = false;
-            break;
-        }
-        total += read;
-    }
-    CloseHandle(file);
-    return ok;
+std::wstring Join(const std::wstring& left, const wchar_t* right) {
+    return pinyin_paths::JoinPath(left, right);
 }
 
-void RemoveTree(const std::wstring& path) {
-    const std::wstring pattern = path + L"\\*";
-    WIN32_FIND_DATAW data = {};
-    HANDLE find = FindFirstFileW(pattern.c_str(), &data);
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            if (wcscmp(data.cFileName, L".") == 0 ||
-                wcscmp(data.cFileName, L"..") == 0) {
-                continue;
-            }
-            const std::wstring child = path + L"\\" + data.cFileName;
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                RemoveTree(child);
-            } else {
-                SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
-                DeleteFileW(child.c_str());
-            }
-        } while (FindNextFileW(find, &data));
-        FindClose(find);
-    }
-    RemoveDirectoryW(path.c_str());
-}
+}  // namespace
 
-bool HasTempStateFile(const std::wstring& statePath) {
-    WIN32_FIND_DATAW data = {};
-    HANDLE find = FindFirstFileW((statePath + L".tmp-*").c_str(), &data);
-    if (find == INVALID_HANDLE_VALUE) return false;
-    FindClose(find);
-    return true;
-}
+int wmain() {
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    wchar_t name[160] = {};
+    swprintf_s(name, L"PinyinIME_InstallStateTest_%lu_%llu",
+               static_cast<unsigned long>(GetCurrentProcessId()),
+               static_cast<unsigned long long>(GetTickCount64()));
+    const std::wstring root = std::wstring(temp) + name;
+    const std::wstring installRoot = Join(root, L"InstallRoot");
+    const std::wstring versionId = L"0.1.7-20261231-test";
+    const std::wstring versionDir = Join(Join(installRoot, L"versions"), versionId.c_str());
+    const std::wstring dataDir = Join(root, L"ProgramData\\PinyinIME\\dict");
+    const std::wstring dictDir = Join(dataDir, versionId.c_str());
+    pinyin_paths::EnsureDirectoryW(versionDir);
+    pinyin_paths::EnsureDirectoryW(dictDir);
 
-bool SameRecord(const install_state::Record& left,
-                const install_state::Record& right) {
-    if (left.state != right.state || left.version != right.version ||
-        left.install_dir != right.install_dir ||
-        left.pending_root != right.pending_root ||
-        left.rename_registered != right.rename_registered ||
-        left.detail != right.detail ||
-        left.pending_files.size() != right.pending_files.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < left.pending_files.size(); ++i) {
-        if (left.pending_files[i].relative_path != right.pending_files[i].relative_path ||
-            left.pending_files[i].size != right.pending_files[i].size ||
-            left.pending_files[i].hash != right.pending_files[i].hash) {
-            return false;
-        }
-    }
-    return true;
-}
+    const std::wstring statePath = install_state::StatePathForRoot(installRoot);
+    Check(statePath == Join(installRoot, L"maintenance\\install-state"),
+          "state path is under InstallRoot maintenance");
+    Check(install_state::DefaultPath().find(L"\\maintenance\\install-state") !=
+              std::wstring::npos,
+          "default state path uses protected maintenance directory");
+    Check(install_state::LegacyProgramDataPath().find(
+              L"PinyinIME\\install-state.ini") != std::wstring::npos,
+          "legacy ProgramData path is identified separately");
 
-int RunTests() {
-    wchar_t tempBuffer[MAX_PATH] = {};
-    const DWORD tempLength = GetTempPathW(MAX_PATH, tempBuffer);
-    if (tempLength == 0 || tempLength >= MAX_PATH) {
-        std::fprintf(stderr, "FAIL: GetTempPathW\n");
-        return 1;
-    }
-
-    const std::wstring root = std::wstring(tempBuffer) +
-        L"pinyinime_install_state_" + std::to_wstring(GetCurrentProcessId()) +
-        L"_" + std::to_wstring(GetTickCount64());
-    if (!CreateDirectoryW(root.c_str(), nullptr) &&
-        GetLastError() != ERROR_ALREADY_EXISTS) {
-        std::fprintf(stderr, "FAIL: create temp root\n");
-        return 1;
-    }
-
-    const std::wstring appDir = root + L"\\app";
-    const std::wstring payloadPath = appDir + L"\\PinyinIMETSFx64.dll";
-    const std::wstring stateDir = root + L"\\PinyinIME";
-    const std::wstring statePath = stateDir + L"\\install-state.ini";
-
-    if (!CreateDirectoryW(appDir.c_str(), nullptr) &&
-        GetLastError() != ERROR_ALREADY_EXISTS) {
-        std::fprintf(stderr, "FAIL: create app dir\n");
-        RemoveTree(root);
-        return 1;
-    }
-    if (!WriteBytes(payloadPath, "hello")) {
-        std::fprintf(stderr, "FAIL: write payload\n");
-        RemoveTree(root);
-        return 1;
-    }
-
-    SetEnvironmentVariableW(L"ProgramData", root.c_str());
-    Check(install_state::DefaultPath() == statePath,
-          "default path uses ProgramData and install-state.ini");
-
-    install_state::Record absent;
+    const std::wstring expectedFile = Join(versionDir, L"PinyinIME.exe");
+    Check(WriteText(expectedFile, "binary"), "write expected file");
+    install_state::FileFingerprint expected;
     std::wstring error;
-    Check(!install_state::Load(&absent, statePath, &error),
-          "missing state file does not load");
-    Check(install_state::Remove(statePath, &error),
-          "removing a missing state file succeeds");
-    {
-        const auto decision = pinyin_service::EvaluateInstallState(statePath);
-        Check(decision.disposition == pinyin_service::InstallStateDisposition::Normal &&
-                  pinyin_service::ShouldStartService(decision),
-              "missing install state resolves to normal startup");
-    }
+    Check(install_state::ComputeFileFingerprint(expectedFile, &expected, &error),
+          "compute expected fingerprint");
+    expected.path = pinyin_paths::Utf8FromWide(expectedFile);
 
-    install_state::PendingFile fingerprint;
-    Check(install_state::ComputeFileFingerprint(payloadPath, &fingerprint, &error),
-          "file fingerprint computation succeeds");
-    Check(fingerprint.size == 5 && fingerprint.hash == "a430d84680aabd0b",
-          "FNV-1a 64 fingerprint matches known hello vector");
-    Check(install_state::Fnv1a64("hello", 5) == 0xa430d84680aabd0bULL,
-          "in-memory FNV-1a 64 matches file fingerprint");
+    const std::wstring stagedIme = Join(root, L"PinyinIMEIMMx86.ime.new-test");
+    const std::wstring targetIme = Join(root, L"System32\\PinyinIMEIMMx86.ime");
+    pinyin_paths::EnsureDirectoryW(Join(root, L"System32"));
+    Check(WriteText(targetIme, "new-ime"), "write pending rename target");
+    Check(WriteText(stagedIme, "staged"), "write staged rename source");
+    install_state::FileFingerprint imeFingerprint;
+    Check(install_state::ComputeFileFingerprint(targetIme, &imeFingerprint, &error),
+          "compute pending rename target fingerprint");
 
     install_state::Record record;
-    record.state = install_state::State::PendingReboot;
-    record.version = "1.2.3-test";
-    record.install_dir = WideToUtf8(appDir);
-    record.pending_root = ".pending\\1.2.3-test";
-    record.rename_registered = true;
-    record.detail = "等待重启后替换正在使用的组件";
-    fingerprint.relative_path = "PinyinIMETSFx64.dll";
-    record.pending_files.push_back(fingerprint);
+    record.state = install_state::State::BackedUp;
+    record.operation = install_state::Operation::Upgrade;
+    record.operation_id = "op-20261231-1";
+    record.version = "0.1.7";
+    record.version_id = pinyin_paths::Utf8FromWide(versionId);
+    record.install_root = pinyin_paths::Utf8FromWide(installRoot);
+    record.install_dir = pinyin_paths::Utf8FromWide(versionDir);
+    record.dict_dir = pinyin_paths::Utf8FromWide(dictDir);
+    record.user_sid = "S-1-5-21-1000";
+    record.detail = "transaction test";
+    record.previous_version = "0.1.6";
+    record.previous_install_root = record.install_root;
+    record.previous_version_dir = pinyin_paths::Utf8FromWide(Join(installRoot, L"versions\\0.1.6-old"));
+    record.previous_dict_dir = pinyin_paths::Utf8FromWide(Join(dataDir, L"0.1.6-old"));
+    record.previous_flat_layout = false;
+    record.settings_backup_path = pinyin_paths::Utf8FromWide(Join(root, L"backup-settings.json"));
+    record.user_dict_backup_path = pinyin_paths::Utf8FromWide(Join(root, L"backup-user.dict"));
+    record.expected_files.push_back(expected);
+    record.replacements.push_back({
+        pinyin_paths::Utf8FromWide(targetIme),
+        pinyin_paths::Utf8FromWide(targetIme + L".old-test"),
+    });
+    record.pending_renames.push_back({
+        pinyin_paths::Utf8FromWide(stagedIme),
+        pinyin_paths::Utf8FromWide(targetIme),
+        imeFingerprint.size,
+        imeFingerprint.hash,
+    });
 
-    Check(install_state::Save(record, statePath, &error),
-          "pending state save succeeds");
-    Check(!HasTempStateFile(statePath),
-          "atomic save leaves no temporary state file");
-
-    std::string stateBytes;
-    Check(ReadBytes(statePath, &stateBytes), "state file can be read");
-    Check(stateBytes.find(record.detail) != std::string::npos,
-          "state file stores detail as UTF-8");
-    {
-        const auto decision = pinyin_service::EvaluateInstallState(statePath);
-        Check(decision.disposition ==
-                  pinyin_service::InstallStateDisposition::PendingRebootApplied &&
-                  pinyin_service::ShouldStartService(decision) &&
-                  pinyin_service::ShouldFinalizePendingReboot(decision),
-              "PendingReboot with verified files permits startup and finalization");
-    }
-
+    Check(install_state::Save(record, statePath, &error), "save v2 record");
     install_state::Record loaded;
-    Check(install_state::Load(&loaded, statePath, &error),
-          "pending state load succeeds");
-    Check(SameRecord(record, loaded), "state round-trip preserves all fields");
-    std::string legacyBytes = stateBytes;
-    const size_t rootLine = legacyBytes.find("pending_root=");
-    if (rootLine != std::string::npos) {
-        const size_t rootEnd = legacyBytes.find('\n', rootLine);
-        legacyBytes.erase(rootLine, rootEnd == std::string::npos
-            ? std::string::npos : rootEnd - rootLine + 1);
-    }
-    Check(WriteBytes(statePath, legacyBytes), "legacy state without pending_root written");
-    install_state::Record legacyLoaded;
-    Check(install_state::Load(&legacyLoaded, statePath, &error) &&
-          legacyLoaded.pending_root.empty() &&
-          legacyLoaded.pending_files.size() == record.pending_files.size(),
-          "state without pending_root remains backward compatible");
-    Check(WriteBytes(statePath, stateBytes), "modern state restored");
-    Check(install_state::VerifyFiles(loaded, &error),
-          "verified pending file size and hash match");
+    Check(install_state::Load(&loaded, statePath, &error), "load v2 record");
+    Check(loaded.state == install_state::State::BackedUp &&
+              loaded.operation == install_state::Operation::Upgrade &&
+              loaded.operation_id == record.operation_id &&
+              loaded.version_id == record.version_id &&
+              loaded.install_root == record.install_root &&
+              loaded.install_dir == record.install_dir &&
+              loaded.dict_dir == record.dict_dir &&
+              loaded.preserve_user_data == record.preserve_user_data,
+          "round trip scalar fields");
+    Check(loaded.expected_files.size() == 1 &&
+              loaded.expected_files[0].path == expected.path &&
+              loaded.expected_files[0].size == expected.size &&
+              loaded.expected_files[0].hash == expected.hash,
+          "round trip expected file list");
+    Check(loaded.replacements.size() == 1 &&
+              loaded.replacements[0].backup_path == record.replacements[0].backup_path,
+          "round trip replacement list");
+    Check(loaded.pending_renames.size() == 1 &&
+              loaded.pending_renames[0].target_hash == imeFingerprint.hash &&
+              loaded.pending_renames[0].target_size == imeFingerprint.size,
+          "round trip pending rename list");
 
-    Check(WriteBytes(payloadPath, "HELLO"), "tampered file rewritten with same size");
-    Check(!install_state::VerifyFiles(loaded, &error),
-          "same-size tampering is detected by hash");
-    {
-        const auto decision = pinyin_service::EvaluateInstallState(statePath);
-        Check(decision.disposition ==
-                  pinyin_service::InstallStateDisposition::PendingRebootNotApplied &&
-                  !pinyin_service::ShouldStartService(decision),
-              "PendingReboot with unapplied files blocks startup");
-    }
-    Check(WriteBytes(payloadPath, "hello"), "original pending file restored");
-    Check(install_state::VerifyFiles(loaded, &error),
-          "restored pending file verifies again");
-    {
-        const auto decision = pinyin_service::EvaluateInstallState(statePath);
-        Check(decision.disposition ==
-                  pinyin_service::InstallStateDisposition::PendingRebootApplied,
-              "restored PendingReboot file set becomes startable again");
-    }
+    Check(install_state::VerifyFiles(loaded, &error), "verify expected file succeeds");
+    Check(WriteText(expectedFile, "corrupt"), "corrupt expected file");
+    Check(!install_state::VerifyFiles(loaded, &error), "verify expected file detects corruption");
+    Check(WriteText(expectedFile, "binary"), "restore expected file");
 
-    Check(DeleteFileW(payloadPath.c_str()) != FALSE, "pending file removed");
-    Check(!install_state::VerifyFiles(loaded, &error),
-          "missing pending file fails verification");
+    bool pendingApplied = false;
+    Check(install_state::VerifyPendingRenamesApplied(loaded, &pendingApplied, &error) &&
+              !pendingApplied,
+          "pending rename is not applied before reboot");
+    DeleteFileW(stagedIme.c_str());
+    Check(install_state::VerifyPendingRenamesApplied(loaded, &pendingApplied, &error) &&
+              pendingApplied,
+          "pending rename is applied after staged source disappears");
+    Check(WriteText(targetIme, "wrong"), "corrupt post-reboot target");
+    Check(!install_state::VerifyPendingRenamesApplied(loaded, &pendingApplied, &error),
+          "post-reboot target fingerprint mismatch is detected");
+    Check(WriteText(targetIme, "new-ime"), "restore post-reboot target");
 
-    {
-        install_state::Record repair = record;
-        repair.state = install_state::State::RepairRequired;
-        repair.detail = "interrupted core replacement";
-        Check(install_state::Save(repair, statePath, &error),
-              "RepairRequired state saved");
-        const auto decision = pinyin_service::EvaluateInstallState(statePath);
-        Check(decision.state == install_state::State::RepairRequired &&
-                  decision.disposition ==
-                      pinyin_service::InstallStateDisposition::RepairRequired &&
-                  !pinyin_service::ShouldStartService(decision) &&
-                  !pinyin_service::ShouldFinalizePendingReboot(decision),
-              "RepairRequired is distinct from PendingReboot and blocks startup");
-    }
-    {
-        install_state::Record normal = record;
-        normal.state = install_state::State::Normal;
-        Check(install_state::Save(normal, statePath, &error),
-              "Normal state saved");
-        const auto decision = pinyin_service::EvaluateInstallState(statePath);
-        Check(decision.disposition ==
-                  pinyin_service::InstallStateDisposition::Normal &&
-                  pinyin_service::ShouldStartService(decision),
-              "Normal state allows startup");
-    }
-    Check(WriteBytes(statePath,
-                     "[install]\n"
-                     "signature=PinyinIME-install-state\n"
-                     "format=1\n"
-                     "state=PendingReboot\n"),
-          "corrupt state file written");
-    install_state::Record corrupt;
-    Check(!install_state::Load(&corrupt, statePath, &error),
-          "truncated state file is rejected");
-    {
-        const auto decision = pinyin_service::EvaluateInstallState(statePath);
-        Check(decision.disposition ==
-                  pinyin_service::InstallStateDisposition::Invalid &&
-                  !pinyin_service::ShouldStartService(decision),
-              "corrupt install state blocks startup");
-    }
+    install_state::Record invalid = record;
+    invalid.install_root = "C:\\";
+    Check(!install_state::Save(invalid, statePath, &error), "drive root install root rejected");
+    invalid = record;
+    invalid.install_root = "\\\\server\\share\\PinyinIME";
+    Check(!install_state::Save(invalid, statePath, &error), "UNC install root rejected");
+    invalid = record;
+    invalid.install_dir = pinyin_paths::Utf8FromWide(Join(root, L"outside"));
+    Check(!install_state::Save(invalid, statePath, &error),
+          "version directory outside install root rejected");
+    invalid = record;
+    invalid.install_dir = pinyin_paths::Utf8FromWide(Join(installRoot, L"versions\\..\\outside"));
+    Check(!install_state::Save(invalid, statePath, &error),
+          "parent traversal in state path rejected");
 
-    Check(WriteBytes(statePath,
-                     "[install]\n"
-                     "signature=PinyinIME-install-state\n"
-                     "format=1\n"
-                     "state=InvalidState\n"
-                     "version=1\n"
-                     "install_dir=C%3A%5Ctemp%5Capp\n"
-                     "rename_registered=0\n"
-                     "detail=bad\n"
-                     "pending_count=0\n"),
-          "invalid-state file written");
-    Check(!install_state::Load(&corrupt, statePath, &error),
-          "invalid state enum is rejected");
+    // Legacy ProgramData format 1 files are recognized as untrusted old state
+    // and are never interpreted as executable transaction instructions.
+    const std::wstring legacyPath = Join(root, L"legacy-install-state.ini");
+    Check(WriteText(legacyPath,
+                    "[install]\nsignature=PinyinIME-install-state\nformat=1\n"),
+          "write legacy format file");
+    install_state::Record legacy;
+    Check(!install_state::Load(&legacy, legacyPath, &error) &&
+              error.find(L"格式") != std::wstring::npos,
+          "legacy format 1 state is rejected as unsupported");
 
-    Check(install_state::Remove(statePath, &error),
-          "existing state file removal succeeds");
-    Check(!install_state::Load(&corrupt, statePath, &error),
-          "removed state file no longer loads");
-    Check(install_state::Remove(statePath, &error),
-          "second removal remains idempotent");
+    Check(install_state::Save(record, statePath, &error), "overwrite state atomically");
+    Check(install_state::Remove(statePath, &error), "remove state");
+    Check(!install_state::Load(&loaded, statePath, &error), "removed state is absent");
 
-    {
-        const std::wstring rawDir = L"C:\\Program Files\\PinyinIME\\";
-        const std::wstring trimmed =
-            pinyin_paths::TrimTrailingDirectorySeparators(rawDir);
-        Check(trimmed == L"C:\\Program Files\\PinyinIME",
-              "directory trimming removes the trailing separator");
-        Check(pinyin_paths::TrimTrailingDirectorySeparators(L"C:\\") == L"C:\\",
-              "directory trimming preserves a drive root");
+    size_t ignored = 0;
+    pinyin_file_ops::DeleteTreeImmediate(root, &ignored);
 
-        const std::wstring quotedRaw =
-            pinyin_paths::QuoteCommandLineArgument(rawDir);
-        Check(quotedRaw == L"\"C:\\Program Files\\PinyinIME\\\\\"",
-              "argument quoting doubles a trailing separator before the quote");
-
-        const std::wstring command =
-            L"PinyinIME.exe --maintenance-register-files --install-dir " +
-            quotedRaw;
-        int argc = 0;
-        LPWSTR* argv = CommandLineToArgvW(command.c_str(), &argc);
-        Check(argv != nullptr && argc == 4 &&
-                  std::wstring(argv[3]) == rawDir,
-              "quoted trailing-slash directory round-trips through CommandLineToArgvW");
-        if (argv) LocalFree(argv);
-
-        const std::wstring normalizedCommand =
-            L"PinyinIME.exe --maintenance-register-files --install-dir " +
-            pinyin_paths::QuoteCommandLineArgument(trimmed);
-        argc = 0;
-        argv = CommandLineToArgvW(normalizedCommand.c_str(), &argc);
-        Check(argv != nullptr && argc == 4 &&
-                  std::wstring(argv[3]) == trimmed,
-              "normalized maintenance directory reaches the child unchanged");
-        if (argv) LocalFree(argv);
-    }
-
-    RemoveTree(root);
     if (g_failures != 0) {
-        std::fprintf(stderr, "%d install state test(s) failed\n", g_failures);
+        std::fprintf(stderr, "%d install state test(s) failed.\n", g_failures);
         return 1;
     }
-    std::printf("All install state tests passed\n");
+    std::puts("PASS: install state");
     return 0;
-}
-
-} // namespace
-
-int main() {
-    try {
-        return RunTests();
-    } catch (...) {
-        std::fprintf(stderr, "FAIL: unhandled test exception\n");
-        return 1;
-    }
 }
