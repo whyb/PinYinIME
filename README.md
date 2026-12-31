@@ -112,7 +112,7 @@ V 模式是一个查表式符号输入模式，用来打特殊符号，不是普
 
 ### 词库、专业词库和用户学习
 
-- **基础词库**：中文、英文和中英混输词库来自 `rime-ice` 子模块。安装时由 `dict_compiler.exe` 编译成不可变的词库 generation，放到 `%ProgramData%\PinyinIME\dicts\<generation>\`，同时把高频多字词编译成 `dict_hotwords.bin`，用于前缀查询；以后升级如果编译策略变化，服务会自动重建旧词库。
+- **基础词库**：中文、英文和中英混输词库来自 `rime-ice` 子模块。安装时由 `dict_compiler.exe` 编译到版本专属的 `%ProgramData%\PinyinIME\dict\<version>-<buildId>\`，同时把高频多字词编译成 `dict_hotwords.bin`，用于前缀查询；新旧版本各用自己的词库目录，后台服务只加载自身版本对应的词库。
 - **49 个专业词库**：来自 `WhybPinyinDict` 子模块，在安装时一起编译。设置 → 词库 → 专业词库里可以勾选 49 个领域的词库，默认开启“游戏”和“计算机科学”；每个复选框修改后立即生效，不需要重新启动服务或重新编译。
 - **用户学习**：选择普通候选时按“拼音 + 词语”更新内存权重，当前词加权重，同一拼音下的其它候选衰减；新词初始权重 1000，重复选择每次加 1000，最高 100000，同拼音其它候选每次按 `/4` 衰减。输入过程中不写磁盘，离开输入状态或切换输入法时再合并保存到 `%ProgramData%\PinyinIME\user.dict`。
 - **多进程合并**：每个宿主进程各自维护内存中的学习结果，保存时用 `user.dict.lock` 串行化，先读取磁盘上的最新 `user.dict`，合并本进程的净变化和衰减，再用临时文件原子替换，避免多个应用互相覆盖学习结果。V 模式候选、智能替换候选和明确标记为不学习的候选不会写入用户词典。
@@ -143,10 +143,24 @@ V 模式是一个查表式符号输入模式，用来打特殊符号，不是普
 | Windows 10 ARM64 | ARM64、x86（WOW64） | `arm64`、`x86` | 原生 ARM64 控制面程序、`PinyinIMETSFarm64.dll`、`PinyinIMETSFx86.dll`、`PinyinIMEIMMx86.ime` | 64 位视图注册 ARM64 TSF；WOW64 视图注册 x86 TSF；不依赖 ARM64X | x86 |
 | Windows 11 ARM64 | ARM64、x64（模拟）、x86（WOW64） | `arm64`、`x64`、`x86`、`arm64x` | 原生 ARM64 控制面程序、`PinyinIMETSFarm64x.dll`、`PinyinIMETSFarm64.dll`、`PinyinIMETSFx64.dll`、`PinyinIMETSFx86.dll`、`PinyinIMEIMMx86.ime` | 64 位共享 TSF 视图注册 ARM64X 混合 PE，同时覆盖 ARM64 与 x64 模拟宿主；WOW64 视图注册 x86 TSF；独立 ARM64/x64 DLL 随包保留 | x86 |
 | ARM32 Windows | 历史遗留 | 不纳入 | 不打包 | 不支持；Windows 11 24H2 起已移除 ARM32 支持 | 不适用 |
-3. 同时创建 `PinyinIME Dict Service` 的 SYSTEM 计划任务、快捷方式，并启动后台词库服务。
-4. 安装器会把程序复制到安装目录，把用户设置和运行数据放到 `%ProgramData%\PinyinIME`，并调用 `dict_compiler.exe` 编译基础词库、中英混输词库和 49 个专业词库。
-5. 覆盖升级时，安装器会先校验完整的新安装包，再自动执行一次显式卸载（停止后台服务、注销 COM / TSF / IMM32、清理旧文件与快捷方式），随后立即在干净目录重新安装，并自动保留 `%ProgramData%\PinyinIME` 中的 `settings.json` 和 `user.dict`。若旧文件被其他程序占用，安装器只询问一次：可以选择“关闭占用程序并卸载后安装(无需重启)”强制关闭占用程序并继续，也可以取消并保持旧版本不变；若占用来自安装器自身（旧输入法 DLL 被加载进安装程序），则不再询问，直接暂存新版并走重启替换。若检测到 Windows 仍保留了指向安装目录的延迟删除/替换操作，会要求先重启再安装。
-6. 安装器只注册输入法条目，不会自动切换或修改用户当前选择的输入法；需要时用 `Win+Space` 选择“极简拼音输入法（IMM32 32位）”或 TSF 条目。覆盖升级会保留 `settings.json` 和 `user.dict`。
+3. 安装器把程序复制到新的版本目录 `<安装根目录>\versions\<version>-<buildId>`，每次安装（包括同版本修复/重装）都会生成新目录；用户设置和运行数据仍放在 `%ProgramData%\PinyinIME`，编译词库放在 `%ProgramData%\PinyinIME\dict\<version>-<buildId>`。
+4. 部署和词库编译完成后先更新 COM / TSF / IMM32 注册与服务计划任务，再启动新版本词库服务并自检，最后才写入卸载项、快捷方式、固定路径 `uninstaller.exe` 和 `install-state` 提交点。新版本不需要先卸载旧版本；旧版本连同其版本词库在确认无进程使用后立即清理，仍被旧进程使用时整体安排到下次重启清理。
+5. 正常的安装、覆盖升级、修复、重装和降级都不会结束第三方进程、重启 Explorer 或要求重启。只有稳定路径文件（如系统目录中的 `.ime`、安装根目录下的 `uninstaller.exe`）连改名都无法完成时，才自动进入重启兜底：安装尚未提交，重启前保持旧版本可用，登录/开机时由 SYSTEM 一次性任务完成收尾并删除自身。
+6. 升级只更新注册指向的路径，不注销 CLSID、TSF profile 或键盘布局；首次安装会在实际交互用户上下文中注册并启用输入法条目。若无法确定实际交互用户，安装器会跳过用户级操作并提示，不会把 HKCU 写到管理员账户。
+
+安装目录结构：
+
+```text
+<InstallRoot>\
+  uninstaller.exe
+  maintenance\install-state
+  versions\<version>-<buildId>\...
+%ProgramData%\PinyinIME\
+  settings.json, user.dict, logs\...
+  dict\<version>-<buildId>\...
+```
+
+`settings.json` 和 `user.dict` 的格式在本次重构中不变，因此新旧 DLL 在共存期间都按原有格式读取这些共享数据；旧版本仍可能覆盖它不认识的新设置项，这一点属于跨版本兼容的已知限制。完整设计、状态机与回滚表见 [docs/installer-design.md](docs/installer-design.md)。
 
 `PinyinIME.exe` 只负责设置和维护，不是安装或卸载程序；正式安装、覆盖升级和卸载请运行安装包或卸载程序。
 
@@ -182,7 +196,18 @@ V 模式是一个查表式符号输入模式，用来打特殊符号，不是普
 
 可以从 Windows 设置里的“应用和功能 / 安装的应用”中卸载，也可以使用开始菜单里的“卸载极简拼音输入法”快捷方式（安装目录里也有 `uninstaller.exe`）。
 
-卸载程序会停止后台服务、注销 COM / TSF、删除计划任务和快捷方式，然后删除程序文件。“保留用户设置和词库”默认不勾选：不勾选会同时删除 `%ProgramData%\PinyinIME`，勾选则只删除程序文件并保留 `settings.json`、`user.dict` 和词典数据。如果文件正被占用，卸载器会提供“延后生效(需要重启)”和“关闭应用并强行卸载(无需重启)”两个选项，选择强行卸载前请先保存所有未保存的工作；如果占用列表里包含 `explorer.exe`，程序会先记录它的路径和原用户令牌，完成删除后再按原用户重新启动资源管理器。`uninstaller.exe /S` 支持静默卸载，会按不保留用户数据执行。
+卸载程序先注销 COM / TSF / IMM32（阻止新进程继续加载旧组件），再停止本产品的词库服务、删除计划任务，随后移除快捷方式、各版本目录、`.ime` 和安装根目录。安装被破坏、缺少 `PinyinIME.exe` 时仍可卸载；卸载中断后再次运行会从 `maintenance\install-state` 继续，并且不会再次询问是否保留用户数据。
+
+界面中的“保留用户设置和词库”默认勾选：勾选时只删除程序文件和版本词库目录，保留 `settings.json`、`user.dict` 与日志；取消勾选才会删除 `%ProgramData%\PinyinIME` 下的用户数据。卸载器不会强制结束第三方程序：仍被占用的文件会先改名到唯一名称，再延迟到下次重启删除；卸载完成页会提示“已卸载，残留文件将在下次重启时清除”，不强制也不催促重启。卸载后即使尚未重启，也可以直接重新安装。
+
+静默模式：
+
+```cmd
+uninstaller.exe /S          :: 默认保留 settings.json 和 user.dict
+uninstaller.exe /S /PURGE   :: 同时删除用户设置和词库
+```
+
+返回码：`0` 表示完全成功，`3010` 表示逻辑上卸载成功但仍有文件待下次重启清理，`1` 表示失败。
 
 
 ## 实现概览
@@ -206,14 +231,14 @@ SYSTEM：计划任务 "PinyinIME Dict Service"
 └─ PinyinIMEDictService.exe
    ├─ 单实例互斥 + IPC 查询循环
    ├─ BinaryDictReader / HotWordCache / 混合词典
-   └─ %ProgramData%\PinyinIME\dicts\<generation>\ 下的只读词典
+   └─ %ProgramData%\PinyinIME\dict\<version>-<buildId>\ 下的只读词典
 ```
 
 - `PinyinIMETSF*.dll` 跑在宿主应用进程里，负责 TSF 交互、候选生成、候选窗、学习、简繁转换和 V 模式；Windows 按宿主进程架构从对应注册表视图加载正确 DLL，Win11 ARM64 的 64 位共享视图由 `PinyinIMETSFarm64x.dll` 同时覆盖原生 ARM64 和 x64 模拟宿主。热路径上不访问网络，也不在每次按键时写磁盘；共享内存 IPC 最多等 50 ms，服务没响应时回退为空候选，不把宿主应用卡死。
 - `PinyinIMEDictService.exe` 由 SYSTEM 计划任务在开机时启动，建立全局共享内存查询服务，加载当前 generation 的词库；服务启动时会校验词典清单、清理旧 generation，并在延迟安装待确认时先验证文件指纹和词典版本，验证不过不会带着半套文件启动。
 - `PinyinIME.exe` 是设置与维护助手，设置窗口、恢复默认、关于页面和反馈入口都在这里；正式安装器、卸载器和后台服务由安装流程分别部署。
 - `dict_compiler.exe` 把 `rime-ice` 和 `WhybPinyinDict` 的源数据离线编译成 v3 词典、热词缓存、英文/中英混输词典和专业词库。服务通过 `.dict-manifest` 原子指向新 generation，不会原地覆盖已经被映射的 `dict.bin`。
-- 安装器、卸载器和设置窗口都是原生 Win32 程序；安装器自己携带压缩 payload，不依赖 Inno Setup、NSIS、Electron 或 Qt 运行时。覆盖安装会复用卸载逻辑，先显式移除旧版本再在干净目录安装新版本，并在整个过程中保留用户设置和词库；遇到占用时要么完整关闭后继续，要么保持旧版本不变，不再留下新旧文件混合的半安装状态。服务端仍兼容处理旧版本遗留的 `PendingReboot` 状态，并会正确转义带尾斜杠的安装目录后再调用重启后注册。
+- 安装器、卸载器和设置窗口都是原生 Win32 程序；安装器自己携带压缩 payload，不依赖 Inno Setup、NSIS、Electron 或 Qt 运行时。安装/升级采用“部署新版本目录 → 切换注册 → 清理旧版本”的事务流程，不结束第三方进程，也不在覆盖安装中调用卸载流程；只有稳定路径文件无法改名时才进入 SYSTEM 重启收尾兜底。安装事务、文件原语、卸载和恢复状态都记录在受保护的 `maintenance\install-state` 中，旧 `%ProgramData%\PinyinIME\install-state.ini` 只作为不可信遗留物清理。
 
 ## 从源码构建
 
@@ -277,7 +302,7 @@ cmake --build build\arch\x64 --config Release --target stage_package
 build\arch\x64\Release\dict_compiler.exe build\arch\x64\Release\cn_dicts build\arch\x64\Release\dict.bin --max-chars 16 --phrase-min-freq 500 --hotwords 150000
 ```
 
-正式安装时不需要手工跑这条命令，安装器会让服务把词典编译到 `%ProgramData%\PinyinIME\dicts\<generation>\`，并写入 `.dict-manifest`。
+正式安装时不需要手工跑这条命令。安装器会在部署新版本目录之后、切换注册之前调用目标版本自己的 `PinyinIME.exe --maintenance-compile-dict`，把词库编译到 `%ProgramData%\PinyinIME\dict\<version>-<buildId>\`，并校验 `.dict-manifest`；后台服务只加载本版本目录对应的词库，不会在启动时修改共享目录。
 
 ### 测试
 
@@ -287,7 +312,7 @@ build\arch\x64\Release\dict_compiler.exe build\arch\x64\Release\cn_dicts build\a
 test\run_test.bat
 ```
 
-脚本会构建并启动隔离的测试服务和测试客户端，跑 IPC、双拼、候选策略、设置、主题、词库编译、混合输入等回归测试。独立的 Win32 IMM32 测试宿主位于 `test\test_imm32_ime.cpp`，会加载 `PinyinIMEIMMx86.ime`，使用真实 HIMC 和真实 EDIT 文本框验证组合串、光标、候选列表、翻页、数字选择、提交、取消、焦点切换、多上下文隔离及 IPC 断开恢复。GitHub Actions 使用 `x86` / `x64` / `arm64`（含 ARM64X 链接）矩阵，检查 OpenCC / rime-ice / WhybPinyinDict 资源、运行架构分发测试与对应架构回归测试，并校验统一 payload 中每个 PE 的机器类型。涉及真实 TSF 注册、ARM64/ARM64X 实机加载、Windows 重启后的延迟安装和候选窗实际显示的部分，仍需要在对应 Windows 硬件/桌面环境中手动确认。
+脚本会构建并启动隔离的测试服务和测试客户端，跑 IPC、双拼、候选策略、设置、主题、词库编译、混合输入、文件替换原语（`test_file_operations`）、版本路径、`install-state` 格式 2、安装事务失败注入回滚/恢复（`test_install_transaction`）、卸载流程和 IPC 断连按键放行等回归测试。独立的 Win32 IMM32 测试宿主位于 `test\test_imm32_ime.cpp`，会加载 `PinyinIMEIMMx86.ime`，使用真实 HIMC 和真实 EDIT 文本框验证组合串、光标、候选列表、翻页、数字选择、提交、取消、焦点切换、多上下文隔离及 IPC 断开恢复。GitHub Actions 使用 `x86` / `x64` / `arm64`（含 ARM64X 链接）矩阵，检查 OpenCC / rime-ice / WhybPinyinDict 资源、运行架构分发测试与对应架构回归测试，并校验统一 payload 中每个 PE 的机器类型。涉及真实 TSF 注册、ARM64/ARM64X 实机加载、真实进程占用下改名失败的回调重启兜底、Windows 重启后的自动收尾、标准用户提权和候选窗实际显示的部分，仍需要在对应 Windows 硬件/桌面虚拟机中手动确认。
 
 ## 目前不包含
 
