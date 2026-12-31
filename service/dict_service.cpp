@@ -440,6 +440,7 @@ public:
                 shutdown();
                 return false;
             }
+            ResetEvent(m_hServiceReady.get());
             if (!SetEvent(m_hServiceReady.get())) {
                 const DWORD error = GetLastError();
                 LOG_CRITICAL("FAIL: Could not signal ServiceReady (%ls, err=%lu)",

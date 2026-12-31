@@ -803,14 +803,15 @@ inline bool RuntimeRestoreCommonShortcuts(const install_state::Record& record,
 #endif
     return RestoreCommonShortcuts(record, error);
 }
-inline bool RuntimeStartService(const std::wstring& versionDirectory) {
+inline bool RuntimeStartService(const std::wstring& versionDirectory,
+                                std::wstring* detail = nullptr) {
 #ifdef PINYINIME_INSTALLER_TESTING
     if (g_transaction_test_hooks != nullptr &&
         g_transaction_test_hooks->start_service) {
         return g_transaction_test_hooks->start_service(versionDirectory);
     }
 #endif
-    return ServiceManager::ensureServiceRunning(versionDirectory);
+    return ServiceManager::ensureServiceRunning(versionDirectory, detail);
 }
 
 inline bool RuntimeWriteUninstallEntry(const std::wstring& root,
@@ -1648,9 +1649,12 @@ inline InstallSwitchResult ExecutePreparedInstall(
         return InstallSwitchResult::Failed;
     }
     if (!TestTransactionStage("before_service_start") ||
-        !RuntimeStartService(versionDir)) {
+        !RuntimeStartService(versionDir, &stepError)) {
         RollbackFailedInstall(record, statePath, true, nullptr);
-        if (error != nullptr) *error = L"新版本词库服务启动或就绪失败";
+        if (error != nullptr) {
+            *error = L"新版本词库服务启动或就绪失败";
+            if (!stepError.empty()) *error += L": " + stepError;
+        }
         return InstallSwitchResult::Failed;
     }
     std::wstring verifyError;

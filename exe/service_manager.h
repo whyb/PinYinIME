@@ -82,7 +82,12 @@ public:
                 const DWORD result = WaitForMultipleObjects(
                     count, handles, FALSE, 50);
                 if (result == WAIT_OBJECT_0) {
-                    return !processExited() && isServiceRunning();
+                    if (processExited()) return false;
+                    if (isServiceRunning()) return true;
+                    // A stale event from an older service can still be
+                    // signaled. Clear it and keep waiting for the new process
+                    // to create the service mutex and publish Ready.
+                    ResetEvent(hReady.get());
                 }
                 if (processHandle && result == WAIT_OBJECT_0 + 1) return false;
                 if (result == WAIT_FAILED) return false;
@@ -93,18 +98,36 @@ public:
         return false;
     }
 
-    static void resetServiceReadyEventBestEffort() {
-        auto reset = [](const wchar_t* name) {
+    static bool resetServiceReadyEventBestEffort(std::wstring* error = nullptr) {
+        auto reset = [&](const wchar_t* name) -> bool {
             HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
-            if (h) {
-                ResetEvent(h);
-                CloseHandle(h);
+            if (!h) {
+                const DWORD openError = GetLastError();
+                if (openError == ERROR_FILE_NOT_FOUND) return true;
+                if (error != nullptr) {
+                    wchar_t buffer[64] = {};
+                    swprintf_s(buffer, L" (%lu)", openError);
+                    *error = std::wstring(L"无法打开服务就绪事件") + buffer;
+                }
+                return false;
             }
+            const BOOL resetOk = ResetEvent(h);
+            const DWORD resetError = resetOk ? ERROR_SUCCESS : GetLastError();
+            CloseHandle(h);
+            if (!resetOk) {
+                if (error != nullptr) {
+                    wchar_t buffer[64] = {};
+                    swprintf_s(buffer, L" (%lu)", resetError);
+                    *error = std::wstring(L"无法清除旧的服务就绪事件") + buffer;
+                }
+                return false;
+            }
+            return true;
         };
-        reset(PinyinIME_SERVICE_READY_EVENT);
-        reset(L"Local\\PinyinIME_ServiceReady");
+        bool ok = reset(PinyinIME_SERVICE_READY_EVENT);
+        ok = reset(L"Local\\PinyinIME_ServiceReady") && ok;
+        return ok;
     }
-
     // ── 启动服务进程 ────────────────────────────────────────────────────
     //
     // 启动 PinyinIMEDictService.exe。
@@ -113,88 +136,82 @@ public:
     // 返回服务进程的 HANDLE (调用方负责 CloseHandle)
     // 或 nullptr 表示启动失败
 
-    static HANDLE startService(const std::wstring& exeDir) {
-        // 规范化路径: 去掉末尾多余的反斜杠
+    static HANDLE startService(const std::wstring& exeDir,
+                               std::wstring* error = nullptr) {
         std::wstring dir = exeDir;
         while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
             dir.pop_back();
         }
-        std::wstring servicePath = dir + L"\\" + PinyinIME_DICT_SERVICE_EXE;
-
-        // 检查服务 exe 是否存在
+        const std::wstring servicePath = dir + L"\\" + PinyinIME_DICT_SERVICE_EXE;
         if (GetFileAttributesW(servicePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            if (error != nullptr) *error = L"词库服务程序不存在: " + servicePath;
             OutputDebugStringW(L"[PinyinIME] Dict service exe not found\n");
             return nullptr;
         }
-
-        // Clear a stale manual-reset ready event before the new process starts.
-        resetServiceReadyEventBestEffort();
+        if (!resetServiceReadyEventBestEffort(error)) return nullptr;
 
         STARTUPINFOW si = {};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;  // 后台运行, 无窗口
-
+        si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi = {};
-
-        // 以低优先级启动 — 词库查询对延迟敏感, 但服务本身不需要高优先级
-        BOOL ok = CreateProcessW(
-            servicePath.c_str(),
-            nullptr,                  // 命令行 (使用默认)
-            nullptr,                  // 进程安全属性 (默认)
-            nullptr,                  // 线程安全属性 (默认)
-            FALSE,                    // 不继承句柄
-            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
-            nullptr,                  // 环境 (继承)
-            exeDir.c_str(),          // 工作目录
-            &si,
-            &pi);
-
+        const BOOL ok = CreateProcessW(
+            servicePath.c_str(), nullptr, nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr,
+            exeDir.c_str(), &si, &pi);
         if (!ok) {
+            const DWORD code = GetLastError();
+            if (error != nullptr) {
+                wchar_t buffer[64] = {};
+                swprintf_s(buffer, L" (%lu)", code);
+                *error = std::wstring(L"无法启动词库服务进程") + buffer;
+            }
             OutputDebugStringW(L"[PinyinIME] Failed to start dict service\n");
             return nullptr;
         }
-
-        CloseHandle(pi.hThread);  // 不需要线程句柄
-        return pi.hProcess;       // 调用方负责 CloseHandle
+        CloseHandle(pi.hThread);
+        return pi.hProcess;
     }
-
     // ── 确保服务正在运行 (强制重启模式) ─────────────────────────────────
     //
     // 不管当前状态如何: 先停止旧实例, 再启动新实例。
     // 这消除了僵尸互斥量 / 残留进程带来的各种边界情况。
 
-    static bool ensureServiceRunning(const std::wstring& exeDir) {
-        // 先停掉可能存在的旧实例 (含僵尸进程), and require confirmation.
+    static bool ensureServiceRunning(const std::wstring& exeDir,
+                                     std::wstring* error = nullptr) {
         if (isServiceRunning()) {
             OutputDebugStringW(L"[PinyinIME] Stopping existing dict service instance...\n");
             if (!stopService(8000, exeDir) || isServiceRunning()) {
+                if (error != nullptr) *error = L"无法停止旧词库服务进程";
                 OutputDebugStringW(L"[PinyinIME] Failed to stop existing dict service\n");
                 return false;
             }
             Sleep(200);
         }
-        if (isServiceRunning()) return false;
-
-        // A manual-reset ready event from an old process must not make the new
-        // process look ready immediately.
-        resetServiceReadyEventBestEffort();
-
+        if (isServiceRunning()) {
+            if (error != nullptr) *error = L"旧词库服务仍占用单实例互斥量";
+            return false;
+        }
+        if (!resetServiceReadyEventBestEffort(error)) return false;
         OutputDebugStringW(L"[PinyinIME] Starting dict service...\n");
-        HANDLE hProcess = startService(exeDir);
+        HANDLE hProcess = startService(exeDir, error);
         if (!hProcess) return false;
-
         const bool ready = waitForServiceReadyForProcess(hProcess, 30000);
+        if (!ready && error != nullptr) {
+            *error = L"新词库服务在 30 秒内未就绪";
+        }
         if (ready) {
             OutputDebugStringW(L"[PinyinIME] Dict service started and ready\n");
         } else {
             OutputDebugStringW(L"[PinyinIME] Dict service failed to become ready\n");
         }
-
         CloseHandle(hProcess);
-        return ready && isServiceRunning();
+        const bool running = isServiceRunning();
+        if (ready && !running && error != nullptr) {
+            *error = L"新词库服务就绪后立即退出";
+        }
+        return ready && running;
     }
-
     // ── 注册开机自启 (Task Scheduler) ───────────────────────────────────
     //
     // 通过 Windows Task Scheduler 2.0 COM API 注册登录时自动启动服务的任务。

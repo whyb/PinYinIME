@@ -578,8 +578,9 @@ inline int RunMaintenanceCommand(int argc, wchar_t** argv) {
     } else if (command == L"--maintenance-install-service-task") {
         ok = ServiceManager::installAutoStart(installDir, &detail);
     } else if (command == L"--maintenance-start-service") {
-        ok = ServiceManager::ensureServiceRunning(installDir);
-        if (detail.empty()) detail = ok ? L"词库服务已就绪" : L"词库服务启动失败";
+        ok = ServiceManager::ensureServiceRunning(installDir, &detail);
+        if (ok) detail = L"词库服务已就绪";
+        else if (detail.empty()) detail = L"词库服务启动失败";
     } else if (command == L"--maintenance-stop-service") {
         const std::wstring allowed = installRoot.empty() ? installDir : installRoot;
         ok = !ServiceManager::isServiceRunning() ||
